@@ -1,0 +1,96 @@
+module alias T = SKTest;
+module alias R = ReactiveTestStage;
+
+module SupplierTests;
+
+@test
+fun test_subprocess_ndjson_supplier_cold_warm_and_selective_invalidation(): void {
+  tmpDir = `/tmp/sk-rtest-supplier-e2e-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  try {
+    fixA = Path.join(tmpDir, "a.txt");
+    fixB = Path.join(tmpDir, "b.txt");
+    FileSystem.writeTextFile(fixA, "ok-a");
+    FileSystem.writeTextFile(fixB, "ok-b");
+
+    supplierPy = Path.join(tmpDir, "supplier.py");
+    FileSystem.writeTextFile(
+      supplierPy,
+      `import json, sys, os
+cmd = sys.argv[1]
+fix_a = ${JSON.String(
+        fixA,
+      ).encode()}
+fix_b = ${JSON.String(
+        fixB,
+      ).encode()}
+if cmd == "discover":
+    print(json.dumps({"name": "PySuite.test_a", "hash": 1001, "pure": False}))
+    print(json.dumps({"name": "PySuite.test_b", "hash": 2002, "pure": False}))
+elif cmd == "run":
+    deps_out = None
+    exact = []
+    i = 2
+    while i < len(sys.argv):
+        if sys.argv[i] == "--deps-out":
+            deps_out = sys.argv[i + 1]; i += 2
+        elif sys.argv[i] == "--exact":
+            exact.append(sys.argv[i + 1]); i += 2
+        else:
+            i += 1
+    dep_lines = []
+    for t in exact:
+        if t == "PySuite.test_a":
+            val = open(fix_a).read().strip()
+            dep_lines.append("T\\tPySuite.test_a\\nF\\t" + os.path.realpath(fix_a) + "\\n")
+            print(json.dumps({"name": t, "passed": val.startswith("ok-")}))
+        elif t == "PySuite.test_b":
+            val = open(fix_b).read().strip()
+            dep_lines.append("T\\tPySuite.test_b\\nF\\t" + os.path.realpath(fix_b) + "\\n")
+            print(json.dumps({"name": t, "passed": val.startswith("ok-")}))
+    if deps_out:
+        open(deps_out, "w").write("".join(dep_lines))
+`,
+    );
+
+    ctx = SKStore.Context::mcreate{};
+    sup = R.SubprocessTestSupplier(Array["python3", supplierPy], Some(tmpDir));
+
+    // 1. Cold run: 2/2 dirty, all pass.
+    s1 = R.runStageTick(ctx, "py-suite", sup);
+    T.expectEq(s1.total, 2);
+    T.expectEq(s1.dirtyCount, 2);
+    T.expectTrue(s1.passed);
+
+    // 2. Warm no-op: 0/2 dirty.
+    s2 = R.runStageTick(ctx, "py-suite", sup);
+    T.expectEq(s2.dirtyCount, 0);
+    T.expectTrue(s2.passed);
+
+    // 3. Edit fixA to failing value -> ONLY test_a runs (1/2 dirty) and fails.
+    FileSystem.writeTextFile(fixA, "bad-a");
+    s3 = R.runStageTick(ctx, "py-suite", sup);
+    T.expectEq(s3.dirtyCount, 1);
+    T.expectFalse(s3.passed);
+    T.expectEq(s3.failedIds, Array["PySuite.test_a"]);
+
+    // 4. Re-run without fixing -> failed test is NEVER cached as passing (still 1/2 dirty).
+    s4 = R.runStageTick(ctx, "py-suite", sup);
+    T.expectEq(s4.dirtyCount, 1);
+    T.expectFalse(s4.passed);
+
+    // 5. Fix fixA -> ONLY test_a runs and passes; next run is 0/2 dirty.
+    FileSystem.writeTextFile(fixA, "ok-a-v2");
+    s5 = R.runStageTick(ctx, "py-suite", sup);
+    T.expectEq(s5.dirtyCount, 1);
+    T.expectTrue(s5.passed);
+
+    s6 = R.runStageTick(ctx, "py-suite", sup);
+    T.expectEq(s6.dirtyCount, 0);
+    T.expectTrue(s6.passed)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+module end;

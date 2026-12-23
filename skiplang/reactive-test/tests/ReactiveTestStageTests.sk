@@ -1,0 +1,213 @@
+module alias T = SKTest;
+module alias R = ReactiveTestStage;
+
+module ReactiveTestStageTests;
+
+private fun readDirtyNames(ctx: readonly SKStore.Context): Array<String> {
+  out = mutable Vector<String>[];
+  ctx.unsafeMaybeGetEagerDir(R.kDirtyDirName).each(dd -> {
+    for ((_, files) in dd.unsafeGetFileIter()) {
+      for (f in files) out.push(R.EffectiveTestSpecFile::type(f).name)
+    }
+  });
+  out.toArray().sorted()
+}
+
+@test
+fun test_cutoff_and_file_dep_invalidation(): void {
+  tmpDir = `/tmp/sk-rtest-stage-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  try {
+    fA = Path.join(tmpDir, "a.txt");
+    fB = Path.join(tmpDir, "b.txt");
+    FileSystem.writeTextFile(fA, "v1");
+    FileSystem.writeTextFile(fB, "v1");
+    depA = `F\t${fA}`;
+    depB = `F\t${fB}`;
+
+    ctx = SKStore.Context::mcreate{};
+    h = R.ensureStage(ctx, "demo");
+    h.specsDir.writeArray(
+      ctx,
+      SKStore.SID("Suite.testA"),
+      Array[R.TestSpecFile("Suite.testA", false, 101, true, false, Array[])],
+    );
+    h.specsDir.writeArray(
+      ctx,
+      SKStore.SID("Suite.testB"),
+      Array[R.TestSpecFile("Suite.testB", false, 202, true, false, Array[])],
+    );
+    ctx.update();
+    T.expectEq(readDirtyNames(ctx), Array["Suite.testA", "Suite.testB"]);
+
+    // Record passing results + observed file deps.
+    sA = R.computeDepStamp(depA);
+    sB = R.computeDepStamp(depB);
+    h.depStampsDir.writeArray(
+      ctx,
+      SKStore.SID(depA),
+      Array[SKStore.StringFile(sA)],
+    );
+    h.depStampsDir.writeArray(
+      ctx,
+      SKStore.SID(depB),
+      Array[SKStore.StringFile(sB)],
+    );
+    h.depPathsDir.writeArray(
+      ctx,
+      SKStore.SID("Suite.testA"),
+      Array[R.TestDepPathsFile(Array[depA])],
+    );
+    h.depPathsDir.writeArray(
+      ctx,
+      SKStore.SID("Suite.testB"),
+      Array[R.TestDepPathsFile(Array[depB])],
+    );
+    effA = R.combineEffectiveHash(101, Array[depA], _ -> sA);
+    effB = R.combineEffectiveHash(202, Array[depB], _ -> sB);
+    h.resultsDir.writeArray(
+      ctx,
+      SKStore.SID("Suite.testA"),
+      Array[R.TestCacheEntryFile(effA, true)],
+    );
+    h.resultsDir.writeArray(
+      ctx,
+      SKStore.SID("Suite.testB"),
+      Array[R.TestCacheEntryFile(effB, true)],
+    );
+    ctx.update();
+    T.expectEq(readDirtyNames(ctx), Array<String>[]);
+
+    // Edit fA on disk and refresh stamps -> ONLY Suite.testA becomes dirty!
+    FileSystem.writeTextFile(fA, "v2");
+    R.refreshDepStamps(ctx);
+    ctx.update();
+    T.expectEq(readDirtyNames(ctx), Array["Suite.testA"])
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+fun test_inter_package_barrier_blocks_downstream_on_upstream_failure(): void {
+  upMount = SKStore.DirName::create("/rtest/upstream/sqlparser/");
+  graph = SKStore.ContextGraph::create{
+    durability => SKStore.InMemory(),
+    sync => false,
+  };
+  profile = SKStore.Balanced();
+
+  graph.addStageFun{id => "test/sqlparser", build => (_, _) ~> void, profile};
+  graph.addStageFun{
+    id => "test/skdb",
+    build => (g, upstreams) ~> {
+      _ = g.mountFeed(
+        upMount,
+        upstreams["test/sqlparser"],
+        SKStore.FeedHandle(
+          SKStore.IID::keyType,
+          R.StageTestStatusFile::type,
+          R.kStageStatusFeedName,
+        ),
+      )
+    },
+    deps => Array[
+      SKStore.StageFeedMount{
+        upstreamStage => "test/sqlparser",
+        sourceFeed => R.kStageStatusFeedName,
+        mountName => upMount,
+      },
+    ],
+    profile,
+  };
+
+  // 1. Upstream sqlparser FAILS -> downstream skdb must be blocked (0 dirty).
+  _ = graph.run{
+    targets => Some(Array["test/skdb"]),
+    inputs => Map[
+      "test/sqlparser" => (tx: mutable SKStore.TxContext) ~> {
+        ctx = tx.unsafeContext();
+        h = R.ensureStage(ctx, "sqlparser");
+        h.statusDir.writeArray(
+          ctx,
+          SKStore.IID(0),
+          Array[
+            R.StageTestStatusFile(
+              "sqlparser",
+              false,
+              false,
+              12,
+              1,
+              Array["SqlParserTests.test_parse_select"],
+            ),
+          ],
+        )
+      },
+      "test/skdb" => (tx: mutable SKStore.TxContext) ~> {
+        ctx = tx.unsafeContext();
+        h = R.ensureStage(ctx, "skdb", Array[upMount]);
+        h.specsDir.writeArray(
+          ctx,
+          SKStore.SID("SKDBUnitTests.test_like"),
+          Array[
+            R.TestSpecFile(
+              "SKDBUnitTests.test_like",
+              false,
+              777,
+              false,
+              true,
+              Array[],
+            ),
+          ],
+        )
+      },
+    ],
+  };
+
+  graph.read("test/skdb", snap -> {
+    blk = SKStore.EHandle(
+      SKStore.IID::keyType,
+      R.UpstreamBlockFile::type,
+      R.kBlockedDirName,
+    ).unsafeGet(snap, SKStore.IID(0));
+    T.expectTrue(
+      blk.blocked,
+      "expected skdb to be blocked by failing sqlparser",
+    );
+    T.expectEq(blk.failedUpstreams, Array["sqlparser"]);
+    T.expectEq(readDirtyNames(snap), Array<String>[])
+  });
+
+  // 2. Upstream sqlparser PASSES -> downstream skdb unblocks automatically!
+  _ = graph.run{
+    targets => Some(Array["test/skdb"]),
+    inputs => Map[
+      "test/sqlparser" => (tx: mutable SKStore.TxContext) ~> {
+        ctx = tx.unsafeContext();
+        h = R.ensureStage(ctx, "sqlparser");
+        h.statusDir.writeArray(
+          ctx,
+          SKStore.IID(0),
+          Array[
+            R.StageTestStatusFile("sqlparser", true, false, 12, 0, Array[]),
+          ],
+        )
+      },
+    ],
+  };
+
+  graph.read("test/skdb", snap -> {
+    blk = SKStore.EHandle(
+      SKStore.IID::keyType,
+      R.UpstreamBlockFile::type,
+      R.kBlockedDirName,
+    ).unsafeGet(snap, SKStore.IID(0));
+    T.expectFalse(
+      blk.blocked,
+      "expected skdb to unblock once sqlparser passes",
+    );
+    T.expectEq(readDirtyNames(snap), Array["SKDBUnitTests.test_like"])
+  })
+}
+
+module end;

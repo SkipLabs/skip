@@ -1,0 +1,188 @@
+module alias T = SKTest;
+module alias R = ReactiveTestStage;
+
+module CoordinatorTests;
+
+@test
+fun test_claim_batch_capability_filtering_and_work_stealing(): void {
+  ctx = SKStore.Context::mcreate{};
+  h = R.ensureStage(ctx, "sql-ts");
+  for (name in Array["Suite.t1", "Suite.t2", "Suite.t3"]) {
+    h.specsDir.writeArray(
+      ctx,
+      SKStore.SID(name),
+      Array[R.TestSpecFile(name, false, name.hash(), false, true, Array[])],
+    )
+  };
+  ctx.update();
+
+  required = Array["linux-x86_64", "playwright"];
+
+  // Worker without "playwright" capability cannot claim any tasks.
+  empty = R.claimBatch(
+    ctx,
+    "sql-ts",
+    required,
+    "worker-cpu-only",
+    Array["linux-x86_64"],
+    2,
+    1000,
+    5000,
+  );
+  T.expectEq(empty.size(), 0);
+
+  // Worker 1 claims 2 tasks; Worker 2 steals the remaining 1 task.
+  b1 = R.claimBatch(
+    ctx,
+    "sql-ts",
+    required,
+    "worker-1",
+    Array["linux-x86_64", "playwright"],
+    2,
+    1000,
+    5000,
+  );
+  ctx.update();
+  b2 = R.claimBatch(
+    ctx,
+    "sql-ts",
+    required,
+    "worker-2",
+    Array["linux-x86_64", "playwright"],
+    2,
+    1000,
+    5000,
+  );
+  ctx.update();
+
+  T.expectEq(b1.map(c -> c.testId), Array["Suite.t1", "Suite.t2"]);
+  T.expectEq(b2.map(c -> c.testId), Array["Suite.t3"]);
+
+  // Nothing left to claim while leases are active.
+  b3 = R.claimBatch(
+    ctx,
+    "sql-ts",
+    required,
+    "worker-3",
+    Array["linux-x86_64", "playwright"],
+    2,
+    2000,
+    5000,
+  );
+  T.expectEq(b3.size(), 0)
+}
+
+@test
+fun test_lease_expiry_reclaims_crashed_worker_and_completes(): void {
+  ctx = SKStore.Context::mcreate{};
+  h = R.ensureStage(ctx, "skdb");
+  h.specsDir.writeArray(
+    ctx,
+    SKStore.SID("Suite.heavy"),
+    Array[R.TestSpecFile("Suite.heavy", false, 4242, true, false, Array[])],
+  );
+  ctx.update();
+
+  // Worker 1 claims Suite.heavy with TTL=5000ms (expires at t=6000ms) and crashes.
+  b1 = R.claimBatch(
+    ctx,
+    "skdb",
+    Array["linux-x86_64"],
+    "worker-dead",
+    Array["linux-x86_64"],
+    1,
+    1000,
+    5000,
+  );
+  ctx.update();
+  T.expectEq(b1.size(), 1);
+
+  // At t=5999ms, still leased -> Worker 2 gets nothing.
+  bEarly = R.claimBatch(
+    ctx,
+    "skdb",
+    Array["linux-x86_64"],
+    "worker-2",
+    Array["linux-x86_64"],
+    1,
+    5999,
+    5000,
+  );
+  T.expectEq(bEarly.size(), 0);
+
+  // At t=6000ms, lease expired -> Worker 2 reclaims Suite.heavy!
+  b2 = R.claimBatch(
+    ctx,
+    "skdb",
+    Array["linux-x86_64"],
+    "worker-2",
+    Array["linux-x86_64"],
+    1,
+    6000,
+    5000,
+  );
+  ctx.update();
+  T.expectEq(b2.size(), 1);
+  T.expectEq(b2[0].testId, "Suite.heavy");
+
+  // Worker 2 completes Suite.heavy -> dirty set becomes empty.
+  R.completeTask(ctx, "skdb", "Suite.heavy", 4242, true, Array[]);
+  ctx.update();
+  bAfter = R.claimBatch(
+    ctx,
+    "skdb",
+    Array["linux-x86_64"],
+    "worker-2",
+    Array["linux-x86_64"],
+    1,
+    7000,
+    5000,
+  );
+  T.expectEq(bAfter.size(), 0)
+}
+
+@test
+fun test_complete_task_keeps_status_unpassed_while_dirty_remains(): void {
+  ctx = SKStore.Context::mcreate{};
+  h = R.ensureStage(ctx, "upstream-pkg");
+  for (name in Array["Suite.a", "Suite.b"]) {
+    h.specsDir.writeArray(
+      ctx,
+      SKStore.SID(name),
+      Array[R.TestSpecFile(name, false, name.hash(), true, false, Array[])],
+    )
+  };
+  ctx.update();
+
+  // Completing only Suite.a while Suite.b is still dirty must NOT mark the stage passed.
+  R.completeTask(
+    ctx,
+    "upstream-pkg",
+    "Suite.a",
+    "Suite.a".hash(),
+    true,
+    Array[],
+  );
+  st1 = h.statusDir.unsafeMaybeGet(ctx, SKStore.IID(0)).fromSome();
+  T.expectFalse(st1.passed);
+  T.expectFalse(st1.blocked);
+  T.expectEq(st1.total, 2);
+  T.expectEq(st1.dirty, 1);
+
+  // Once Suite.b also passes, dirty drops to 0 and the stage transitions to passed.
+  R.completeTask(
+    ctx,
+    "upstream-pkg",
+    "Suite.b",
+    "Suite.b".hash(),
+    true,
+    Array[],
+  );
+  st2 = h.statusDir.unsafeMaybeGet(ctx, SKStore.IID(0)).fromSome();
+  T.expectTrue(st2.passed);
+  T.expectFalse(st2.blocked);
+  T.expectEq(st2.total, 2);
+  T.expectEq(st2.dirty, 0)
+}
+
+module end;

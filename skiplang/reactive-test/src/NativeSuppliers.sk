@@ -1,0 +1,1450 @@
+// Native Skip `TestSupplier` implementations for compiled toolchains
+// (C/C++, OCaml, Go, JVM, Rust, Zig) — zero Python wrapper required.
+
+module ReactiveTestStage;
+
+private fun runTool(
+  args: Array<String>,
+  cwd: ?String = None(),
+  env: Map<String, String> = Map[],
+): (Bool, String, String) {
+  System.popen{args, env, cwd} match {
+  | Success(cp) -> (cp.success(), cp.stdout, cp.stderr)
+  | Failure(err) -> (false, "", err.toString())
+  }
+}
+
+private fun escapeRegex(s: String): String {
+  out = mutable Vector<Char>[];
+  for (c in s.chars()) {
+    if (
+      c == '\\' ||
+      c == '.' ||
+      c == '^' ||
+      c == '$' ||
+      c == '*' ||
+      c == '+' ||
+      c == '?' ||
+      c == '(' ||
+      c == ')' ||
+      c == '[' ||
+      c == ']' ||
+      c == '{' ||
+      c == '}' ||
+      c == '|' ||
+      c == '/'
+    ) {
+      out.push('\\')
+    };
+    out.push(c)
+  };
+  String::fromChars(out.toArray())
+}
+
+private fun realpathOrSelf(path: String): String {
+  FileSystem.realpath(path).default(path)
+}
+
+private fun pathInsideRoot(path: String, rootAbs: String): Bool {
+  path == rootAbs || path.startsWith(rootAbs + "/")
+}
+
+private fun collectFilesMatching(
+  rootAbs: String,
+  pred: String -> Bool,
+): Array<String> {
+  FileSystem.readFilesRecursive(rootAbs, p -> {
+    !p.contains("/.git/") && !p.contains("/target/") && pred(p)
+  })
+    .map(realpathOrSelf)
+    .sorted()
+    .toArray()
+}
+
+private fun relPathFrom(rootAbs: String, absPath: String): String {
+  prefix = rootAbs + "/";
+  if (absPath.startsWith(prefix)) absPath.stripPrefix(prefix) else absPath
+}
+
+private fun parseMakeDepfile(
+  depfilePath: String,
+  rootAbs: String,
+): Array<String> {
+  if (!FileSystem.exists(depfilePath)) return Array[];
+  text = FileSystem.readTextFile(depfilePath).replace("\\\n", " ");
+  out = mutable UnorderedSet<String>[];
+  for (line in text.split("\n")) {
+    if (!line.contains(":")) continue;
+    (_, rhs) = line.splitFirst(":");
+    for (tok in rhs.split(" ")) {
+      t = tok.trim();
+      if (t.isEmpty()) continue;
+      cand = if (t.startsWith("/")) t else Path.join(rootAbs, t);
+      if (FileSystem.exists(cand)) {
+        real = realpathOrSelf(cand);
+        if (pathInsideRoot(real, rootAbs)) out.insert(real)
+      }
+    }
+  };
+  out.toArray().sorted()
+}
+
+private fun withWorkDir<R>(prefix: String, f: String -> R): R {
+  dir = `/tmp/sk-rtest-${prefix}-${Ksuid::create()}`;
+  _ = runTool(Array["mkdir", "-p", dir]);
+  try {
+    f(dir)
+  } finally {
+    _ = runTool(Array["rm", "-rf", dir])
+  }
+}
+
+private fun baseArtifactDeps(artifacts: Array<String>): Array<String> {
+  out = mutable Vector<String>[];
+  for (a in artifacts) {
+    if (FileSystem.exists(a)) out.push(`F\t${realpathOrSelf(a)}`)
+  };
+  out.toArray()
+}
+
+// ---------------------------------------------------------------------------
+// 1. C / C++ supplier (`clang` / `clang++ -MD -MF`)
+// ---------------------------------------------------------------------------
+
+class CCppTestSupplier(
+  rootDir: String,
+  artifacts: Array<String> = Array[],
+) extends TestSupplier {
+  fun discover(): Array<SuppliedTestSpec> {
+    rootAbs = realpathOrSelf(this.rootDir);
+    artDeps = baseArtifactDeps(this.artifacts);
+    files = collectFilesMatching(rootAbs, p -> {
+      bn = Path.basename(p);
+      bn.startsWith("test_") &&
+        (bn.endsWith(".c") || bn.endsWith(".cpp") || bn.endsWith(".cc"))
+    });
+    files.map(absPath -> {
+      rel = relPathFrom(rootAbs, absPath);
+      deps = Array[`F\t${absPath}`].concat(artDeps);
+      SuppliedTestSpec(rel, rel.hash(), false, false, deps)
+    })
+  }
+
+  fun run(
+    dirtyTestIds: Array<String>,
+    _depsOutPath: String,
+  ): Array<TestRunOutcome> {
+    rootAbs = realpathOrSelf(this.rootDir);
+    artPaths = this.artifacts.filter(FileSystem.exists).map(realpathOrSelf);
+    outcomes = mutable Vector<TestRunOutcome>[];
+    for (rel in dirtyTestIds) {
+      src = realpathOrSelf(Path.join(rootAbs, rel));
+      compiler = if (
+        src.endsWith(".cpp") ||
+        src.endsWith(".cc") ||
+        src.endsWith(".cxx")
+      ) {
+        "clang++"
+      } else {
+        "clang"
+      };
+      outcome = withWorkDir("cc", work -> {
+        depfile = Path.join(work, "test.d");
+        binPath = Path.join(work, "test_bin");
+        cmd = Array[
+          compiler,
+          "-O1",
+          `-I${rootAbs}`,
+          "-MD",
+          "-MF",
+          depfile,
+          src,
+        ].concat(artPaths).concat(Array["-o", binPath]);
+        (okC, _, _) = runTool(cmd, Some(rootAbs));
+        passed = if (okC) {
+          (okR, _, _) = runTool(Array[binPath], Some(rootAbs));
+          okR
+        } else {
+          false
+        };
+        deps = if (passed) {
+          s = mutable UnorderedSet<String>[`F\t${src}`];
+          for (a in artPaths) s.insert(`F\t${a}`);
+          for (d in parseMakeDepfile(depfile, rootAbs)) s.insert(`F\t${d}`);
+          s.toArray().sorted()
+        } else {
+          Array<String>[]
+        };
+        TestRunOutcome(rel, passed, deps)
+      });
+      outcomes.push(outcome)
+    };
+    outcomes.toArray()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. OCaml supplier (`ocamldep -modules` + `ocamlc`)
+// ---------------------------------------------------------------------------
+
+private fun ocamlModName(path: String): String {
+  bn = Path.basename(path);
+  stem = if (bn.endsWith(".mli")) {
+    bn.stripSuffix(".mli")
+  } else if (bn.endsWith(".ml")) {
+    bn.stripSuffix(".ml")
+  } else {
+    bn
+  };
+  if (stem.isEmpty()) "" else {
+    chars = stem.chars();
+    first = chars[0].capitalize();
+    String::fromChars(Array[first].concat(chars.slice(1, chars.size())))
+  }
+}
+
+private fun ocamlDirectDeps(path: String): Array<String> {
+  (ok, out, _) = runTool(Array["ocamldep", "-modules", path]);
+  if (!ok) return Array[];
+  res = mutable Vector<String>[];
+  for (line in out.split("\n")) {
+    if (!line.contains(":")) continue;
+    (_, rhs) = line.splitFirst(":");
+    for (tok in rhs.split(" ")) {
+      t = tok.trim();
+      if (!t.isEmpty()) res.push(t)
+    }
+  };
+  res.toArray()
+}
+
+private fun ocamlIndexModules(
+  rootAbs: String,
+): Map<String, (?String, ?String)> {
+  files = collectFilesMatching(rootAbs, p ->
+    p.endsWith(".ml") || p.endsWith(".mli")
+  );
+  m = mutable Map<String, (?String, ?String)>[];
+  for (p in files) {
+    mn = ocamlModName(p);
+    (curMli, curMl) = m.maybeGet(mn).default((None(), None()));
+    if (p.endsWith(".mli")) {
+      m.set(mn, (Some(p), curMl))
+    } else {
+      m.set(mn, (curMli, Some(p)))
+    }
+  };
+  m.chill()
+}
+
+private fun ocamlClosure(
+  entryMl: String,
+  mods: Map<String, (?String, ?String)>,
+): Array<(?String, ?String)> {
+  visited = mutable UnorderedSet<String>[];
+  ordered = mutable Vector<(?String, ?String)>[];
+  visit: String -> void = _modName -> void;
+  !visit = modName -> {
+    if (visited.contains(modName)) return void;
+    mods.maybeGet(modName) match {
+    | None() -> return void
+    | Some((mliOpt, mlOpt)) ->
+      visited.insert(modName);
+      mliOpt.each(p ->
+        for (d in ocamlDirectDeps(p)) {
+          if (d != modName) visit(d)
+        }
+      );
+      mlOpt.each(p ->
+        for (d in ocamlDirectDeps(p)) {
+          if (d != modName) visit(d)
+        }
+      );
+      ordered.push((mliOpt, mlOpt))
+    }
+  };
+  visit(ocamlModName(entryMl));
+  ordered.toArray()
+}
+
+class OCamlTestSupplier(rootDir: String) extends TestSupplier {
+  fun discover(): Array<SuppliedTestSpec> {
+    rootAbs = realpathOrSelf(this.rootDir);
+    mods = ocamlIndexModules(rootAbs);
+    tests = collectFilesMatching(rootAbs, p ->
+      Path.basename(p).startsWith("test_") && p.endsWith(".ml")
+    );
+    tests.map(absPath -> {
+      rel = relPathFrom(rootAbs, absPath);
+      closure = ocamlClosure(absPath, mods);
+      depSet = mutable UnorderedSet<String>[];
+      for ((mliOpt, mlOpt) in closure) {
+        mliOpt.each(p -> depSet.insert(`F\t${p}`));
+        mlOpt.each(p -> depSet.insert(`F\t${p}`))
+      };
+      SuppliedTestSpec(rel, rel.hash(), false, false, depSet.toArray().sorted())
+    })
+  }
+
+  fun run(
+    dirtyTestIds: Array<String>,
+    _depsOutPath: String,
+  ): Array<TestRunOutcome> {
+    rootAbs = realpathOrSelf(this.rootDir);
+    mods = ocamlIndexModules(rootAbs);
+    outcomes = mutable Vector<TestRunOutcome>[];
+    for (rel in dirtyTestIds) {
+      entryMl = realpathOrSelf(Path.join(rootAbs, rel));
+      closure = ocamlClosure(entryMl, mods);
+      outcome = withWorkDir("ocaml", work -> {
+        cmos = mutable Vector<String>[];
+        compileOk = true;
+        for ((mliOpt, mlOpt) in closure) {
+          if (!compileOk) break void;
+          mliOpt.each(p -> {
+            dst = Path.join(work, Path.basename(p));
+            FileSystem.writeTextFile(dst, FileSystem.readTextFile(p));
+            (ok, _, _) = runTool(Array["ocamlc", "-I", work, "-c", dst]);
+            if (!ok) !compileOk = false
+          });
+          if (!compileOk) break void;
+          mlOpt.each(p -> {
+            dst = Path.join(work, Path.basename(p));
+            FileSystem.writeTextFile(dst, FileSystem.readTextFile(p));
+            (ok, _, _) = runTool(Array["ocamlc", "-I", work, "-c", dst]);
+            if (!ok) {
+              !compileOk = false
+            } else {
+              cmos.push(dst.stripSuffix(".ml") + ".cmo")
+            }
+          })
+        };
+        passed = if (compileOk && !cmos.isEmpty()) {
+          binPath = Path.join(work, "test.byte");
+          linkCmd = Array["ocamlc", "-I", work].concat(cmos.toArray()).concat(
+            Array["-o", binPath],
+          );
+          (okL, _, _) = runTool(linkCmd);
+          if (okL) {
+            (okR, _, _) = runTool(Array[binPath], Some(rootAbs));
+            okR
+          } else {
+            false
+          }
+        } else {
+          false
+        };
+        deps = if (passed) {
+          s = mutable UnorderedSet<String>[];
+          for ((mliOpt, mlOpt) in closure) {
+            mliOpt.each(p -> s.insert(`F\t${p}`));
+            mlOpt.each(p -> s.insert(`F\t${p}`))
+          };
+          s.toArray().sorted()
+        } else {
+          Array<String>[]
+        };
+        TestRunOutcome(rel, passed, deps)
+      });
+      outcomes.push(outcome)
+    };
+    outcomes.toArray()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Go supplier (`go test -list` + `go test -coverprofile`)
+// ---------------------------------------------------------------------------
+
+private fun readGoModulePath(modAbs: String): String {
+  gomod = Path.join(modAbs, "go.mod");
+  if (!FileSystem.exists(gomod)) return "";
+  for (line in FileSystem.readTextFile(gomod).split("\n")) {
+    t = line.trim();
+    if (t.startsWith("module ")) {
+      return t.stripPrefix("module ").trim()
+    }
+  };
+  ""
+}
+
+private fun parseGoCoverProfile(
+  covPath: String,
+  modAbs: String,
+  modPath: String,
+): Array<String> {
+  if (!FileSystem.exists(covPath)) return Array[];
+  out = mutable UnorderedSet<String>[];
+  for (rawLine in FileSystem.readTextFile(covPath).split("\n")) {
+    line = rawLine.trim();
+    if (line.isEmpty() || line.startsWith("mode:") || !line.contains(":")) {
+      continue
+    };
+    parts = line.split(" ").filter(x -> !x.isEmpty());
+    if (parts.size() < 3) continue;
+    countOpt = parts[parts.size() - 1].toIntOption();
+    countOpt match {
+    | Some(n) if (n > 0) ->
+      (filePart, _) = parts[0].splitFirst(":");
+      cand = if (!modPath.isEmpty() && filePart.startsWith(modPath + "/")) {
+        Path.join(modAbs, filePart.stripPrefix(modPath + "/"))
+      } else if (filePart.startsWith("/")) {
+        filePart
+      } else {
+        Path.join(modAbs, filePart)
+      };
+      if (FileSystem.exists(cand)) out.insert(realpathOrSelf(cand))
+    | _ -> void
+    }
+  };
+  out.toArray().sorted()
+}
+
+class GoTestSupplier(moduleDir: String) extends TestSupplier {
+  fun discover(): Array<SuppliedTestSpec> {
+    modAbs = realpathOrSelf(this.moduleDir);
+    baseDeps = mutable Vector<String>[];
+    for (nm in Array["go.mod", "go.sum"]) {
+      p = Path.join(modAbs, nm);
+      if (FileSystem.exists(p)) baseDeps.push(`F\t${realpathOrSelf(p)}`)
+    };
+    (ok, out, err) = runTool(
+      Array["go", "test", "-list", ".", "./..."],
+      Some(modAbs),
+    );
+    invariant(ok, `go test -list failed:\n${out}\n${err}`);
+    specs = mutable Vector<SuppliedTestSpec>[];
+    pending = mutable Vector<String>[];
+    for (raw in out.split("\n")) {
+      line = raw.trim();
+      if (line.isEmpty()) continue;
+      if (line.startsWith("ok") || line.startsWith("?")) {
+        parts = line.replace("\t", " ").split(" ").filter(x -> !x.isEmpty());
+        pkg = if (parts.size() > 1) parts[1] else ".";
+        for (tname in pending) {
+          tid = `${pkg}::${tname}`;
+          specs.push(
+            SuppliedTestSpec(tid, tid.hash(), false, false, baseDeps.toArray()),
+          )
+        };
+        pending.clear()
+      } else if (line.startsWith("Test")) {
+        pending.push(line)
+      }
+    };
+    specs.toArray()
+  }
+
+  fun run(
+    dirtyTestIds: Array<String>,
+    _depsOutPath: String,
+  ): Array<TestRunOutcome> {
+    modAbs = realpathOrSelf(this.moduleDir);
+    modPath = readGoModulePath(modAbs);
+    baseDeps = mutable Vector<String>[];
+    for (nm in Array["go.mod", "go.sum"]) {
+      p = Path.join(modAbs, nm);
+      if (FileSystem.exists(p)) baseDeps.push(`F\t${realpathOrSelf(p)}`)
+    };
+    outcomes = mutable Vector<TestRunOutcome>[];
+    for (tid in dirtyTestIds) {
+      if (!tid.contains("::")) {
+        outcomes.push(TestRunOutcome(tid, false, Array[]));
+        continue
+      };
+      (pkg, tname) = tid.splitFirst("::");
+      outcome = withWorkDir("go", work -> {
+        covPath = Path.join(work, "cover.out");
+        (ok, _, _) = runTool(
+          Array[
+            "go",
+            "test",
+            "-count=1",
+            "-run",
+            `^${tname}$`,
+            "-coverpkg=./...",
+            `-coverprofile=${covPath}`,
+            pkg,
+          ],
+          Some(modAbs),
+        );
+        deps = if (ok) {
+          s = mutable UnorderedSet<String>[];
+          for (d in baseDeps) s.insert(d);
+          for (p in parseGoCoverProfile(covPath, modAbs, modPath)) {
+            s.insert(`F\t${p}`)
+          };
+          pkgDir = if (!modPath.isEmpty() && pkg == modPath) {
+            modAbs
+          } else if (!modPath.isEmpty() && pkg.startsWith(modPath + "/")) {
+            Path.join(modAbs, pkg.stripPrefix(modPath + "/"))
+          } else {
+            modAbs
+          };
+          if (FileSystem.exists(pkgDir)) {
+            for (fn in FileSystem.readDirectory(pkgDir)) {
+              if (fn.endsWith("_test.go")) {
+                s.insert(`F\t${realpathOrSelf(Path.join(pkgDir, fn))}`)
+              }
+            }
+          };
+          s.toArray().sorted()
+        } else {
+          Array<String>[]
+        };
+        TestRunOutcome(tid, ok, deps)
+      });
+      outcomes.push(outcome)
+    };
+    outcomes.toArray()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. JVM supplier (`javac` transitive class closure + `java`)
+// ---------------------------------------------------------------------------
+
+class JvmTestSupplier(
+  rootDir: String,
+  artifacts: Array<String> = Array[],
+) extends TestSupplier {
+  fun discover(): Array<SuppliedTestSpec> {
+    rootAbs = realpathOrSelf(this.rootDir);
+    artDeps = baseArtifactDeps(this.artifacts);
+    files = collectFilesMatching(rootAbs, p -> {
+      bn = Path.basename(p);
+      bn.endsWith(".java") &&
+        (bn.startsWith("Test") || bn.endsWith("Test.java"))
+    });
+    files.map(absPath -> {
+      rel = relPathFrom(rootAbs, absPath);
+      cname = rel.stripSuffix(".java").replace("/", ".");
+      deps = Array[`F\t${absPath}`].concat(artDeps);
+      SuppliedTestSpec(cname, cname.hash(), false, false, deps)
+    })
+  }
+
+  fun run(
+    dirtyTestIds: Array<String>,
+    _depsOutPath: String,
+  ): Array<TestRunOutcome> {
+    rootAbs = realpathOrSelf(this.rootDir);
+    artPaths = this.artifacts.filter(FileSystem.exists).map(realpathOrSelf);
+    outcomes = mutable Vector<TestRunOutcome>[];
+    for (cname in dirtyTestIds) {
+      javaPath = realpathOrSelf(
+        Path.join(rootAbs, cname.replace(".", "/") + ".java"),
+      );
+      outcome = withWorkDir("jvm", work -> {
+        cp = Array[work].concat(artPaths).join(":");
+        (okC, _, _) = runTool(
+          Array[
+            "javac",
+            "-sourcepath",
+            rootAbs,
+            "-cp",
+            cp,
+            "-d",
+            work,
+            javaPath,
+          ],
+          Some(rootAbs),
+        );
+        passed = if (okC) {
+          (okR, _, _) = runTool(Array["java", "-cp", cp, cname], Some(rootAbs));
+          okR
+        } else {
+          false
+        };
+        deps = if (passed) {
+          s = mutable UnorderedSet<String>[`F\t${javaPath}`];
+          for (a in artPaths) s.insert(`F\t${a}`);
+          for (cls in FileSystem.readFilesRecursive(work, p ->
+            p.endsWith(".class")
+          )) {
+            relCls = relPathFrom(work, cls);
+            topCls = if (relCls.contains("$")) {
+              (lhs, _) = relCls.splitFirst("$");
+              lhs + ".class"
+            } else {
+              relCls
+            };
+            cand = Path.join(rootAbs, topCls.stripSuffix(".class") + ".java");
+            if (FileSystem.exists(cand)) s.insert(`F\t${realpathOrSelf(cand)}`)
+          };
+          s.toArray().sorted()
+        } else {
+          Array<String>[]
+        };
+        TestRunOutcome(cname, passed, deps)
+      });
+      outcomes.push(outcome)
+    };
+    outcomes.toArray()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Rust supplier (`cargo test -- --list/--exact` + `rustc` dep-info `.d`)
+// ---------------------------------------------------------------------------
+
+private fun readCargoCrateName(crateAbs: String): ?String {
+  cargoToml = Path.join(crateAbs, "Cargo.toml");
+  if (!FileSystem.exists(cargoToml)) return None();
+  inPkg = false;
+  for (raw in FileSystem.readTextFile(cargoToml).split("\n")) {
+    line = raw.trim();
+    if (line.startsWith("[")) {
+      !inPkg = line == "[package]"
+    } else if (inPkg && line.startsWith("name")) {
+      if (line.contains("=")) {
+        (_, rhs) = line.splitFirst("=");
+        cleaned = rhs.trim().stripPrefix("\"").stripSuffix("\"").trim();
+        if (!cleaned.isEmpty()) return Some(cleaned.replace("-", "_"))
+      }
+    }
+  };
+  None()
+}
+
+private fun parseRustDepInfoDirs(
+  crateAbs: String,
+  targetHint: ?String,
+): Array<String> {
+  depsDir = Path.join(crateAbs, "target/debug/deps");
+  if (!FileSystem.exists(depsDir)) return Array[];
+  crateNormOpt = readCargoCrateName(crateAbs);
+  out = mutable UnorderedSet<String>[];
+  for (fn in FileSystem.readDirectory(depsDir)) {
+    if (!fn.endsWith(".d")) continue;
+    matches = targetHint match {
+    | Some(h) ->
+      normHint = `${h.replace("-", "_")}-`;
+      crateMatch = crateNormOpt match {
+      | Some(cn) -> fn.startsWith(`${cn}-`)
+      | None() -> false
+      };
+      fn.startsWith(normHint) || crateMatch
+    | None() -> true
+    };
+    if (!matches) continue;
+    for (p in parseMakeDepfile(Path.join(depsDir, fn), crateAbs)) {
+      out.insert(p)
+    }
+  };
+  out.toArray().sorted()
+}
+
+private fun extractRustTargetName(runningLine: String): ?String {
+  if (!runningLine.contains("(") || !runningLine.contains(")")) return None();
+  (_, afterOpen) = runningLine.splitFirst("(");
+  (inside, _) = afterOpen.splitFirst(")");
+  bn = Path.basename(inside.trim());
+  if (bn.contains("-")) {
+    (stem, _) = bn.splitLast("-");
+    Some(stem)
+  } else if (!bn.isEmpty()) {
+    Some(bn)
+  } else {
+    None()
+  }
+}
+
+class RustTestSupplier(
+  crateDir: String,
+  cargoBin: String = "cargo",
+  artifacts: Array<String> = Array[],
+) extends TestSupplier {
+  fun discover(): Array<SuppliedTestSpec> {
+    crateAbs = realpathOrSelf(this.crateDir);
+    baseDeps = mutable Vector<String>[];
+    for (nm in Array["Cargo.toml", "Cargo.lock", "build.rs"]) {
+      p = Path.join(crateAbs, nm);
+      if (FileSystem.exists(p)) baseDeps.push(`F\t${realpathOrSelf(p)}`)
+    };
+    for (d in baseArtifactDeps(this.artifacts)) baseDeps.push(d);
+
+    specs = mutable Vector<SuppliedTestSpec>[];
+    seenIds = mutable UnorderedSet<String>[];
+    addTestsForTarget = (defaultTarget: String, listOut: String) -> {
+      curTarget = defaultTarget;
+      for (raw in listOut.split("\n")) {
+        line = raw.trim();
+        if (line.startsWith("Running ")) {
+          extractRustTargetName(line).each(t -> !curTarget = t)
+        } else if (line.endsWith(": test")) {
+          tname = line.stripSuffix(": test").trim();
+          if (!tname.isEmpty()) {
+            tid = `${curTarget}::${tname}`;
+            if (!seenIds.contains(tid)) {
+              seenIds.insert(tid);
+              s = mutable UnorderedSet<String>[];
+              for (d in baseDeps) s.insert(d);
+              hint = if (curTarget == "lib") None() else Some(curTarget);
+              for (p in parseRustDepInfoDirs(crateAbs, hint)) {
+                s.insert(`F\t${p}`)
+              };
+              specs.push(
+                SuppliedTestSpec(
+                  tid,
+                  tid.hash(),
+                  false,
+                  false,
+                  s.toArray().sorted(),
+                ),
+              )
+            }
+          }
+        }
+      }
+    };
+
+    // 1. Discover `--lib` unit tests explicitly when `src/lib.rs` exists so
+    // integration tests are never mislabelled when `cargo` writes `Running ...`
+    // headers to stderr.
+    if (FileSystem.exists(Path.join(crateAbs, "src/lib.rs"))) {
+      (okLib, outLib, _) = runTool(
+        Array[this.cargoBin, "test", "--lib", "--", "--list"],
+        Some(crateAbs),
+      );
+      if (okLib) addTestsForTarget("lib", outLib)
+    };
+
+    // 2. Discover each integration test target under `tests/*.rs`.
+    testsDir = Path.join(crateAbs, "tests");
+    if (FileSystem.exists(testsDir) && FileSystem.isDirectory(testsDir)) {
+      for (ent in FileSystem.readDirectory(testsDir).sorted()) {
+        if (ent.endsWith(".rs")) {
+          stem = ent.stripSuffix(".rs");
+          (okInt, outInt, _) = runTool(
+            Array[this.cargoBin, "test", "--test", stem, "--", "--list"],
+            Some(crateAbs),
+          );
+          if (okInt) addTestsForTarget(stem, outInt)
+        }
+      }
+    };
+
+    // 3. Fallback when neither `src/lib.rs` nor `tests/*.rs` matched (e.g. bin-only crate).
+    if (specs.isEmpty()) {
+      (ok, out, err) = runTool(
+        Array[this.cargoBin, "test", "--", "--list"],
+        Some(crateAbs),
+      );
+      invariant(ok, `${this.cargoBin} test -- --list failed:\n${out}\n${err}`);
+      addTestsForTarget("all", out)
+    };
+    specs.toArray()
+  }
+
+  fun run(
+    dirtyTestIds: Array<String>,
+    _depsOutPath: String,
+  ): Array<TestRunOutcome> {
+    crateAbs = realpathOrSelf(this.crateDir);
+    baseDeps = mutable Vector<String>[];
+    for (nm in Array["Cargo.toml", "Cargo.lock", "build.rs"]) {
+      p = Path.join(crateAbs, nm);
+      if (FileSystem.exists(p)) baseDeps.push(`F\t${realpathOrSelf(p)}`)
+    };
+    for (d in baseArtifactDeps(this.artifacts)) baseDeps.push(d);
+
+    outcomes = mutable Vector<TestRunOutcome>[];
+    for (tid in dirtyTestIds) {
+      (tgt, tname) = if (tid.contains("::")) {
+        tid.splitFirst("::")
+      } else {
+        ("all", tid)
+      };
+      cmd = if (tgt == "lib") {
+        Array[this.cargoBin, "test", "--lib", tname, "--", "--exact"]
+      } else if (tgt == "all") {
+        Array[this.cargoBin, "test", tname, "--", "--exact"]
+      } else {
+        Array[this.cargoBin, "test", "--test", tgt, tname, "--", "--exact"]
+      };
+      (ok, _, _) = runTool(cmd, Some(crateAbs));
+      deps = if (ok) {
+        s = mutable UnorderedSet<String>[];
+        for (d in baseDeps) s.insert(d);
+        hint = if (tgt == "lib" || tgt == "all") None() else Some(tgt);
+        for (p in parseRustDepInfoDirs(crateAbs, hint)) s.insert(`F\t${p}`);
+        s.toArray().sorted()
+      } else {
+        Array<String>[]
+      };
+      outcomes.push(TestRunOutcome(tid, ok, deps))
+    };
+    outcomes.toArray()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Zig supplier (`@import`/`@embedFile` closure + `zig test --test-filter`)
+// ---------------------------------------------------------------------------
+
+private fun extractQuotedCalls(src: String, prefix: String): Array<String> {
+  out = mutable Vector<String>[];
+  parts = src.split(prefix);
+  for (i in Range(1, parts.size())) {
+    rest = parts[i].trimLeft();
+    if (rest.startsWith("\"")) {
+      after = rest.stripPrefix("\"");
+      if (after.contains("\"")) {
+        (lit, _) = after.splitFirst("\"");
+        if (!lit.isEmpty()) out.push(lit)
+      }
+    }
+  };
+  out.toArray()
+}
+
+private fun extractZigTestNames(src: String): Array<String> {
+  out = mutable Vector<String>[];
+  for (rawLine in src.split("\n")) {
+    line = rawLine.trim();
+    if (line.startsWith("test \"")) {
+      after = line.stripPrefix("test \"");
+      if (after.contains("\"")) {
+        (name, _) = after.splitFirst("\"");
+        if (!name.isEmpty()) out.push(name)
+      }
+    }
+  };
+  out.toArray()
+}
+
+private fun zigClosure(entryFile: String, rootAbs: String): Array<String> {
+  visited = mutable UnorderedSet<String>[];
+  stack = mutable Vector<String>[realpathOrSelf(entryFile)];
+  while (!stack.isEmpty()) {
+    cur = stack.pop();
+    if (visited.contains(cur) || !FileSystem.exists(cur)) continue;
+    visited.insert(cur);
+    src = FileSystem.readTextFile(cur);
+    curDir = Path.dirname(cur);
+    for (imp in extractQuotedCalls(src, "@import(")) {
+      if (imp.endsWith(".zig")) {
+        cand = Path.join(curDir, imp);
+        if (FileSystem.exists(cand)) {
+          real = realpathOrSelf(cand);
+          if (pathInsideRoot(real, rootAbs)) stack.push(real)
+        }
+      }
+    };
+    for (emb in extractQuotedCalls(src, "@embedFile(")) {
+      cand = Path.join(curDir, emb);
+      if (FileSystem.exists(cand)) visited.insert(realpathOrSelf(cand))
+    }
+  };
+  visited.toArray().sorted()
+}
+
+class ZigTestSupplier(
+  rootDir: String,
+  zigBin: String = "zig",
+  artifacts: Array<String> = Array[],
+) extends TestSupplier {
+  fun discover(): Array<SuppliedTestSpec> {
+    rootAbs = realpathOrSelf(this.rootDir);
+    baseDeps = mutable Vector<String>[];
+    for (nm in Array["build.zig", "build.zig.zon"]) {
+      p = Path.join(rootAbs, nm);
+      if (FileSystem.exists(p)) baseDeps.push(`F\t${realpathOrSelf(p)}`)
+    };
+    for (d in baseArtifactDeps(this.artifacts)) baseDeps.push(d);
+
+    files = collectFilesMatching(rootAbs, p ->
+      p.endsWith(".zig") && Path.basename(p) != "build.zig"
+    );
+    specs = mutable Vector<SuppliedTestSpec>[];
+    for (absPath in files) {
+      names = extractZigTestNames(FileSystem.readTextFile(absPath));
+      if (names.isEmpty()) continue;
+      rel = relPathFrom(rootAbs, absPath);
+      s = mutable UnorderedSet<String>[];
+      for (d in baseDeps) s.insert(d);
+      for (p in zigClosure(absPath, rootAbs)) s.insert(`F\t${p}`);
+      deps = s.toArray().sorted();
+      for (tname in names) {
+        tid = `${rel}::${tname}`;
+        specs.push(SuppliedTestSpec(tid, tid.hash(), false, false, deps))
+      }
+    };
+    specs.toArray()
+  }
+
+  fun run(
+    dirtyTestIds: Array<String>,
+    _depsOutPath: String,
+  ): Array<TestRunOutcome> {
+    rootAbs = realpathOrSelf(this.rootDir);
+    baseDeps = mutable Vector<String>[];
+    for (nm in Array["build.zig", "build.zig.zon"]) {
+      p = Path.join(rootAbs, nm);
+      if (FileSystem.exists(p)) baseDeps.push(`F\t${realpathOrSelf(p)}`)
+    };
+    for (d in baseArtifactDeps(this.artifacts)) baseDeps.push(d);
+
+    outcomes = mutable Vector<TestRunOutcome>[];
+    for (tid in dirtyTestIds) {
+      if (!tid.contains("::")) {
+        outcomes.push(TestRunOutcome(tid, false, Array[]));
+        continue
+      };
+      (rel, tname) = tid.splitFirst("::");
+      absFile = realpathOrSelf(Path.join(rootAbs, rel));
+      (ok, _, _) = runTool(
+        Array[this.zigBin, "test", absFile, "--test-filter", tname],
+        Some(rootAbs),
+      );
+      deps = if (ok) {
+        s = mutable UnorderedSet<String>[];
+        for (d in baseDeps) s.insert(d);
+        for (p in zigClosure(absFile, rootAbs)) s.insert(`F\t${p}`);
+        s.toArray().sorted()
+      } else {
+        Array<String>[]
+      };
+      outcomes.push(TestRunOutcome(tid, ok, deps))
+    };
+    outcomes.toArray()
+  }
+}
+
+// ============================================================================
+// 7. Native Skip Node.js (`node:test` + `NODE_V8_COVERAGE` per-function) supplier
+// ============================================================================
+
+private fun walkNodeTestFiles(dir: String, out: mutable Vector<String>): void {
+  if (!FileSystem.exists(dir)) return void;
+  for (ent in FileSystem.readDirectory(dir).sorted()) {
+    if (ent == "node_modules" || ent.startsWith(".")) continue;
+    full = Path.join(dir, ent);
+    if (FileSystem.isDirectory(full)) {
+      walkNodeTestFiles(full, out)
+    } else if (
+      ent.endsWith(".test.mjs") ||
+      ent.endsWith(".test.js") ||
+      ent.endsWith(".test.ts") ||
+      ent.endsWith(".test.tsx")
+    ) {
+      out.push(realpathOrSelf(full))
+    }
+  }
+}
+
+private fun extractNodeTestNames(src: String): Array<String> {
+  names = mutable Vector<String>[];
+  for (rawLine in src.split("\n")) {
+    line = rawLine.trim();
+    for (prefix in Array["test(", "it("]) {
+      if (line.startsWith(prefix)) {
+        rest = line.stripPrefix(prefix).trimLeft();
+        if (!rest.isEmpty()) {
+          q = rest.getIter().next().fromSome();
+          if (q == '"' || q == '\'' || q == '`') {
+            body = rest.stripPrefix(q.toString());
+            (tname, after) = body.splitFirst(q.toString());
+            if (!tname.isEmpty() && !after.isEmpty()) {
+              names.push(tname)
+            }
+          }
+        }
+      }
+    }
+  };
+  names.toArray()
+}
+
+private fun collectV8CoveredDepsNative(
+  covDir: String,
+  rootAbs: String,
+): Array<String> {
+  deps = mutable UnorderedSet<String>[];
+  if (!FileSystem.exists(covDir)) return Array[];
+  for (name in FileSystem.readDirectory(covDir).sorted()) {
+    if (!name.endsWith(".json")) continue;
+    raw = FileSystem.readTextFile(Path.join(covDir, name));
+    decoded = try {
+      Some(JSON.decode(raw))
+    } catch {
+    | _ -> None()
+    };
+    decoded match {
+    | Some(JSON.Object(top)) ->
+      top.maybeGet("result") match {
+      | Some(JSON.Array(scripts)) ->
+        for (sv in scripts) {
+          sv match {
+          | JSON.Object(sobj) ->
+            url = sobj.maybeGet("url") match {
+            | Some(JSON.String(u)) -> u
+            | _ -> ""
+            };
+            if (!url.startsWith("file://")) continue;
+            rawPath = url.stripPrefix("file://");
+            if (!FileSystem.exists(rawPath)) continue;
+            fp = realpathOrSelf(rawPath);
+            if (!fp.startsWith(rootAbs + "/") && fp != rootAbs) continue;
+            namedExecuted = mutable Vector<String>[];
+            anyExecuted = false;
+            sobj.maybeGet("functions") match {
+            | Some(JSON.Array(fns)) ->
+              for (fv in fns) {
+                fv match {
+                | JSON.Object(fobj) ->
+                  fnName = fobj.maybeGet("functionName") match {
+                  | Some(JSON.String(s)) -> s
+                  | _ -> ""
+                  };
+                  hit = fobj.maybeGet("ranges") match {
+                  | Some(JSON.Array(ranges)) ->
+                    ranges.any(rv ->
+                      rv match {
+                      | JSON.Object(robj) ->
+                        robj.maybeGet("count") match {
+                        | Some(JSON.IntNumber(c)) -> c > 0
+                        | _ -> false
+                        }
+                      | _ -> false
+                      }
+                    )
+                  | _ -> false
+                  };
+                  if (hit) {
+                    !anyExecuted = true;
+                    if (!fnName.isEmpty()) {
+                      namedExecuted.push(fnName)
+                    }
+                  }
+                | _ -> void
+                }
+              }
+            | _ -> void
+            };
+            if (!namedExecuted.isEmpty()) {
+              deps.insert(`MOD\t${fp}`);
+              for (fnName in namedExecuted) {
+                deps.insert(`FN\t${fp}\t${fnName}`)
+              }
+            } else if (anyExecuted) {
+              deps.insert(`F\t${fp}`)
+            }
+          | _ -> void
+          }
+        }
+      | _ -> void
+      }
+    | _ -> void
+    }
+  };
+  deps.toArray().sorted()
+}
+
+class NodeTestSupplier(
+  rootDir: String,
+  nodeBin: String = "node",
+  artifacts: Array<String> = Array[],
+) extends TestSupplier {
+  fun discover(): Array<SuppliedTestSpec> {
+    rootAbs = realpathOrSelf(this.rootDir);
+    files = mutable Vector<String>[];
+    walkNodeTestFiles(rootAbs, files);
+    baseDeps = baseArtifactDeps(this.artifacts);
+    specs = mutable Vector<SuppliedTestSpec>[];
+    for (file in files) {
+      rel = file.stripPrefix(rootAbs + "/");
+      src = FileSystem.readTextFile(file);
+      for (tname in extractNodeTestNames(src)) {
+        tid = `${rel}::${tname}`;
+        deps = baseDeps.concat(Array[`F\t${file}`]);
+        specs.push(SuppliedTestSpec(tid, tid.hash(), false, false, deps))
+      }
+    };
+    specs.toArray()
+  }
+
+  fun run(
+    dirtyTestIds: Array<String>,
+    _depsOutPath: String,
+  ): Array<TestRunOutcome> {
+    rootAbs = realpathOrSelf(this.rootDir);
+    baseDeps = baseArtifactDeps(this.artifacts);
+    outcomes = mutable Vector<TestRunOutcome>[];
+    for (tid in dirtyTestIds) {
+      if (!tid.contains("::")) {
+        outcomes.push(TestRunOutcome(tid, false, Array[]));
+        continue
+      };
+      (rel, tname) = tid.splitFirst("::");
+      absFile = realpathOrSelf(Path.join(rootAbs, rel));
+      covDir = `/tmp/sk-node-v8cov-${Ksuid::create()}`;
+      _ = runTool(Array["mkdir", "-p", covDir]);
+      try {
+        (okRun, out, _) = runTool(
+          Array[
+            this.nodeBin,
+            "--test",
+            `--test-name-pattern=^${escapeRegex(tname)}$`,
+            absFile,
+          ],
+          Some(rootAbs),
+          Map["NODE_V8_COVERAGE" => covDir],
+        );
+        ok = okRun && !out.contains("# tests 0");
+        deps = if (ok) {
+          s = mutable UnorderedSet<String>[];
+          for (d in baseDeps) s.insert(d);
+          for (d in collectV8CoveredDepsNative(covDir, rootAbs)) s.insert(d);
+          s.toArray().sorted()
+        } else {
+          Array<String>[]
+        };
+        outcomes.push(TestRunOutcome(tid, ok, deps))
+      } finally {
+        _ = runTool(Array["rm", "-rf", covDir])
+      }
+    };
+    outcomes.toArray()
+  }
+}
+
+// ============================================================================
+// 8. Native Skip Bun (JavaScriptCore `bun test` + LCOV per-function) supplier
+// ============================================================================
+
+private fun parseLcovCoveredDepsNative(
+  lcovPath: String,
+  rootAbs: String,
+): Array<String> {
+  if (!FileSystem.exists(lcovPath)) return Array[];
+  text = FileSystem.readTextFile(lcovPath);
+  deps = mutable UnorderedSet<String>[];
+  curFile: ?String = None();
+  hitLines = 0;
+  namedFns = mutable Vector<String>[];
+  for (rawLine in text.split("\n")) {
+    line = rawLine.trim();
+    if (line.startsWith("SF:")) {
+      raw = line.stripPrefix("SF:").trim();
+      abs = if (raw.startsWith("/")) raw else Path.join(rootAbs, raw);
+      !curFile = if (FileSystem.exists(abs)) {
+        real = realpathOrSelf(abs);
+        if (real.startsWith(rootAbs + "/") || real == rootAbs) {
+          Some(real)
+        } else {
+          None()
+        }
+      } else {
+        None()
+      };
+      !hitLines = 0;
+      namedFns.clear()
+    } else if (line.startsWith("FNDA:") && curFile.isSome()) {
+      (cntStr, fnName) = line.stripPrefix("FNDA:").splitFirst(",");
+      cnt = cntStr.trim().toIntOption().default(0);
+      nm = fnName.trim();
+      if (cnt > 0 && !nm.isEmpty() && !nm.startsWith("<")) {
+        namedFns.push(nm)
+      }
+    } else if (line.startsWith("DA:") && curFile.isSome()) {
+      (_, cntStr) = line.stripPrefix("DA:").splitFirst(",");
+      if (cntStr.trim().toIntOption().default(0) > 0) {
+        !hitLines = hitLines + 1
+      }
+    } else if (line == "end_of_record") {
+      curFile.each(fp -> {
+        if (!namedFns.isEmpty()) {
+          deps.insert(`MOD\t${fp}`);
+          for (nm in namedFns) {
+            deps.insert(`FN\t${fp}\t${nm}`)
+          }
+        } else if (hitLines > 0) {
+          deps.insert(`F\t${fp}`)
+        }
+      });
+      !curFile = None();
+      !hitLines = 0;
+      namedFns.clear()
+    }
+  };
+  deps.toArray().sorted()
+}
+
+class BunTestSupplier(
+  rootDir: String,
+  bunBin: String = "bun",
+  artifacts: Array<String> = Array[],
+) extends TestSupplier {
+  fun discover(): Array<SuppliedTestSpec> {
+    rootAbs = realpathOrSelf(this.rootDir);
+    files = mutable Vector<String>[];
+    walkNodeTestFiles(rootAbs, files);
+    baseDeps = baseArtifactDeps(this.artifacts);
+    specs = mutable Vector<SuppliedTestSpec>[];
+    for (file in files) {
+      rel = file.stripPrefix(rootAbs + "/");
+      src = FileSystem.readTextFile(file);
+      for (tname in extractNodeTestNames(src)) {
+        tid = `${rel}::${tname}`;
+        deps = baseDeps.concat(Array[`F\t${file}`]);
+        specs.push(SuppliedTestSpec(tid, tid.hash(), false, false, deps))
+      }
+    };
+    specs.toArray()
+  }
+
+  fun run(
+    dirtyTestIds: Array<String>,
+    _depsOutPath: String,
+  ): Array<TestRunOutcome> {
+    rootAbs = realpathOrSelf(this.rootDir);
+    baseDeps = baseArtifactDeps(this.artifacts);
+    outcomes = mutable Vector<TestRunOutcome>[];
+    for (tid in dirtyTestIds) {
+      if (!tid.contains("::")) {
+        outcomes.push(TestRunOutcome(tid, false, Array[]));
+        continue
+      };
+      (rel, tname) = tid.splitFirst("::");
+      absFile = realpathOrSelf(Path.join(rootAbs, rel));
+      covDir = `/tmp/sk-bun-lcov-${Ksuid::create()}`;
+      _ = runTool(Array["mkdir", "-p", covDir]);
+      try {
+        (okRun, out, err) = runTool(
+          Array[
+            this.bunBin,
+            "test",
+            absFile,
+            "--test-name-pattern",
+            `^${escapeRegex(tname)}$`,
+            "--coverage",
+            "--coverage-reporter=lcov",
+            `--coverage-dir=${covDir}`,
+          ],
+          Some(rootAbs),
+        );
+        combined = out + "\n" + err;
+        ok = okRun && !combined.contains(" 0 pass");
+        deps = if (ok) {
+          s = mutable UnorderedSet<String>[];
+          for (d in baseDeps) s.insert(d);
+          lcovPath = Path.join(covDir, "lcov.info");
+          for (d in parseLcovCoveredDepsNative(lcovPath, rootAbs)) s.insert(d);
+          if (s.size() == baseDeps.size()) {
+            s.insert(`F\t${absFile}`)
+          };
+          s.toArray().sorted()
+        } else {
+          Array<String>[]
+        };
+        outcomes.push(TestRunOutcome(tid, ok, deps))
+      } finally {
+        _ = runTool(Array["rm", "-rf", covDir])
+      }
+    };
+    outcomes.toArray()
+  }
+}
+
+// ============================================================================
+// 9. Native Skip Playwright (`@playwright/test` + `NODE_V8_COVERAGE`) supplier
+// ============================================================================
+
+private class PwDiscoveredSpec(
+  relFile: String,
+  absFile: String,
+  project: String,
+  title: String,
+)
+
+private fun collectPwSpecs(
+  suiteObj: Map<String, JSON.Value>,
+  rootAbs: String,
+  out: mutable Vector<PwDiscoveredSpec>,
+  parentTitles: Array<String>,
+): void {
+  suiteTitle = suiteObj.maybeGet("title") match {
+  | Some(JSON.String(t)) -> t
+  | _ -> ""
+  };
+  suiteFile = suiteObj.maybeGet("file") match {
+  | Some(JSON.String(f)) -> f
+  | _ -> ""
+  };
+  titles = if (!suiteTitle.isEmpty()) {
+    parentTitles.concat(Array[suiteTitle])
+  } else {
+    parentTitles
+  };
+  suiteObj.maybeGet("specs") match {
+  | Some(JSON.Array(specs)) ->
+    for (spv in specs) {
+      spv match {
+      | JSON.Object(sp) ->
+        relFile = sp.maybeGet("file") match {
+        | Some(JSON.String(f)) if (!f.isEmpty()) -> f
+        | _ -> suiteFile
+        };
+        absFile = if (!relFile.isEmpty()) {
+          Path.join(rootAbs, relFile)
+        } else {
+          ""
+        };
+        spTitle = sp.maybeGet("title") match {
+        | Some(JSON.String(t)) -> t
+        | _ -> ""
+        };
+        titleParts = mutable Vector<String>[];
+        for (t in titles) {
+          if (t != relFile) titleParts.push(t)
+        };
+        if (!spTitle.isEmpty()) titleParts.push(spTitle);
+        fullTitle = titleParts.join(" ");
+        sp.maybeGet("tests") match {
+        | Some(JSON.Array(tests)) ->
+          for (tv in tests) {
+            tv match {
+            | JSON.Object(t) ->
+              project = t.maybeGet("projectName") match {
+              | Some(JSON.String(pn)) if (!pn.isEmpty()) -> pn
+              | _ -> "default"
+              };
+              out.push(PwDiscoveredSpec(relFile, absFile, project, fullTitle))
+            | _ -> void
+            }
+          }
+        | _ -> void
+        }
+      | _ -> void
+      }
+    }
+  | _ -> void
+  };
+  suiteObj.maybeGet("suites") match {
+  | Some(JSON.Array(childSuites)) ->
+    for (cv in childSuites) {
+      cv match {
+      | JSON.Object(childObj) -> collectPwSpecs(childObj, rootAbs, out, titles)
+      | _ -> void
+      }
+    }
+  | _ -> void
+  }
+}
+
+class PlaywrightTestSupplier(
+  rootDir: String,
+  playwrightBin: String = "playwright",
+  artifacts: Array<String> = Array[],
+) extends TestSupplier {
+  private fun findConfigDeps(rootAbs: String): Array<String> {
+    out = mutable Vector<String>[];
+    for (nm in Array[
+      "playwright.config.ts",
+      "playwright.config.js",
+      "playwright.config.mjs",
+    ]) {
+      p = Path.join(rootAbs, nm);
+      if (FileSystem.exists(p)) out.push(`F\t${realpathOrSelf(p)}`)
+    };
+    out.toArray()
+  }
+
+  fun discover(): Array<SuppliedTestSpec> {
+    rootAbs = realpathOrSelf(this.rootDir);
+    (ok, out, err) = runTool(
+      Array[this.playwrightBin, "test", "--list", "--reporter=json"],
+      Some(rootAbs),
+    );
+    invariant(ok, `playwright --list failed:\n${out}\n${err}`);
+    pwSpecs = mutable Vector<PwDiscoveredSpec>[];
+    JSON.decode(out) match {
+    | JSON.Object(top) ->
+      top.maybeGet("suites") match {
+      | Some(JSON.Array(suites)) ->
+        for (sv in suites) {
+          sv match {
+          | JSON.Object(sobj) -> collectPwSpecs(sobj, rootAbs, pwSpecs, Array[])
+          | _ -> void
+          }
+        }
+      | _ -> void
+      }
+    | _ -> void
+    };
+    baseDeps = this.findConfigDeps(rootAbs).concat(
+      baseArtifactDeps(this.artifacts),
+    );
+    specs = mutable Vector<SuppliedTestSpec>[];
+    for (sp in pwSpecs) {
+      tid = `${sp.relFile}::${sp.project}::${sp.title}`;
+      s = mutable UnorderedSet<String>[];
+      for (d in baseDeps) s.insert(d);
+      if (!sp.absFile.isEmpty() && FileSystem.exists(sp.absFile)) {
+        s.insert(`F\t${realpathOrSelf(sp.absFile)}`)
+      };
+      specs.push(
+        SuppliedTestSpec(tid, tid.hash(), false, false, s.toArray().sorted()),
+      )
+    };
+    specs.toArray()
+  }
+
+  fun run(
+    dirtyTestIds: Array<String>,
+    _depsOutPath: String,
+  ): Array<TestRunOutcome> {
+    rootAbs = realpathOrSelf(this.rootDir);
+    baseDeps = this.findConfigDeps(rootAbs).concat(
+      baseArtifactDeps(this.artifacts),
+    );
+    outcomes = mutable Vector<TestRunOutcome>[];
+    for (tid in dirtyTestIds) {
+      (relFile, rest) = tid.splitFirst("::");
+      (project, title) = rest.splitFirst("::");
+      if (relFile.isEmpty() || title.isEmpty()) {
+        outcomes.push(TestRunOutcome(tid, false, Array[]));
+        continue
+      };
+      covDir = `/tmp/sk-pw-v8cov-${Ksuid::create()}`;
+      _ = runTool(Array["mkdir", "-p", covDir]);
+      try {
+        args = mutable Vector<String>[this.playwrightBin, "test", relFile];
+        if (project != "default" && !project.isEmpty()) {
+          args.push("--project");
+          args.push(project)
+        };
+        args.push(`--grep=(^|\\s)${escapeRegex(title)}$`);
+        (okRun, out, err) = runTool(
+          args.toArray(),
+          Some(rootAbs),
+          Map["NODE_V8_COVERAGE" => covDir],
+        );
+        combined = out + "\n" + err;
+        ok = okRun && !combined.contains("No tests found");
+        deps = if (ok) {
+          s = mutable UnorderedSet<String>[];
+          for (d in baseDeps) s.insert(d);
+          absFile = Path.join(rootAbs, relFile);
+          if (FileSystem.exists(absFile)) {
+            s.insert(`F\t${realpathOrSelf(absFile)}`)
+          };
+          for (d in collectV8CoveredDepsNative(covDir, rootAbs)) {
+            if (!d.contains("/node_modules/")) s.insert(d)
+          };
+          s.toArray().sorted()
+        } else {
+          Array<String>[]
+        };
+        outcomes.push(TestRunOutcome(tid, ok, deps))
+      } finally {
+        _ = runTool(Array["rm", "-rf", covDir])
+      }
+    };
+    outcomes.toArray()
+  }
+}
+
+module end;

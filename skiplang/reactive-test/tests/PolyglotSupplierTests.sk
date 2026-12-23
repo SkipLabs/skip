@@ -1,0 +1,673 @@
+module alias T = SKTest;
+module alias R = ReactiveTestStage;
+
+module PolyglotSupplierTests;
+
+const kCrateDir: String = #env ("SKARGO_MANIFEST_DIR");
+
+@test
+fun test_python_supplier_sys_monitoring_and_open_trace(): void {
+  tmpDir = `/tmp/sk-poly-py-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  try {
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "mod_a.py"),
+      "def val_a(): return 10\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "mod_b.py"),
+      "def val_b(): return 20\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "test_pair.py"),
+      `import unittest
+class PairTests(unittest.TestCase):
+    def test_uses_a(self):
+        import mod_a
+        self.assertEqual(mod_a.val_a(), 10)
+    def test_uses_b(self):
+        import mod_b
+        self.assertEqual(mod_b.val_b(), 20)
+`,
+    );
+
+    supplierPath = Path.join(kCrateDir, "suppliers/python_supplier.py");
+    sup = R.SubprocessTestSupplier(Array["python3", supplierPath, tmpDir]);
+    ctx = SKStore.Context::mcreate{};
+
+    s1 = R.runStageTick(ctx, "py-demo", sup);
+    T.expectEq(s1.total, 2);
+    T.expectEq(s1.dirtyCount, 2);
+    T.expectTrue(s1.passed);
+
+    s2 = R.runStageTick(ctx, "py-demo", sup);
+    T.expectEq(s2.dirtyCount, 0);
+    T.expectTrue(s2.passed);
+
+    // Edit mod_a.py -> ONLY test_uses_a re-runs (1/2 dirty) via sys.monitoring!
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "mod_a.py"),
+      "def val_a(): return 5 + 5\n",
+    );
+    s3 = R.runStageTick(ctx, "py-demo", sup);
+    T.expectEq(s3.dirtyCount, 1);
+    T.expectTrue(s3.passed)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+fun test_bun_supplier_lcov_and_scan_imports(): void {
+  if (system("command -v bun >/dev/null 2>&1") != 0) return void;
+  tmpDir = `/tmp/sk-poly-bun-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  try {
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "mod_a.ts"),
+      "export function valA(): number { return 10; }\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "mod_b.ts"),
+      "export function valB(): number { return 20; }\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "a.test.ts"),
+      `import { test, expect } from "bun:test";
+import { valA } from "./mod_a";
+test("uses_a", () => { expect(valA()).toBe(10); });
+`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "b.test.ts"),
+      `import { test, expect } from "bun:test";
+import { valB } from "./mod_b";
+test("uses_b", () => { expect(valB()).toBe(20); });
+`,
+    );
+
+    sup = R.BunTestSupplier(tmpDir);
+    ctx = SKStore.Context::mcreate{};
+
+    s1 = R.runStageTick(ctx, "bun-demo", sup);
+    T.expectEq(s1.total, 2);
+    T.expectEq(s1.dirtyCount, 2);
+    T.expectTrue(s1.passed);
+
+    s2 = R.runStageTick(ctx, "bun-demo", sup);
+    T.expectEq(s2.dirtyCount, 0);
+    T.expectTrue(s2.passed);
+
+    // Edit mod_a.ts -> ONLY a.test.ts::uses_a re-runs (1/2 dirty)!
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "mod_a.ts"),
+      "export function valA(): number { return 5 + 5; }\n",
+    );
+    s3 = R.runStageTick(ctx, "bun-demo", sup);
+    T.expectEq(s3.dirtyCount, 1);
+    T.expectTrue(s3.passed)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+fun test_node_supplier_v8_coverage(): void {
+  if (system("command -v node >/dev/null 2>&1") != 0) return void;
+  tmpDir = `/tmp/sk-poly-node-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  try {
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "mod_a.mjs"),
+      "export function valA() { return 10; }\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "mod_b.mjs"),
+      "export function valB() { return 20; }\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "a.test.mjs"),
+      `import test from "node:test";
+import assert from "node:assert/strict";
+import { valA } from "./mod_a.mjs";
+test("uses_a", () => { assert.equal(valA(), 10); });
+`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "b.test.mjs"),
+      `import test from "node:test";
+import assert from "node:assert/strict";
+import { valB } from "./mod_b.mjs";
+test("uses_b", () => { assert.equal(valB(), 20); });
+`,
+    );
+
+    sup = R.NodeTestSupplier(tmpDir);
+    ctx = SKStore.Context::mcreate{};
+
+    s1 = R.runStageTick(ctx, "node-demo", sup);
+    T.expectEq(s1.total, 2);
+    T.expectEq(s1.dirtyCount, 2);
+    T.expectTrue(s1.passed);
+
+    s2 = R.runStageTick(ctx, "node-demo", sup);
+    T.expectEq(s2.dirtyCount, 0);
+    T.expectTrue(s2.passed);
+
+    // Edit mod_a.mjs -> ONLY a.test.mjs::uses_a re-runs (1/2 dirty) via NODE_V8_COVERAGE!
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "mod_a.mjs"),
+      "export function valA() { return 5 + 5; }\n",
+    );
+    s3 = R.runStageTick(ctx, "node-demo", sup);
+    T.expectEq(s3.dirtyCount, 1);
+    T.expectTrue(s3.passed)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+fun test_playwright_supplier_artifact_and_v8_coverage(): void {
+  repoRoot = Path.dirname(Path.dirname(kCrateDir));
+  pwBin = Path.join(repoRoot, "sql/ts/tests/node_modules/.bin/playwright");
+  pwNodeModules = Path.join(repoRoot, "sql/ts/tests/node_modules");
+  if (
+    !FileSystem.exists(pwBin) ||
+    system("command -v node >/dev/null 2>&1") != 0
+  ) {
+    return void
+  };
+
+  tmpDir = `/tmp/sk-poly-pw-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  try {
+    // Symlink existing @playwright/test node_modules so the test is hermetic and fast.
+    _ = system(`ln -s "${pwNodeModules}" "${tmpDir}/node_modules"`);
+    artifact = Path.join(tmpDir, "demo.wasm");
+    FileSystem.writeTextFile(artifact, "wasm-v1");
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "playwright.config.mjs"),
+      `export default { testDir: ".", projects: [{ name: "node" }] };\n`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "mod_a.mjs"),
+      "export function valA() { return 10; }\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "mod_b.mjs"),
+      "export function valB() { return 20; }\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "a.spec.mjs"),
+      `import { test, expect } from "@playwright/test";
+import { valA } from "./mod_a.mjs";
+test("pw_uses_a", () => { expect(valA()).toBe(10); });
+`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "b.spec.mjs"),
+      `import { test, expect } from "@playwright/test";
+import { valB } from "./mod_b.mjs";
+test("pw_uses_b", () => { expect(valB()).toBe(20); });
+`,
+    );
+
+    sup = R.PlaywrightTestSupplier(tmpDir, pwBin, Array[artifact]);
+    ctx = SKStore.Context::mcreate{};
+
+    // 1. Cold run: 2/2 dirty.
+    s1 = R.runStageTick(ctx, "pw-demo", sup);
+    T.expectEq(s1.total, 2);
+    T.expectEq(s1.dirtyCount, 2);
+    T.expectTrue(s1.passed);
+
+    // 2. Warm no-op: 0/2 dirty.
+    s2 = R.runStageTick(ctx, "pw-demo", sup);
+    T.expectEq(s2.dirtyCount, 0);
+    T.expectTrue(s2.passed);
+
+    // 3. Edit mod_a.mjs -> ONLY a.spec.mjs::node::pw_uses_a re-runs (1/2 dirty)!
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "mod_a.mjs"),
+      "export function valA() { return 5 + 5; }\n",
+    );
+    s3 = R.runStageTick(ctx, "pw-demo", sup);
+    T.expectEq(s3.dirtyCount, 1);
+    T.expectTrue(s3.passed);
+
+    // 4. Edit shared artifact demo.wasm -> BOTH tests re-run (2/2 dirty)!
+    FileSystem.writeTextFile(artifact, "wasm-v2");
+    s4 = R.runStageTick(ctx, "pw-demo", sup);
+    T.expectEq(s4.dirtyCount, 2);
+    T.expectTrue(s4.passed)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+fun test_rust_supplier_dep_info_and_artifacts(): void {
+  tmpDir = `/tmp/sk-poly-rust-${Ksuid::create()}`;
+  _ = system(
+    `mkdir -p "${tmpDir}/src" "${tmpDir}/tests" "${tmpDir}/target/debug/deps"`,
+  );
+  try {
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "Cargo.toml"),
+      "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    srcA = Path.join(tmpDir, "tests/alpha.rs");
+    srcB = Path.join(tmpDir, "tests/beta.rs");
+    artifact = Path.join(tmpDir, "libskip_ffi.a");
+    FileSystem.writeTextFile(srcA, "#[test]\nfn test_alpha() {}\n");
+    FileSystem.writeTextFile(srcB, "#[test]\nfn test_beta() {}\n");
+    FileSystem.writeTextFile(artifact, "ffi-v1");
+
+    // Emit realistic rustc dep-info `.d` files under target/debug/deps/.
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "target/debug/deps/alpha-1234.d"),
+      `target/debug/deps/alpha-1234: ${srcA}\n`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "target/debug/deps/beta-5678.d"),
+      `target/debug/deps/beta-5678: ${srcB}\n`,
+    );
+
+    // Lightweight mock `cargo` binary so the supplier runs identically whether
+    // or not `rustc`/`cargo` is installed on the host.
+    fakeCargo = Path.join(tmpDir, "fake_cargo.sh");
+    FileSystem.writeTextFile(
+      fakeCargo,
+      `#!/usr/bin/env bash
+if [[ "$*" == *"--list"* ]]; then
+  echo "Running tests/alpha.rs (target/debug/deps/alpha-1234)"
+  echo "test_alpha: test"
+  echo "Running tests/beta.rs (target/debug/deps/beta-5678)"
+  echo "test_beta: test"
+  exit 0
+fi
+exit 0
+`,
+    );
+    _ = system(`chmod +x "${fakeCargo}"`);
+
+    sup = R.RustTestSupplier(tmpDir, fakeCargo, Array[artifact]);
+    ctx = SKStore.Context::mcreate{};
+
+    // 1. Cold run: 2/2 dirty.
+    s1 = R.runStageTick(ctx, "rust-demo", sup);
+    T.expectEq(s1.total, 2);
+    T.expectEq(s1.dirtyCount, 2);
+    T.expectTrue(s1.passed);
+
+    // 2. Warm no-op: 0/2 dirty.
+    s2 = R.runStageTick(ctx, "rust-demo", sup);
+    T.expectEq(s2.dirtyCount, 0);
+    T.expectTrue(s2.passed);
+
+    // 3. Edit tests/alpha.rs -> ONLY alpha::test_alpha re-runs (1/2 dirty)!
+    FileSystem.writeTextFile(
+      srcA,
+      "#[test]\nfn test_alpha() { assert_eq!(1, 1); }\n",
+    );
+    s3 = R.runStageTick(ctx, "rust-demo", sup);
+    T.expectEq(s3.dirtyCount, 1);
+    T.expectTrue(s3.passed);
+
+    // 4. Edit shared Skip FFI archive libskip_ffi.a -> BOTH tests re-run (2/2 dirty)!
+    FileSystem.writeTextFile(artifact, "ffi-v2");
+    s4 = R.runStageTick(ctx, "rust-demo", sup);
+    T.expectEq(s4.dirtyCount, 2);
+    T.expectTrue(s4.passed)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+fun test_c_cpp_supplier_header_depfile(): void {
+  if (system("command -v clang >/dev/null 2>&1") != 0) return void;
+  tmpDir = `/tmp/sk-poly-cc-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  try {
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "hdr_a.h"),
+      "#define VAL_A 10\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "hdr_b.h"),
+      "#define VAL_B 20\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "test_a.c"),
+      "#include \"hdr_a.h\"\nint main(void) { return VAL_A == 10 ? 0 : 1; }\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "test_b.cpp"),
+      "#include \"hdr_b.h\"\nint main() { return VAL_B == 20 ? 0 : 1; }\n",
+    );
+
+    sup = R.CCppTestSupplier(tmpDir);
+    ctx = SKStore.Context::mcreate{};
+
+    s1 = R.runStageTick(ctx, "cc-demo", sup);
+    T.expectEq(s1.total, 2);
+    T.expectEq(s1.dirtyCount, 2);
+    T.expectTrue(s1.passed);
+
+    s2 = R.runStageTick(ctx, "cc-demo", sup);
+    T.expectEq(s2.dirtyCount, 0);
+    T.expectTrue(s2.passed);
+
+    // Edit hdr_a.h -> ONLY test_a.c re-runs (1/2 dirty) via clang -MD depfile!
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "hdr_a.h"),
+      "#define VAL_A (5 + 5)\n",
+    );
+    s3 = R.runStageTick(ctx, "cc-demo", sup);
+    T.expectEq(s3.dirtyCount, 1);
+    T.expectTrue(s3.passed)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+fun test_ocaml_supplier_ocamldep_closure(): void {
+  if (
+    system("command -v ocamlc >/dev/null 2>&1") != 0 ||
+    system("command -v ocamldep >/dev/null 2>&1") != 0
+  ) {
+    return void
+  };
+  tmpDir = `/tmp/sk-poly-ocaml-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  try {
+    FileSystem.writeTextFile(Path.join(tmpDir, "mod_a.ml"), "let val_a = 10\n");
+    FileSystem.writeTextFile(Path.join(tmpDir, "mod_b.ml"), "let val_b = 20\n");
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "test_a.ml"),
+      "let () = assert (Mod_a.val_a = 10)\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "test_b.ml"),
+      "let () = assert (Mod_b.val_b = 20)\n",
+    );
+
+    sup = R.OCamlTestSupplier(tmpDir);
+    ctx = SKStore.Context::mcreate{};
+
+    s1 = R.runStageTick(ctx, "ocaml-demo", sup);
+    T.expectEq(s1.total, 2);
+    T.expectEq(s1.dirtyCount, 2);
+    T.expectTrue(s1.passed);
+
+    s2 = R.runStageTick(ctx, "ocaml-demo", sup);
+    T.expectEq(s2.dirtyCount, 0);
+    T.expectTrue(s2.passed);
+
+    // Edit mod_a.ml -> ONLY test_a.ml re-runs (1/2 dirty) via ocamldep!
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "mod_a.ml"),
+      "let val_a = 5 + 5\n",
+    );
+    s3 = R.runStageTick(ctx, "ocaml-demo", sup);
+    T.expectEq(s3.dirtyCount, 1);
+    T.expectTrue(s3.passed)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+fun test_go_supplier_coverprofile(): void {
+  if (system("command -v go >/dev/null 2>&1") != 0) return void;
+  tmpDir = `/tmp/sk-poly-go-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  try {
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "go.mod"),
+      "module example.com/godemo\n\ngo 1.22\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "helper_a.go"),
+      "package godemo\nfunc ValA() int { return 10 }\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "helper_b.go"),
+      "package godemo\nfunc ValB() int { return 20 }\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "demo_test.go"),
+      `package godemo
+import "testing"
+func TestUsesA(t *testing.T) { if ValA() != 10 { t.Fail() } }
+func TestUsesB(t *testing.T) { if ValB() != 20 { t.Fail() } }
+`,
+    );
+
+    sup = R.GoTestSupplier(tmpDir);
+    ctx = SKStore.Context::mcreate{};
+
+    s1 = R.runStageTick(ctx, "go-demo", sup);
+    T.expectEq(s1.total, 2);
+    T.expectEq(s1.dirtyCount, 2);
+    T.expectTrue(s1.passed);
+
+    s2 = R.runStageTick(ctx, "go-demo", sup);
+    T.expectEq(s2.dirtyCount, 0);
+    T.expectTrue(s2.passed);
+
+    // Edit helper_a.go -> ONLY TestUsesA re-runs (1/2 dirty) via go test -coverprofile!
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "helper_a.go"),
+      "package godemo\nfunc ValA() int { return 5 + 5 }\n",
+    );
+    s3 = R.runStageTick(ctx, "go-demo", sup);
+    T.expectEq(s3.dirtyCount, 1);
+    T.expectTrue(s3.passed)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+fun test_jvm_supplier_javac_closure(): void {
+  if (
+    system("command -v javac >/dev/null 2>&1") != 0 ||
+    system("command -v java >/dev/null 2>&1") != 0
+  ) {
+    return void
+  };
+  tmpDir = `/tmp/sk-poly-jvm-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  try {
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "ModA.java"),
+      "public class ModA { public static int val() { return 10; } }\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "ModB.java"),
+      "public class ModB { public static int val() { return 20; } }\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "AlphaTest.java"),
+      "public class AlphaTest { public static void main(String[] args) { if (ModA.val() != 10) System.exit(1); } }\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "BetaTest.java"),
+      "public class BetaTest { public static void main(String[] args) { if (ModB.val() != 20) System.exit(1); } }\n",
+    );
+
+    sup = R.JvmTestSupplier(tmpDir);
+    ctx = SKStore.Context::mcreate{};
+
+    s1 = R.runStageTick(ctx, "jvm-demo", sup);
+    T.expectEq(s1.total, 2);
+    T.expectEq(s1.dirtyCount, 2);
+    T.expectTrue(s1.passed);
+
+    s2 = R.runStageTick(ctx, "jvm-demo", sup);
+    T.expectEq(s2.dirtyCount, 0);
+    T.expectTrue(s2.passed);
+
+    // Edit ModA.java -> ONLY AlphaTest re-runs (1/2 dirty) via javac closure!
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "ModA.java"),
+      "public class ModA { public static int val() { return 5 + 5; } }\n",
+    );
+    s3 = R.runStageTick(ctx, "jvm-demo", sup);
+    T.expectEq(s3.dirtyCount, 1);
+    T.expectTrue(s3.passed)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+fun test_zig_supplier_imports_and_artifacts(): void {
+  tmpDir = `/tmp/sk-poly-zig-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  try {
+    modA = Path.join(tmpDir, "mod_a.zig");
+    modB = Path.join(tmpDir, "mod_b.zig");
+    artifact = Path.join(tmpDir, "libskip_c.a");
+    FileSystem.writeTextFile(modA, "pub fn valA() i64 { return 10; }\n");
+    FileSystem.writeTextFile(modB, "pub fn valB() i64 { return 20; }\n");
+    FileSystem.writeTextFile(artifact, "c-v1");
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "test_a.zig"),
+      `const a = @import("mod_a.zig");\ntest "uses_a" { _ = a.valA(); }\n`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "test_b.zig"),
+      `const b = @import("mod_b.zig");\ntest "uses_b" { _ = b.valB(); }\n`,
+    );
+
+    fakeZig = Path.join(tmpDir, "fake_zig.sh");
+    FileSystem.writeTextFile(fakeZig, "#!/usr/bin/env bash\nexit 0\n");
+    _ = system(`chmod +x "${fakeZig}"`);
+
+    sup = R.ZigTestSupplier(tmpDir, fakeZig, Array[artifact]);
+    ctx = SKStore.Context::mcreate{};
+
+    s1 = R.runStageTick(ctx, "zig-demo", sup);
+    T.expectEq(s1.total, 2);
+    T.expectEq(s1.dirtyCount, 2);
+    T.expectTrue(s1.passed);
+
+    s2 = R.runStageTick(ctx, "zig-demo", sup);
+    T.expectEq(s2.dirtyCount, 0);
+    T.expectTrue(s2.passed);
+
+    // Edit mod_a.zig -> ONLY test_a.zig::uses_a re-runs (1/2 dirty)!
+    FileSystem.writeTextFile(modA, "pub fn valA() i64 { return 5 + 5; }\n");
+    s3 = R.runStageTick(ctx, "zig-demo", sup);
+    T.expectEq(s3.dirtyCount, 1);
+    T.expectTrue(s3.passed);
+
+    // Edit shared artifact -> BOTH tests re-run (2/2 dirty)!
+    FileSystem.writeTextFile(artifact, "c-v2");
+    s4 = R.runStageTick(ctx, "zig-demo", sup);
+    T.expectEq(s4.dirtyCount, 2);
+    T.expectTrue(s4.passed)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+fun test_python_supplier_per_function_same_file_invalidation(): void {
+  tmpDir = `/tmp/sk-rtest-pyfn-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  helpersPy = Path.join(tmpDir, "helpers.py");
+  testPy = Path.join(tmpDir, "test_fn.py");
+  try {
+    FileSystem.writeTextFile(
+      helpersPy,
+      "def helper_a():\n    return 10\n\ndef helper_b():\n    return 20\n",
+    );
+    FileSystem.writeTextFile(
+      testPy,
+      "import unittest\nimport helpers\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertGreater(helpers.helper_a(), 0)\n    def test_b(self):\n        self.assertEqual(helpers.helper_b(), 20)\n",
+    );
+
+    cwd = Environ.current_dir();
+    cand1 = Path.join(cwd, "suppliers/python_supplier.py");
+    supplierPath = if (FileSystem.exists(cand1)) {
+      cand1
+    } else {
+      Path.join(cwd, "skiplang/reactive-test/suppliers/python_supplier.py")
+    };
+    sup = R.SubprocessTestSupplier(Array["python3", supplierPath, tmpDir]);
+    ctx = SKStore.Context::mcreate{};
+
+    // Cold: 2/2 dirty.
+    s1 = R.runStageTick(ctx, "py-fn", sup);
+    T.expectEq(s1.total, 2);
+    T.expectEq(s1.dirtyCount, 2);
+    T.expectTrue(s1.passed);
+
+    // Warm: 0/2 dirty.
+    s2 = R.runStageTick(ctx, "py-fn", sup);
+    T.expectEq(s2.dirtyCount, 0);
+    T.expectTrue(s2.passed);
+
+    // Edit ONLY helper_a() inside the SAME file helpers.py -> ONLY test_a (1/2) re-runs!
+    FileSystem.writeTextFile(
+      helpersPy,
+      "def helper_a():\n    return 99\n\ndef helper_b():\n    return 20\n",
+    );
+    s3 = R.runStageTick(ctx, "py-fn", sup);
+    T.expectEq(s3.dirtyCount, 1);
+    T.expectTrue(s3.passed)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+fun test_node_supplier_per_function_same_file_invalidation(): void {
+  tmpDir = `/tmp/sk-rtest-nodefn-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  helpersMjs = Path.join(tmpDir, "helpers.mjs");
+  testMjs = Path.join(tmpDir, "fn.test.mjs");
+  try {
+    FileSystem.writeTextFile(
+      helpersMjs,
+      "export function helperA() {\n  return 10;\n}\nexport function helperB() {\n  return 20;\n}\n",
+    );
+    FileSystem.writeTextFile(
+      testMjs,
+      "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { helperA, helperB } from './helpers.mjs';\ntest('uses_a', () => { assert.ok(helperA() > 0); });\ntest('uses_b', () => { assert.equal(helperB(), 20); });\n",
+    );
+
+    sup = R.NodeTestSupplier(tmpDir);
+    ctx = SKStore.Context::mcreate{};
+
+    // Cold: 2/2 dirty.
+    s1 = R.runStageTick(ctx, "node-fn", sup);
+    T.expectEq(s1.total, 2);
+    T.expectEq(s1.dirtyCount, 2);
+    T.expectTrue(s1.passed);
+
+    // Warm: 0/2 dirty.
+    s2 = R.runStageTick(ctx, "node-fn", sup);
+    T.expectEq(s2.dirtyCount, 0);
+    T.expectTrue(s2.passed);
+
+    // Edit ONLY helperA() inside the SAME file helpers.mjs -> ONLY uses_a (1/2) re-runs!
+    FileSystem.writeTextFile(
+      helpersMjs,
+      "export function helperA() {\n  return 99;\n}\nexport function helperB() {\n  return 20;\n}\n",
+    );
+    s3 = R.runStageTick(ctx, "node-fn", sup);
+    T.expectEq(s3.dirtyCount, 1);
+    T.expectTrue(s3.passed)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+module end;
