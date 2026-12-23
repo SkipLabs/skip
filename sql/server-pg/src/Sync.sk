@@ -1,0 +1,311 @@
+module SkdbPg;
+
+fun escapeSqlString(s: String): String {
+  s.replace("'", "''")
+}
+
+fun quoteSqlIdent(ident: String): String {
+  escaped = ident.replace("\"", "\"\"");
+  `"${escaped}"`
+}
+
+fun formatRelName(rel: PgRelation): String {
+  if (rel.namespace.isEmpty() || rel.namespace == "public") {
+    quoteSqlIdent(rel.relation)
+  } else {
+    quoteSqlIdent(`${rel.namespace}.${rel.relation}`)
+  }
+}
+
+fun serialisePgValue(colValue: PgTupleData, colDef: PgColumn): String {
+  colValue match {
+  | PgTupleNull() -> "NULL"
+  | PgTupleUnchangedToast() ->
+    invariant_violation("Unexpected unchanged TOAST column in pgoutput tuple")
+  | PgTupleText(v) ->
+    colDef.dataType match {
+    | PgBool() ->
+      if (
+        v == "t" ||
+        v == "true" ||
+        v == "TRUE" ||
+        v == "'t'" ||
+        v == "'true'" ||
+        v == "'y'" ||
+        v == "'yes'" ||
+        v == "'on'" ||
+        v == "'1'" ||
+        v == "1"
+      ) {
+        "1"
+      } else {
+        "0"
+      }
+    | PgInt() -> v
+    | PgFloat() ->
+      lower = v.trim().lowercase();
+      if (lower == "nan") {
+        "NULL"
+      } else if (lower == "infinity" || lower == "+infinity") {
+        "9e999"
+      } else if (lower == "-infinity") {
+        "-9e999"
+      } else {
+        v
+      }
+    | PgText() -> `'${escapeSqlString(v)}'`
+    | PgUnsupported() ->
+      invariant_violation(
+        `Could not serialise unsupported PostgreSQL column '${colDef.name}'`,
+      )
+    }
+  }
+}
+
+private fun renderWherePred(
+  def: PgColumn,
+  colVal: PgTupleData,
+  allowUnchangedToast: Bool = false,
+): ?String {
+  colVal match {
+  | PgTupleNull() -> Some(`${quoteSqlIdent(def.name)} IS NULL`)
+  | PgTupleUnchangedToast() ->
+    if (allowUnchangedToast) {
+      None()
+    } else {
+      invariant_violation(
+        `Unchanged TOAST value in key predicate for column '${def.name}'`,
+      )
+    }
+  | PgTupleText _ ->
+    rendered = serialisePgValue(colVal, def);
+    if (rendered == "NULL") {
+      Some(`${quoteSqlIdent(def.name)} IS NULL`)
+    } else {
+      Some(`${quoteSqlIdent(def.name)} = ${rendered}`)
+    }
+  }
+}
+
+fun renderPgMsgSql(
+  msg: PgMsg,
+  relations: readonly Map<Int, PgRelation>,
+): ?String {
+  msg match {
+  | PgBegin _ -> Some("BEGIN TRANSACTION;\n")
+  | PgCommit _ -> Some("COMMIT;\n")
+  | PgRelation _
+  | PgOrigin _
+  | PgType _ ->
+    None()
+  | PgTruncate{relations => relIds} ->
+    stmts = mutable Vector<String>[];
+    for (rid in relIds) {
+      rel = relations.maybeGet(rid) match {
+      | Some(r) -> r
+      | None() -> invariant_violation(`Could not find relation for ${rid}`)
+      };
+      stmts.push(`DELETE FROM ${formatRelName(rel)};\n`)
+    };
+    if (stmts.isEmpty()) None() else Some(stmts.toArray().join(""))
+  | PgInsert{relationId, newTuple} ->
+    rel = relations.maybeGet(relationId) match {
+    | Some(r) -> r
+    | None() -> invariant_violation(`Could not find relation for ${relationId}`)
+    };
+    newTuple match {
+    | PgTupleNew(cols) ->
+      vals = mutable Vector<String>[];
+      for ((idx, colVal) in cols.items()) {
+        vals.push(serialisePgValue(colVal, rel.cols[idx]))
+      };
+      colNames = rel.cols.map(c -> quoteSqlIdent(c.name)).join(",");
+      valList = vals.toArray().join(",");
+      Some(
+        `INSERT INTO ${formatRelName(
+          rel,
+        )} (${colNames}) VALUES (${valList});\n`,
+      )
+    | _ -> invariant_violation("Unexpected tuple type for insert")
+    }
+  | PgDelete{relationId, oldTuple} ->
+    rel = relations.maybeGet(relationId) match {
+    | Some(r) -> r
+    | None() -> invariant_violation(`Could not find relation for ${relationId}`)
+    };
+    preds = mutable Vector<String>[];
+    oldTuple match {
+    | PgTupleKey(cols) ->
+      for ((idx, colVal) in cols.items()) {
+        colVal match {
+        | PgTupleText _
+        | PgTupleUnchangedToast() ->
+          def = rel.cols[idx];
+          renderWherePred(def, colVal, false).each(p -> preds.push(p))
+        | PgTupleNull() -> void
+        }
+      }
+    | PgTupleFull(cols) ->
+      for ((idx, colVal) in cols.items()) {
+        def = rel.cols[idx];
+        renderWherePred(def, colVal, !def.isKey).each(p -> preds.push(p))
+      }
+    | _ -> invariant_violation("Unexpected tuple type for delete")
+    };
+    if (preds.isEmpty()) {
+      invariant_violation(
+        `Refusing to emit DELETE on ${rel.relation} with empty WHERE predicate`,
+      )
+    };
+    Some(
+      `DELETE FROM ${formatRelName(rel)} WHERE ${preds
+        .toArray()
+        .join(" AND ")};\n`,
+    )
+  | PgUpdate{relationId, oldTuple, newTuple} ->
+    rel = relations.maybeGet(relationId) match {
+    | Some(r) -> r
+    | None() -> invariant_violation(`Could not find relation for ${relationId}`)
+    };
+    newCols = newTuple match {
+    | PgTupleNew(c) -> c
+    | _ -> invariant_violation("Unexpected tuple type for update new")
+    };
+    preds = mutable Vector<String>[];
+    oldTuple match {
+    | None() ->
+      for ((idx, def) in rel.cols.items()) {
+        if (def.isKey) {
+          renderWherePred(def, newCols[idx], false).each(p -> preds.push(p))
+        }
+      }
+    | Some(PgTupleKey(cols)) ->
+      for ((idx, colVal) in cols.items()) {
+        colVal match {
+        | PgTupleText _
+        | PgTupleUnchangedToast() ->
+          def = rel.cols[idx];
+          renderWherePred(def, colVal, false).each(p -> preds.push(p))
+        | PgTupleNull() -> void
+        }
+      }
+    | Some(PgTupleFull(cols)) ->
+      for ((idx, colVal) in cols.items()) {
+        def = rel.cols[idx];
+        renderWherePred(def, colVal, !def.isKey).each(p -> preds.push(p))
+      }
+    | Some(_) -> invariant_violation("Unexpected tuple type for update old")
+    };
+    sets = mutable Vector<String>[];
+    for ((idx, colVal) in newCols.items()) {
+      colVal match {
+      | PgTupleUnchangedToast() -> void
+      | _ ->
+        def = rel.cols[idx];
+        sets.push(
+          `${quoteSqlIdent(def.name)} = ${serialisePgValue(colVal, def)}`,
+        )
+      }
+    };
+    if (sets.isEmpty()) {
+      return None()
+    };
+    if (preds.isEmpty()) {
+      invariant_violation(
+        `Refusing to emit UPDATE on ${rel.relation} with empty WHERE predicate`,
+      )
+    };
+    Some(
+      `UPDATE ${formatRelName(rel)} SET ${sets
+        .toArray()
+        .join(",")} WHERE ${preds.toArray().join(" AND ")};\n`,
+    )
+  }
+}
+
+mutable class PgToSkdbSync(
+  skdbPath: String,
+  dbPath: String,
+  private mutable currentProc: ?mutable Posix.Popen = None(),
+) {
+  private untracked mutable fun cleanupProc(): void {
+    this.currentProc.each(p -> {
+      p.stdin.each(f -> f.close());
+      p.kill();
+      _ = p.wait()
+    });
+    this.!currentProc = None()
+  }
+
+  untracked mutable fun handleMsg(
+    msg: PgMsg,
+    relations: readonly Map<Int, PgRelation>,
+  ): Result<void, IO.Error> {
+    msg match {
+    | PgBegin _ ->
+      this.cleanupProc();
+      proc = Posix.Popen::create{
+        args => Array[this.skdbPath, "--data", this.dbPath, "--format=sql"],
+        stdin => true,
+        stdout => false,
+        stderr => false,
+      }?;
+      this.!currentProc = Some(proc);
+      proc.stdin match {
+      | Some(f) ->
+        f.write_all("BEGIN TRANSACTION;\n".bytes()) match {
+        | Success _ -> Success(void)
+        | Failure(err) ->
+          this.cleanupProc();
+          Failure(err)
+        }
+      | None() ->
+        this.cleanupProc();
+        Failure(IO.Error(32)) // EPIPE
+      }
+    | PgCommit _ ->
+      this.currentProc match {
+      | None() -> Success(void)
+      | Some(p) ->
+        this.!currentProc = None();
+        writeRes = p.stdin match {
+        | Some(f) ->
+          r = f.write_all("COMMIT;\n".bytes());
+          f.close();
+          r
+        | None() -> Failure(IO.Error(32))
+        };
+        status = p.wait();
+        writeRes?;
+        status match {
+        | Posix.WExited(0) -> Success(void)
+        | _ ->
+          Failure(IO.Error(5)) // EIO: skdb commit failed
+        }
+      }
+    | _ ->
+      renderPgMsgSql(msg, relations) match {
+      | None() -> Success(void)
+      | Some(sql) ->
+        this.currentProc match {
+        | None() -> Success(void)
+        | Some(p) ->
+          p.stdin match {
+          | Some(f) ->
+            f.write_all(sql.bytes()) match {
+            | Success _ -> Success(void)
+            | Failure(err) ->
+              this.cleanupProc();
+              Failure(err)
+            }
+          | None() ->
+            this.cleanupProc();
+            Failure(IO.Error(32))
+          }
+        }
+      }
+    }
+  }
+}
+
+module end;

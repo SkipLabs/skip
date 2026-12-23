@@ -1381,6 +1381,15 @@ def build_pkg_step(
             "--no-install-recommends pkg-config libssl-dev openssl; "
             "fi"
         )
+    if pkg_dir == "sql/server-pg":
+        cmds.append(
+            "if ! command -v pkg-config >/dev/null 2>&1 "
+            "|| ! pkg-config --exists libpq; then "
+            "apt-get update -qq && "
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y "
+            "--no-install-recommends pkg-config libpq-dev; "
+            "fi"
+        )
 
     if mode == "tests":
         cc_flag = " --candidate-compiler" if candidate_compiler else ""

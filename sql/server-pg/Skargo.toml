@@ -1,0 +1,21 @@
+[package]
+name = "skdb-pg"
+version = "0.1.0"
+
+[[bin]]
+name = "skdb-pg-sync"
+main = "SkdbPg.main"
+
+[dependencies]
+std = { path = "../../skiplang/prelude" }
+
+[dev-dependencies]
+sktest = { path = "../../skiplang/sktest" }
+
+[build]
+[[build.c]]
+name = "skpg_libpq"
+target = "native"
+sources = ["csrc/skpg_repl.c"]
+flags = ["recommended-c"]
+pkg-config = ["libpq"]
