@@ -1,0 +1,604 @@
+module alias T = SKTest;
+module alias H = SKDBTestHelpers;
+
+module SKDBDiffTests;
+
+private fun hasSqlite3(): Bool {
+  system("command -v sqlite3 >/dev/null 2>&1") == 0
+}
+
+private fun sortNumericLines(s: String): String {
+  (_, out, _) = H.runExternalCmd(Array["sort", "-n"], s);
+  out
+}
+
+private fun maxViewIndex(viewsSql: String): Int {
+  best = 0;
+  for (line in viewsSql.split("\n")) {
+    if (line.contains("CREATE REACTIVE VIEW V")) {
+      rest = line.split("CREATE REACTIVE VIEW V")[1];
+      numStr = rest.split(" ")[0];
+      n = numStr.toInt();
+      if (n > best) !best = n
+    }
+  };
+  best
+}
+
+private fun runDiffCase(
+  testId: String,
+  useSqlite: Bool,
+  creationScript: String,
+  viewsScript: String,
+  moreScripts: Array<String>,
+): void {
+  H.withTempDir(`diff-${testId}`, dir -> {
+    db = Path.join(dir, "db");
+    viewsSql = H.readSqlFile(viewsScript);
+    nviews = maxViewIndex(viewsSql);
+
+    (ok0, _, err0) = H.runSkdbCli(Array["--init", db]);
+    T.expectTrue(ok0, err0);
+
+    (ok1, _, err1) = H.runSkdbCli(
+      Array["--always-allow-joins", "--data", db],
+      H.readSqlFile(creationScript) + "\n" + viewsSql,
+    );
+    T.expectTrue(ok1, `${testId} creation failed: ${err1}`);
+
+    for (i in Range(0, nviews + 1)) {
+      updPath = Path.join(dir, `V${i}`);
+      (okS, _, errS) = H.runSkdbCli(
+        Array[
+          "--always-allow-joins",
+          "--data",
+          db,
+          "subscribe",
+          `V${i}`,
+          "--connect",
+          "--updates",
+          updPath,
+        ],
+      );
+      T.expectTrue(okS, `${testId} subscribe V${i} failed: ${errS}`)
+    };
+
+    moreBuf = mutable Vector<String>[];
+    for (s in moreScripts) {
+      moreBuf.push(H.readSqlFile(s))
+    };
+    (ok2, _, err2) = H.runSkdbCli(
+      Array["--always-allow-joins", "--data", db],
+      moreBuf.join("\n"),
+    );
+    T.expectTrue(ok2, `${testId} inserts failed: ${err2}`);
+
+    selectsBuf = mutable Vector<String>[];
+    for (i in Range(0, nviews + 1)) {
+      selectsBuf.push(`select '__SKDB_VIEW_SEP_${i}__';`);
+      selectsBuf.push(`select * from V${i};`)
+    };
+    (ok3, selectOut, err3) = H.runSkdbCli(
+      Array["--always-allow-joins", "--data", db],
+      selectsBuf.join("\n") + "\n",
+    );
+    T.expectTrue(ok3, `${testId} selects failed: ${err3}`);
+
+    perViewSelect = mutable Map<Int, mutable Vector<String>>[];
+    curViewIdx = -1;
+    allSelectLines = mutable Vector<String>[];
+    for (line in selectOut.stripSuffix("\n").split("\n")) {
+      if (line.startsWith("__SKDB_VIEW_SEP_") && line.endsWith("__")) {
+        idxStr = line.stripPrefix("__SKDB_VIEW_SEP_").stripSuffix("__");
+        !curViewIdx = idxStr.toInt();
+        perViewSelect.set(curViewIdx, mutable Vector<String>[])
+      } else if (curViewIdx >= 0) {
+        perViewSelect[curViewIdx].push(line);
+        allSelectLines.push(line)
+      }
+    };
+    allSelectText = if (allSelectLines.isEmpty()) {
+      ""
+    } else {
+      `${allSelectLines.join("\n")}\n`
+    };
+    kk1 = sortNumericLines(allSelectText);
+
+    for (i in Range(0, nviews + 1)) {
+      updPath = Path.join(dir, `V${i}`);
+      updData = FileSystem.readTextFile(updPath);
+      (okR, repOut, errR) = H.runSkdbCli(Array["replay"], updData);
+      T.expectTrue(okR, `${testId} replay V${i} failed: ${errR}`);
+      selViewLines = perViewSelect.maybeGet(i) match {
+      | Some(v) -> if (v.isEmpty()) "" else `${v.join("\n")}\n`
+      | None() -> ""
+      };
+      T.expectEq(
+        sortNumericLines(selViewLines),
+        sortNumericLines(repOut),
+        `${testId} (${viewsScript}) V${i} replay mismatch`,
+      )
+    };
+
+    if (useSqlite && hasSqlite3()) {
+      selects2 = viewsSql
+        .split("\n")
+        .map(line -> {
+          if (line.startsWith("CREATE REACTIVE VIEW V")) {
+            parts = line.split(" AS ");
+            if (parts.size() >= 2) {
+              parts.slice(1, parts.size()).join(" AS ")
+            } else {
+              line
+            }
+          } else {
+            line
+          }
+        })
+        .join("\n");
+      sqliteInput =
+        H.readSqlFile(creationScript) +
+        "\n" +
+        moreBuf.join("\n") +
+        "\n" +
+        selects2 +
+        "\n";
+      (sqOk, sqOut, sqErr) = H.runExternalCmd(Array["sqlite3"], sqliteInput);
+      T.expectTrue(sqOk, `${testId} sqlite3 failed: ${sqErr}`);
+      kk2 = sortNumericLines(sqOut);
+      T.expectEq(kk1, kk2, `${testId} (${viewsScript}) sqlite3 mismatch`)
+    }
+  })
+}
+
+@test
+fun test_diff_01(): void {
+  runDiffCase(
+    "01",
+    true,
+    "test/diff/select2_create.sql",
+    "test/diff/select2_min_views.sql",
+    Array["test/diff/select2_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_02(): void {
+  runDiffCase(
+    "02",
+    true,
+    "test/diff/select2_create.sql",
+    "test/diff/select2_min_views.sql",
+    Array["test/diff/select2_inserts.sql", "test/diff/select2_deletes.sql"],
+  )
+}
+
+@test
+fun test_diff_03(): void {
+  runDiffCase(
+    "03",
+    true,
+    "test/diff/select2_create.sql",
+    "test/diff/select2_min_views.sql",
+    Array[
+      "test/diff/select2_inserts.sql",
+      "test/diff/select2_deletes.sql",
+      "test/diff/select2_inserts.sql",
+    ],
+  )
+}
+
+@test
+fun test_diff_04(): void {
+  runDiffCase(
+    "04",
+    true,
+    "test/diff/select1_create.sql",
+    "test/diff/select1_views.sql",
+    Array["test/diff/select1_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_05(): void {
+  runDiffCase(
+    "05",
+    true,
+    "test/diff/select1_float_create.sql",
+    "test/diff/select1_float_views.sql",
+    Array["test/diff/select1_float_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_06(): void {
+  runDiffCase(
+    "06",
+    true,
+    "test/diff/select2_create.sql",
+    "test/diff/select2_views.sql",
+    Array["test/diff/select2_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_07(): void {
+  runDiffCase(
+    "07",
+    true,
+    "test/diff/select3_create.sql",
+    "test/diff/select3_views.sql",
+    Array["test/diff/select3_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_08(): void {
+  runDiffCase(
+    "08",
+    true,
+    "test/diff/select3_create.sql",
+    "test/diff/select3_views.sql",
+    Array[
+      "test/diff/select3_inserts.sql",
+      "test/diff/select3_partial_delete.sql",
+    ],
+  )
+}
+
+@test
+fun test_diff_09(): void {
+  runDiffCase(
+    "09",
+    true,
+    "test/diff/select4.1-create.sql",
+    "test/diff/select4.1-views.sql",
+    Array["test/diff/select4.1-inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_10(): void {
+  runDiffCase(
+    "10",
+    true,
+    "test/diff/select5.1-create.sql",
+    "test/diff/select5.1-views.sql",
+    Array["test/diff/select5.1-inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_11(): void {
+  runDiffCase(
+    "11",
+    true,
+    "test/diff/groupby_create.sql",
+    "test/diff/groupby_views.sql",
+    Array["test/diff/groupby_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_12(): void {
+  runDiffCase(
+    "12",
+    true,
+    "test/diff/groupby_create.sql",
+    "test/diff/groupby_views.sql",
+    Array["test/diff/groupby_inserts.sql", "test/diff/groupby_delete.sql"],
+  )
+}
+
+@test
+fun test_diff_13(): void {
+  runDiffCase(
+    "13",
+    true,
+    "test/diff/slt_good_0_create.sql",
+    "test/diff/slt_good_0_views.sql",
+    Array["test/diff/slt_good_0_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_14(): void {
+  runDiffCase(
+    "14",
+    false,
+    "test/diff/select2_create.sql",
+    "test/diff/select2_min_views_limit1.sql",
+    Array["test/diff/select2_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_15(): void {
+  runDiffCase(
+    "15",
+    false,
+    "test/diff/select2_create.sql",
+    "test/diff/select2_min_views_limit1.sql",
+    Array["test/diff/select2_inserts.sql", "test/diff/select2_deletes.sql"],
+  )
+}
+
+@test
+fun test_diff_16(): void {
+  runDiffCase(
+    "16",
+    false,
+    "test/diff/select2_create.sql",
+    "test/diff/select2_min_views_limit1.sql",
+    Array[
+      "test/diff/select2_inserts.sql",
+      "test/diff/select2_deletes.sql",
+      "test/diff/select2_inserts.sql",
+    ],
+  )
+}
+
+@test
+fun test_diff_17(): void {
+  runDiffCase(
+    "17",
+    false,
+    "test/diff/select1_create.sql",
+    "test/diff/select1_views_limit1.sql",
+    Array["test/diff/select1_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_18(): void {
+  runDiffCase(
+    "18",
+    false,
+    "test/diff/select1_float_create.sql",
+    "test/diff/select1_float_views_limit1.sql",
+    Array["test/diff/select1_float_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_19(): void {
+  runDiffCase(
+    "19",
+    false,
+    "test/diff/select2_create.sql",
+    "test/diff/select2_views_limit1.sql",
+    Array["test/diff/select2_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_20(): void {
+  runDiffCase(
+    "20",
+    false,
+    "test/diff/select3_create.sql",
+    "test/diff/select3_views_limit1.sql",
+    Array["test/diff/select3_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_21(): void {
+  runDiffCase(
+    "21",
+    false,
+    "test/diff/select3_create.sql",
+    "test/diff/select3_views_limit1.sql",
+    Array[
+      "test/diff/select3_inserts.sql",
+      "test/diff/select3_partial_delete.sql",
+    ],
+  )
+}
+
+@test
+fun test_diff_22(): void {
+  runDiffCase(
+    "22",
+    false,
+    "test/diff/select4.1-create.sql",
+    "test/diff/select4.1-views_limit1.sql",
+    Array["test/diff/select4.1-inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_23(): void {
+  runDiffCase(
+    "23",
+    false,
+    "test/diff/select5.1-create.sql",
+    "test/diff/select5.1-views_limit1.sql",
+    Array["test/diff/select5.1-inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_24(): void {
+  runDiffCase(
+    "24",
+    false,
+    "test/diff/groupby_create.sql",
+    "test/diff/groupby_views_limit1.sql",
+    Array["test/diff/groupby_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_25(): void {
+  runDiffCase(
+    "25",
+    false,
+    "test/diff/groupby_create.sql",
+    "test/diff/groupby_views_limit1.sql",
+    Array["test/diff/groupby_inserts.sql", "test/diff/groupby_delete.sql"],
+  )
+}
+
+@test
+fun test_diff_26(): void {
+  runDiffCase(
+    "26",
+    false,
+    "test/diff/slt_good_0_create.sql",
+    "test/diff/slt_good_0_views_limit1.sql",
+    Array["test/diff/slt_good_0_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_27(): void {
+  runDiffCase(
+    "27",
+    false,
+    "test/diff/select2_create.sql",
+    "test/diff/select2_min_views_limit5.sql",
+    Array["test/diff/select2_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_28(): void {
+  runDiffCase(
+    "28",
+    false,
+    "test/diff/select2_create.sql",
+    "test/diff/select2_min_views_limit5.sql",
+    Array["test/diff/select2_inserts.sql", "test/diff/select2_deletes.sql"],
+  )
+}
+
+@test
+fun test_diff_29(): void {
+  runDiffCase(
+    "29",
+    false,
+    "test/diff/select2_create.sql",
+    "test/diff/select2_min_views_limit5.sql",
+    Array[
+      "test/diff/select2_inserts.sql",
+      "test/diff/select2_deletes.sql",
+      "test/diff/select2_inserts.sql",
+    ],
+  )
+}
+
+@test
+fun test_diff_30(): void {
+  runDiffCase(
+    "30",
+    false,
+    "test/diff/select1_create.sql",
+    "test/diff/select1_views_limit5.sql",
+    Array["test/diff/select1_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_31(): void {
+  runDiffCase(
+    "31",
+    false,
+    "test/diff/select1_float_create.sql",
+    "test/diff/select1_float_views_limit5.sql",
+    Array["test/diff/select1_float_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_32(): void {
+  runDiffCase(
+    "32",
+    false,
+    "test/diff/select2_create.sql",
+    "test/diff/select2_views_limit5.sql",
+    Array["test/diff/select2_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_33(): void {
+  runDiffCase(
+    "33",
+    false,
+    "test/diff/select3_create.sql",
+    "test/diff/select3_views_limit5.sql",
+    Array["test/diff/select3_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_34(): void {
+  runDiffCase(
+    "34",
+    false,
+    "test/diff/select3_create.sql",
+    "test/diff/select3_views_limit5.sql",
+    Array[
+      "test/diff/select3_inserts.sql",
+      "test/diff/select3_partial_delete.sql",
+    ],
+  )
+}
+
+@test
+fun test_diff_35(): void {
+  runDiffCase(
+    "35",
+    false,
+    "test/diff/select4.1-create.sql",
+    "test/diff/select4.1-views_limit5.sql",
+    Array["test/diff/select4.1-inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_36(): void {
+  runDiffCase(
+    "36",
+    false,
+    "test/diff/select5.1-create.sql",
+    "test/diff/select5.1-views_limit5.sql",
+    Array["test/diff/select5.1-inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_37(): void {
+  runDiffCase(
+    "37",
+    false,
+    "test/diff/groupby_create.sql",
+    "test/diff/groupby_views_limit5.sql",
+    Array["test/diff/groupby_inserts.sql"],
+  )
+}
+
+@test
+fun test_diff_38(): void {
+  runDiffCase(
+    "38",
+    false,
+    "test/diff/groupby_create.sql",
+    "test/diff/groupby_views_limit5.sql",
+    Array["test/diff/groupby_inserts.sql", "test/diff/groupby_delete.sql"],
+  )
+}
+
+@test
+fun test_diff_39(): void {
+  runDiffCase(
+    "39",
+    false,
+    "test/diff/slt_good_0_create.sql",
+    "test/diff/slt_good_0_views_limit5.sql",
+    Array["test/diff/slt_good_0_inserts.sql"],
+  )
+}
+
+module end;

@@ -1,0 +1,131 @@
+module alias T = SKTest;
+module alias H = SKDBTestHelpers;
+
+module SKDBNoAclReplicationTests;
+
+private fun setupServer(serverDb: String): void {
+  (ok0, _, err0) = H.runSkdbCli(Array["--init", serverDb]);
+  T.expectTrue(ok0, err0);
+  (ok1, _, err1) = H.runSkdbCli(
+    Array["--data", serverDb],
+    H.readSqlFile("privacy/init.sql"),
+  );
+  T.expectTrue(ok1, err1);
+  // Matches `sql/test_no_acl_replication.sh`: no `skdb_author` or custom group
+  // ACLs are configured; `skdb_access = 'read-write'` grants default access to
+  // non-root `test_user` under `privacy/init.sql`.
+  (ok2, _, err2) = H.runSkdbCli(
+    Array["--data", serverDb],
+    "INSERT INTO skdb_users VALUES('test_user', 'pass');\n" +
+      "CREATE TABLE test (id INTEGER PRIMARY KEY, note TEXT, skdb_access TEXT);\n",
+  );
+  T.expectTrue(ok2, err2)
+}
+
+private fun setupLocal(localDb: String, updatesPath: String): void {
+  (ok0, _, err0) = H.runSkdbCli(Array["--init", localDb]);
+  T.expectTrue(ok0, err0);
+  (ok1, _, err1) = H.runSkdbCli(
+    Array["--data", localDb],
+    "CREATE TABLE test (id INTEGER PRIMARY KEY, note TEXT, skdb_access TEXT);\n",
+  );
+  T.expectTrue(ok1, err1);
+  (ok2, _, err2) = H.runSkdbCli(
+    Array[
+      "subscribe",
+      "--format=csv",
+      "--data",
+      localDb,
+      "--connect",
+      "--updates",
+      updatesPath,
+      "test",
+    ],
+  );
+  T.expectTrue(ok2, err2)
+}
+
+private fun countLinesContaining(text: String, needle: String): Int {
+  cnt = 0;
+  for (line in text.split("\n")) {
+    if (line.contains(needle)) !cnt = cnt + 1
+  };
+  cnt
+}
+
+@test
+fun test_server_accepts_write_no_access_no_author_cols(): void {
+  H.withTempDir("noacl-write", dir -> {
+    serverDb = Path.join(dir, "server.db");
+    localDb = Path.join(dir, "local.db");
+    updates = Path.join(dir, "updates");
+
+    setupServer(serverDb);
+    setupLocal(localDb, updates);
+
+    (okIns, _, errIns) = H.runSkdbCli(
+      Array["--data", localDb],
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    T.expectTrue(okIns, errIns);
+
+    (okRep, _, errRep) = H.runSkdbCli(
+      Array["write-csv", "--data", serverDb, "--user", "test_user"],
+      FileSystem.readTextFile(updates),
+    );
+    T.expectTrue(okRep, errRep);
+
+    (okQ, outQ, errQ) = H.runSkdbCli(
+      Array["--data", serverDb],
+      "SELECT * FROM test;\n",
+    );
+    T.expectTrue(okQ, errQ);
+    T.expectEq(countLinesContaining(outQ, "hello"), 1, outQ)
+  })
+}
+
+@test
+fun test_server_tails_no_access_no_author_cols(): void {
+  H.withTempDir("noacl-tail", dir -> {
+    serverDb = Path.join(dir, "server.db");
+    localDb = Path.join(dir, "local.db");
+    updates = Path.join(dir, "updates");
+
+    setupServer(serverDb);
+    setupLocal(localDb, updates);
+
+    (okIns, _, errIns) = H.runSkdbCli(
+      Array["--data", localDb],
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    T.expectTrue(okIns, errIns);
+
+    (okRep, _, errRep) = H.runSkdbCli(
+      Array["write-csv", "--data", serverDb, "--user", "test_user"],
+      FileSystem.readTextFile(updates),
+    );
+    T.expectTrue(okRep, errRep);
+
+    (okSub, subOut, errSub) = H.runSkdbCli(
+      Array["--data", serverDb, "subscribe", "--connect", "test"],
+    );
+    T.expectTrue(okSub, errSub);
+    session = subOut.trim();
+
+    (okT, outT, errT) = H.runSkdbCli(
+      Array[
+        "--data",
+        serverDb,
+        "tail",
+        "--user",
+        "test_user",
+        "--format=csv",
+        session,
+      ],
+    );
+    T.expectTrue(okT, errT);
+    T.expectEq(countLinesContaining(outT, "hello"), 1, outT)
+  })
+}
+
+module end;

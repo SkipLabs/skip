@@ -1,0 +1,207 @@
+module alias T = SKTest;
+module alias H = SKDBTestHelpers;
+
+module SKDBConcurrentAndMemoryTests;
+
+private fun sumIntegerLines(out: String): Int {
+  total = 0;
+  for (line in out.split("\n")) {
+    trimmed = line.trim();
+    if (!trimmed.isEmpty()) {
+      trimmed.toIntOption().each(v -> !total = total + v)
+    }
+  };
+  total
+}
+
+@test
+fun test_memory_compaction_and_delete(): void {
+  H.withTempDir("memory-compact", dir -> {
+    db = Path.join(dir, "test.db");
+    (ok0, _, err0) = H.runSkdbCli(Array["--init", db]);
+    T.expectTrue(ok0, err0);
+
+    (ok1, _, err1) = H.runSkdbCli(
+      Array["--data", db],
+      "create table t1 (a INTEGER);\n",
+    );
+    T.expectTrue(ok1, err1);
+
+    inserts = mutable Vector<String>["begin transaction;"];
+    for (i in Range(1, 2001)) {
+      inserts.push(`insert into t1 values (${i});`)
+    };
+    inserts.push("commit;");
+    (ok2, _, err2) = H.runSkdbCli(
+      Array["--data", db],
+      inserts.join("\n") + "\n",
+    );
+    T.expectTrue(ok2, err2);
+
+    (okS1, outS1, errS1) = H.runSkdbCli(Array["size", "--data", db]);
+    T.expectTrue(okS1, errS1);
+    size1 = outS1.trim().toInt();
+
+    (okC1, _, errC1) = H.runSkdbCli(Array["compact", "--data", db]);
+    T.expectTrue(okC1, errC1);
+    (okS2, outS2, errS2) = H.runSkdbCli(Array["size", "--data", db]);
+    T.expectTrue(okS2, errS2);
+    size2 = outS2.trim().toInt();
+
+    (okDel, _, errDel) = H.runSkdbCli(
+      Array["--data", db],
+      "delete from t1 where a > 0;\n",
+    );
+    T.expectTrue(okDel, errDel);
+    (okC2, _, errC2) = H.runSkdbCli(Array["compact", "--data", db]);
+    T.expectTrue(okC2, errC2);
+    (okS3, outS3, errS3) = H.runSkdbCli(Array["size", "--data", db]);
+    T.expectTrue(okS3, errS3);
+    size3 = outS3.trim().toInt();
+
+    T.expectTrue(size2 <= size1, `expected ${size2} <= ${size1} after compact`);
+    T.expectTrue(size3 <= size2, `expected ${size3} <= ${size2} after delete`)
+  })
+}
+
+private fun runConcurrentWorkers(
+  db: String,
+  workerCount: Int,
+  sqlForWorker: Int -> String,
+): void {
+  (bin, env) = H.locateSkdbCli();
+  procs = mutable Vector<mutable Posix.Popen>[];
+  try {
+    for (i in Range(0, workerCount)) {
+      sql = sqlForWorker(i);
+      p = Posix.Popen::create{
+        args => Array[bin, "--data", db],
+        env,
+        cwd => Some(H.kSqlDir),
+        stdin => true,
+        stdout => true,
+        stderr => true,
+      }.fromSuccess();
+      p.stdin.fromSome().write_all(sql.bytes()).fromSuccess();
+      p.stdin.fromSome().close();
+      procs.push(p)
+    };
+    for (p in procs) {
+      _ = p.stdout.fromSome().read_to_string();
+      err = p.stderr.fromSome().read_to_string().fromSuccess();
+      T.expectTrue(p.wait().success(), `concurrent worker failed: ${err}`)
+    }
+  } finally {
+    for (p in procs) {
+      _ = p.poll() match {
+      | None() ->
+        _ = p.kill(Posix.SIGTERM());
+        _ = p.wait()
+      | Some(_) -> void
+      }
+    }
+  }
+}
+
+@test
+fun test_concurrent_inserts(): void {
+  H.withTempDir("conc-inserts", dir -> {
+    db = Path.join(dir, "test.db");
+    (ok0, _, err0) = H.runSkdbCli(Array["--init", db]);
+    T.expectTrue(ok0, err0);
+    (ok1, _, err1) = H.runSkdbCli(
+      Array["--data", db],
+      H.readSqlFile("test/concurrent/inserts/create.sql"),
+    );
+    T.expectTrue(ok1, err1);
+
+    insertsSql = H.readSqlFile("test/concurrent/inserts/inserts.sql");
+    runConcurrentWorkers(db, 4, _ -> insertsSql);
+
+    (okQ, outQ, errQ) = H.runSkdbCli(
+      Array["--data", db],
+      "SELECT * FROM t1;\n",
+    );
+    T.expectTrue(okQ, errQ);
+    T.expectEq(sumIntegerLines(outQ), 65536)
+  })
+}
+
+@test
+fun test_concurrent_sum(): void {
+  H.withTempDir("conc-sum", dir -> {
+    db = Path.join(dir, "test.db");
+    (ok0, _, err0) = H.runSkdbCli(Array["--init", db]);
+    T.expectTrue(ok0, err0);
+    (ok1, _, err1) = H.runSkdbCli(
+      Array["--data", db],
+      H.readSqlFile("test/concurrent/sum/create.sql"),
+    );
+    T.expectTrue(ok1, err1);
+
+    insertsSql = H.readSqlFile("test/concurrent/sum/inserts.sql");
+    runConcurrentWorkers(db, 10, _ -> insertsSql);
+
+    (okQ, outQ, errQ) = H.runSkdbCli(
+      Array["--data", db],
+      "SELECT * FROM t1;\n",
+    );
+    T.expectTrue(okQ, errQ);
+    T.expectEq(sumIntegerLines(outQ), 1099511627776)
+  })
+}
+
+@test
+fun test_concurrent_sum_transaction(): void {
+  H.withTempDir("conc-sum-tx", dir -> {
+    db = Path.join(dir, "test.db");
+    (ok0, _, err0) = H.runSkdbCli(Array["--init", db]);
+    T.expectTrue(ok0, err0);
+    (ok1, _, err1) = H.runSkdbCli(
+      Array["--data", db],
+      H.readSqlFile("test/concurrent/sum_transaction/create.sql"),
+    );
+    T.expectTrue(ok1, err1);
+
+    insertsSql = H.readSqlFile("test/concurrent/sum_transaction/inserts.sql");
+    runConcurrentWorkers(db, 100, _ -> insertsSql);
+
+    (okQ, outQ, errQ) = H.runSkdbCli(
+      Array["--data", db],
+      "SELECT * FROM t1;\n",
+    );
+    T.expectTrue(okQ, errQ);
+    T.expectEq(sumIntegerLines(outQ), 2054)
+  })
+}
+
+@test
+fun test_concurrent_sync(): void {
+  H.withTempDir("conc-sync", dir -> {
+    db = Path.join(dir, "test.db");
+    (ok0, _, err0) = H.runSkdbCli(Array["--init", db]);
+    T.expectTrue(ok0, err0);
+    (ok1, _, err1) = H.runSkdbCli(
+      Array["--data", db],
+      "create table t1(a INTEGER);\n",
+    );
+    T.expectTrue(ok1, err1);
+
+    runConcurrentWorkers(db, 101, i -> {
+      lines = mutable Vector<String>[];
+      for (v in Range(i * 100, (i + 1) * 100 + 1)) {
+        lines.push(`INSERT INTO t1 VALUES(${v});`)
+      };
+      lines.join("\n") + "\n"
+    });
+
+    (okQ, outQ, errQ) = H.runSkdbCli(
+      Array["--data", db],
+      "SELECT * FROM t1;\n",
+    );
+    T.expectTrue(okQ, errQ);
+    T.expectEq(sumIntegerLines(outQ), 51515050)
+  })
+}
+
+module end;

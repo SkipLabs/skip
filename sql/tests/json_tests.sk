@@ -1,0 +1,148 @@
+module alias T = SKTest;
+module alias H = SKDBTestHelpers;
+
+module SKDBJsonTests;
+
+@test
+fun test_json_infer_and_check_schema(): void {
+  schema = "{\"a\":int,?\"b\":float,?\"c\":string}";
+  sql = `create table t1 (id TEXT PRIMARY KEY, object JSON);
+create table t2 (id TEXT PRIMARY KEY, object TEXT);
+insert into t1 (object) values (json('{"a": 32}'));
+insert into t1 (object) values (json('{"a": 33, "b": 3.3}'));
+insert into t1 (object) values (json('{"a": 33, "b": 3.3, "c":"text"}'));
+insert into t2 (object) values ('{"a": 34}');
+insert into t2 (object) values ('{"a": 34, "b": 3.4}');
+insert into t2 (object) values ('{"a": 34, "b": 3.4, "c":"text2"}');
+select json_infer_schema(object) from t2;
+select json_check_schema(json_schema('${schema}'), json('{"a":22}'));
+select json_check_schema('${schema}', '{"a":22}');
+`;
+  (out, err, ok) = H.evalSqlInProcess(sql);
+  T.expectTrue(ok, err);
+  lines = out.split("\n").map(l -> l.trim()).filter(l -> !l.isEmpty());
+  T.expectEq(lines.size(), 3);
+  T.expectEq(lines[0], schema);
+  T.expectEq(lines[1], "ok");
+  T.expectEq(lines[2], "ok");
+
+  // Schema check failures must error.
+  badQueries = Array[
+    `select json_check_schema(json_schema('${schema}'), json('{"a":22.0}'));`,
+    `select json_check_schema('${schema}', '{"a":22.0}');`,
+    `select json_check_schema(json_schema('${schema}'), json('{"b":22.0}'));`,
+  ];
+  for (q in badQueries) {
+    (bOut, bErr, bOk) = H.evalSqlInProcess(q);
+    T.expectFalse(bOk, `expected schema error for: ${q}`);
+    T.expectTrue((bOut + bErr).contains("Error"), bOut + bErr)
+  }
+}
+
+@test
+fun test_json_paths_and_enforce_schema(): void {
+  schema2 = "{?\"a\":int,?\"b\":float,?\"c\":int|string}";
+  setup = `create table t1 (id TEXT PRIMARY KEY, object JSON);
+insert into t1 (object) values (json('{"a": 32}'));
+insert into t1 (object) values (json('{"a": 33, "b": 3.3}'));
+insert into t1 (object) values (json('{"a": 33, "b": 3.3, "c":"text"}'));
+create reactive view paths as json_split(t1);
+select count(*) from paths where path='.a';
+`;
+  (out1, err1, ok1) = H.evalSqlInProcess(setup);
+  T.expectTrue(ok1, err1);
+  T.expectEq(out1.trim(), "3");
+
+  enforce = `${setup}
+insert into t1 values ('id555', '{"c": 33}');
+create reactive view t1_schema as select json_infer_schema(object) from t1;
+delete from t1 where id='id555';
+create reactive view enforce_type as select json_check_schema('${schema2}', json_infer_schema(object)) from t1;
+insert into t1 values('${schema2}', '{"c":3.3}');
+`;
+  (out2, err2, ok2) = H.evalSqlInProcess(enforce);
+  T.expectFalse(ok2, "expected schema enforcement failure");
+  T.expectTrue((out2 + err2).contains("Error"), out2 + err2)
+}
+
+@test
+fun test_json_email_index(): void {
+  sql = `create table users (id TEXT PRIMARY KEY, object JSON);
+INSERT INTO users (object) values ('{
+  "name": "Greg",
+  "emails": [
+    {
+      "type": "work",
+      "address": "greg@skiplabs.io"
+    },
+    {
+      "type": "personal",
+      "address": "greg@gmail.com"
+    }
+  ],
+  "other_stuff": {}
+}');
+create reactive view user_paths as json_split(users);
+create reactive view emails as select id, svalue as email from user_paths where path like '.emails[%].address';
+create index email_idx on emails(email);
+select email from emails where email like 'greg%gmail%';
+`;
+  (out, err, ok) = H.evalSqlInProcess(sql);
+  T.expectTrue(ok, err);
+  T.expectEq(out.trim(), "greg@gmail.com")
+}
+
+@test
+fun test_json_extract_flat(): void {
+  sql = `create table t3 (v JSON);
+insert into t3 values('{"userId": 1,"id": 1,"title": "delectus aut autem","completed": false}');
+insert into t3 values('{"userId":1,"id":2,"title":"quisutamfacilisetofficiaqui","completed":false}');
+insert into t3 values('{"userId":1,"id":3,"title":"fugiatveiammius","completed":false}');
+insert into t3 values('{"userId":1,"id":4,"title":"etporrotempora","completed":true}');
+insert into t3 values('{"userId":1,"id":5,"title":"laboriosammollitiaeteimquasiadipisciquiaprovidetillum","completed":false}');
+create reactive view t3_sql as json_extract(t3, v, '{id<int>, userId<int>, title<string>, completed<bool>}');
+select * from t3_sql where id = 1;
+`;
+  (out, err, ok) = H.evalSqlInProcess(sql);
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("delectus"), out)
+}
+
+@test
+fun test_json_extract_array(): void {
+  sql = `create table t4 (v JSON);
+insert into t4 values('{"userIds":[1,2,3],"id": 1,"title": "delectus aut autem","completed": false}');
+insert into t4 values('{"userIds":[2],"id":2,"title":"quisutamfacilisetofficiaqui","completed":false}');
+insert into t4 values('{"userIds":[1,2],"id":3,"title":"fugiatveiammius","completed":false}');
+insert into t4 values('{"userIds":[4,5],"id":4,"title":"etporrotempora","completed":true}');
+insert into t4 values('{"userIds":[3,4],"id":5,"title":"laboriosammollitiaeteimquasiadipisciquiaprovidetillum","completed":false}');
+create reactive view t4_sql as json_extract(t4, v, '{id<int>, userIds[]: userId<int>, title<string>, completed<bool>}');
+select count(*) from t4_sql where id = 1;
+`;
+  (out, err, ok) = H.evalSqlInProcess(sql);
+  T.expectTrue(ok, err);
+  T.expectEq(out.trim(), "3")
+}
+
+@test
+fun test_json_extract_nullable_num(): void {
+  sql = `create table t5 (v JSON);
+insert into t5 values('{"ratings":[1,2.0,3],"id": 1,"title": "delectus aut autem","completed": false}');
+insert into t5 values('{"ratings":[2.0],"id":2,"title":"quisutamfacilisetofficiaqui","completed":false}');
+insert into t5 values('{"ratings":[1.0,2],"id":3,"title":"fugiatveiammius","completed":false}');
+insert into t5 values('{"ratings":[4.0,null],"id":4,"title":"etporrotempora","completed":true}');
+insert into t5 values('{"ratings":[3,4],"id":5,"title":"laboriosammollitiaeteimquasiadipisciquiaprovidetillum","completed":false}');
+create reactive view t5_sql as json_extract(t5, v, '{ratings[]: rating<num>}');
+select count(rating) from t5_sql where rating > 1.0;
+create reactive view t5_sql2 as json_extract(t5, v, '{ratings[]: rating<null | num>}');
+select count(rating) from t5_sql2;
+`;
+  (out, err, ok) = H.evalSqlInProcess(sql);
+  T.expectTrue(ok, err);
+  lines = out.split("\n").map(l -> l.trim()).filter(l -> !l.isEmpty());
+  T.expectEq(lines.size(), 2);
+  T.expectEq(lines[0], "7");
+  T.expectEq(lines[1], "9")
+}
+
+module end;
