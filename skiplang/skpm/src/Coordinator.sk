@@ -1,0 +1,225 @@
+// Reactive distributed CI Coordinator for `skpm` exposed over `Skapi`
+// (`skpm serve`: HTTP/1.1 + WebSocket + CLI).
+//
+// Supports:
+//   - Keyed SKStore state (`/skpm/coord/tasks/`, `/skpm/coord/leases/`,
+//     `/skpm/coord/results/`, `/skpm/coord/metrics/`)
+//   - Worker capability filtering (e.g. `linux-x64`, `wasm32`, `node22`)
+//   - Lease-based work-stealing and automatic crash recovery on lease expiry
+//   - Historical resource telemetry (`durationMs`, `peakRssMb`, `cpuCores`) and
+//     dynamic worker/CPU/RAM right-sizing (`computeCoordinatorPlan` / `GET /coord-plan`)
+
+module Skpm;
+
+const kCoordTasksDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/coord/tasks/",
+);
+const kCoordLeasesDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/coord/leases/",
+);
+const kCoordResultsDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/coord/results/",
+);
+const kCoordMetricsDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/coord/metrics/",
+);
+
+class CoordTaskFile{
+  taskId: String,
+  scopeId: String,
+  ecosystem: String,
+  capabilities: Array<String> = Array[],
+  digest: String = "",
+} extends SKStore.File uses Equality
+
+class CoordLeaseFile{
+  taskId: String,
+  workerId: String,
+  expiresAtMs: Int,
+  attempt: Int,
+  digest: String = "",
+  claimToken: String = "",
+} extends SKStore.File uses Equality
+
+class CoordResultFile{
+  taskId: String,
+  workerId: String,
+  passed: Bool,
+  summary: String,
+  durationMs: Int = 0,
+  peakRssMb: Int = 0,
+  cpuCores: Int = 1,
+  completionToken: String = "",
+} extends SKStore.File uses Equality
+
+class CoordMetricFile{
+  taskId: String,
+  durationMs: Int,
+  peakRssMb: Int,
+  cpuCores: Int,
+} extends SKStore.File uses Equality
+
+class PoolPlan{
+  poolKey: String,
+  pendingTasks: Int,
+  recommendedWorkers: Int,
+  recommendedCpu: Int,
+  recommendedMemMb: Int,
+  estimatedTotalMs: Int,
+} uses Equality, Show {
+  fun toString(): String {
+    `PoolPlan(${this.poolKey}: tasks=${this.pendingTasks}, workers=${
+      this.recommendedWorkers
+    }, cpu=${this.recommendedCpu}, memMb=${this.recommendedMemMb})`
+  }
+}
+
+fun coordTasksHandle(): SKStore.EHandle<SKStore.SID, CoordTaskFile> {
+  SKStore.EHandle(SKStore.SID::keyType, CoordTaskFile::type, kCoordTasksDir)
+}
+
+fun coordLeasesHandle(): SKStore.EHandle<SKStore.SID, CoordLeaseFile> {
+  SKStore.EHandle(SKStore.SID::keyType, CoordLeaseFile::type, kCoordLeasesDir)
+}
+
+fun coordResultsHandle(): SKStore.EHandle<SKStore.SID, CoordResultFile> {
+  SKStore.EHandle(SKStore.SID::keyType, CoordResultFile::type, kCoordResultsDir)
+}
+
+fun coordMetricsHandle(): SKStore.EHandle<SKStore.SID, CoordMetricFile> {
+  SKStore.EHandle(SKStore.SID::keyType, CoordMetricFile::type, kCoordMetricsDir)
+}
+
+// Check if `workerCaps` satisfies all `requiredCaps`.
+fun workerMatchesCapabilities(
+  requiredCaps: Array<String>,
+  workerCaps: Array<String>,
+): Bool {
+  if (requiredCaps.isEmpty()) return true;
+  capSet = mutable UnorderedSet<String>[];
+  for (c in workerCaps) {
+    capSet.insert(c)
+  };
+  for (req in requiredCaps) {
+    if (!capSet.contains(req)) return false
+  };
+  true
+}
+
+// Round a required memory footprint (in MiB) up to standard CI pod tiers.
+fun roundUpMemTierMb(rawMb: Int): Int {
+  tiers = Array[512, 1024, 2048, 4096, 8192, 16384, 32768];
+  for (t in tiers) {
+    if (rawMb <= t) return t
+  };
+  ((rawMb + 4095) / 4096) * 4096
+}
+
+// Compute dynamic worker count, per-worker CPU cores, and per-worker RAM (MiB)
+// per capability pool using ONLY currently pending/invalidated tasks and their
+// historical telemetry (`durationMs`, `peakRssMb`, `cpuCores`).
+fun computeCoordinatorPlan(
+  pendingTasks: Array<CoordTaskFile>,
+  metrics: Map<String, CoordMetricFile>,
+  targetWallMs: Int = 30000,
+  maxWorkersPerPool: Int = 8,
+  memHeadroomPct: Int = 130,
+): Array<PoolPlan> {
+  if (pendingTasks.isEmpty()) return Array[];
+
+  grouped = mutable Map<String, mutable Vector<CoordTaskFile>>[];
+  for (t in pendingTasks) {
+    capSet = mutable UnorderedSet<String>[];
+    for (c in t.capabilities) capSet.insert(c);
+    dedupSorted = capSet.toArray().sorted();
+    key = JSON.Array(
+      Vector::createFromItems(
+        dedupSorted.map(c -> (JSON.String(c) : JSON.Value)),
+      ),
+    ).encode();
+    if (!grouped.containsKey(key)) {
+      grouped.set(key, mutable Vector[])
+    };
+    grouped[key].push(t)
+  };
+
+  safeTarget = max(1, targetWallMs);
+  safeMaxWorkers = max(1, maxWorkersPerPool);
+  safeHeadroom = min(1000, max(100, memHeadroomPct));
+
+  plans = mutable Vector<PoolPlan>[];
+  for (poolKey in grouped.keys().collect(Array).sorted()) {
+    tasks = grouped[poolKey];
+    totalMs = 0;
+    maxRssMb = 0;
+    maxCpu = 1;
+    for (t in tasks) {
+      metrics.maybeGet(t.taskId) match {
+      | Some(m) ->
+        clampedDur = min(604800000, max(1, m.durationMs));
+        clampedRss = min(1048576, max(128, m.peakRssMb));
+        clampedCpu = min(1024, max(1, m.cpuCores));
+        !totalMs = if (totalMs > Int::max - clampedDur) {
+          Int::max
+        } else {
+          totalMs + clampedDur
+        };
+        !maxRssMb = max(maxRssMb, clampedRss);
+        !maxCpu = max(maxCpu, clampedCpu)
+      | None() ->
+        // Conservative defaults for unseen tasks.
+        !totalMs = if (totalMs > Int::max - 500) Int::max else totalMs + 500;
+        !maxRssMb = max(maxRssMb, 256)
+      }
+    };
+    ceilWorkers = if (totalMs > Int::max - safeTarget + 1) {
+      safeMaxWorkers
+    } else {
+      (totalMs + safeTarget - 1) / safeTarget
+    };
+    workers = max(1, min(ceilWorkers, min(tasks.size(), safeMaxWorkers)));
+    memWithHeadroom = (maxRssMb * safeHeadroom + 99) / 100;
+    memTier = roundUpMemTierMb(memWithHeadroom);
+    plans.push(
+      PoolPlan{
+        poolKey,
+        pendingTasks => tasks.size(),
+        recommendedWorkers => workers,
+        recommendedCpu => maxCpu,
+        recommendedMemMb => memTier,
+        estimatedTotalMs => totalMs,
+      },
+    )
+  };
+  plans.toArray()
+}
+
+// Register coordinator input directories inside the `skpm` `GraphContext` stage.
+fun wireCoordinatorDirs(g: mutable SKStore.GraphContext): void {
+  _ = g.input(
+    SKStore.SID::keyType,
+    CoordTaskFile::type,
+    kCoordTasksDir,
+    Array[],
+  );
+  _ = g.input(
+    SKStore.SID::keyType,
+    CoordLeaseFile::type,
+    kCoordLeasesDir,
+    Array[],
+  );
+  _ = g.input(
+    SKStore.SID::keyType,
+    CoordResultFile::type,
+    kCoordResultsDir,
+    Array[],
+  );
+  _ = g.input(
+    SKStore.SID::keyType,
+    CoordMetricFile::type,
+    kCoordMetricsDir,
+    Array[],
+  )
+}
+
+module end;

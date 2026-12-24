@@ -419,6 +419,538 @@ fun buildService(): Skapi.ReactiveGraphService {
         }
       },
     )
+    .mutation(
+      "coord-enqueue",
+      "Enqueue a distributed CI task into the reactive Coordinator",
+      Array[
+        Skapi.ParamSpec{
+          name => "taskId",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Unique task identifier",
+        },
+        Skapi.ParamSpec{
+          name => "scopeId",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Target package scope ID",
+        },
+        Skapi.ParamSpec{
+          name => "ecosystem",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("npm")),
+          description => "Ecosystem (npm, skip, cargo, pypi, go, cpp)",
+        },
+        Skapi.ParamSpec{
+          name => "capabilities",
+          kind => Skapi.PStringArray(),
+          defaultValue => Some(JSON.Array(Vector[])),
+          description => "Required worker capabilities",
+        },
+        Skapi.ParamSpec{
+          name => "digest",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("")),
+          description => "Input digest for deduplication",
+        },
+        Skapi.ParamSpec{
+          name => "nowMs",
+          kind => Skapi.PInt(),
+          defaultValue => Some(JSON.IntNumber(-1)),
+          description => "Optional timestamp in ms (-1 uses coordinator wall clock)",
+        },
+      ],
+      untracked (ctx, params) ~> {
+        taskId = params.getString("taskId");
+        rawNowMs = params.getInt("nowMs");
+        nowMs = if (rawNowMs < 0) Time.time_ms() else rawNowMs;
+        task = CoordTaskFile{
+          taskId,
+          scopeId => params.getString("scopeId"),
+          ecosystem => params.getString("ecosystem"),
+          capabilities => params.getStringArray("capabilities"),
+          digest => params.getString("digest"),
+        };
+        _ = ctx.graph.run{
+          targets => Some(Array[kStageId]),
+          inputs => Map[
+            kStageId => (tx: mutable SKStore.TxContext) ~> {
+              tKey = SKStore.SID(taskId);
+              sameDigestActive =
+                !task.digest.isEmpty() &&
+                (tx.maybeGet(coordTasksHandle(), tKey) match {
+                | Some(existing) if (existing.digest == task.digest) ->
+                  (tx.maybeGet(coordResultsHandle(), tKey) match {
+                  | Some(r) if (r.passed) -> true
+                  | _ -> false
+                  }) ||
+                    (tx.maybeGet(coordLeasesHandle(), tKey) match {
+                    | Some(lease) if (lease.expiresAtMs > nowMs) -> true
+                    | _ -> false
+                    })
+                | _ -> false
+                });
+              if (!sameDigestActive) {
+                tx.set(coordTasksHandle(), tKey, task);
+                // Clear any stale result/lease so re-enqueuing an invalidated task makes it pending again.
+                tx.remove(coordResultsHandle(), tKey);
+                tx.remove(coordLeasesHandle(), tKey)
+              }
+            },
+          ],
+        };
+        deduped = ctx.graph.read(kStageId, snap -> {
+          tKey = SKStore.SID(taskId);
+          !task.digest.isEmpty() &&
+            (coordTasksHandle().unsafeMaybeGet(snap, tKey) match {
+            | Some(existing) if (existing.digest == task.digest) ->
+              (coordResultsHandle().unsafeMaybeGet(snap, tKey) match {
+              | Some(r) if (r.passed) -> true
+              | _ -> false
+              }) ||
+                (coordLeasesHandle().unsafeMaybeGet(snap, tKey) match {
+                | Some(lease) if (lease.expiresAtMs > nowMs) -> true
+                | _ -> false
+                })
+            | _ -> false
+            })
+        });
+        Success(
+          JSON.Object[
+            "taskId" => JSON.String(taskId),
+            "enqueued" => JSON.Bool(!deduped),
+            "deduplicated" => JSON.Bool(deduped),
+          ],
+        )
+      },
+    )
+    .mutation(
+      "coord-claim",
+      "Claim eligible CI tasks matching worker capabilities (with lease-expiry reclaim)",
+      Array[
+        Skapi.ParamSpec{
+          name => "workerId",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Worker identifier",
+        },
+        Skapi.ParamSpec{
+          name => "capabilities",
+          kind => Skapi.PStringArray(),
+          defaultValue => Some(JSON.Array(Vector[])),
+          description => "Capabilities provided by this worker",
+        },
+        Skapi.ParamSpec{
+          name => "maxBatch",
+          kind => Skapi.PInt(),
+          defaultValue => Some(JSON.IntNumber(4)),
+          description => "Maximum number of tasks to claim",
+        },
+        Skapi.ParamSpec{
+          name => "nowMs",
+          kind => Skapi.PInt(),
+          defaultValue => Some(JSON.IntNumber(-1)),
+          description => "Optional timestamp in ms (-1 uses coordinator wall clock)",
+        },
+        Skapi.ParamSpec{
+          name => "leaseMs",
+          kind => Skapi.PInt(),
+          defaultValue => Some(JSON.IntNumber(30000)),
+          description => "Lease duration in ms",
+        },
+      ],
+      untracked (ctx, params) ~> {
+        workerId = params.getString("workerId");
+        caps = params.getStringArray("capabilities");
+        maxBatch = max(1, params.getInt("maxBatch"));
+        rawNowMs = params.getInt("nowMs");
+        nowMs = if (rawNowMs < 0) Time.time_ms() else rawNowMs;
+        leaseMs = min(max(1, params.getInt("leaseMs")), 86400000);
+
+        claimToken = Ksuid::create().toString();
+        _ = ctx.graph.run{
+          targets => Some(Array[kStageId]),
+          inputs => Map[
+            kStageId => (tx: mutable SKStore.TxContext) ~> {
+              claimedCount = 0;
+              tasksDir = tx.unsafeContext().unsafeGetEagerDir(kCoordTasksDir);
+              for ((_k, vs) in tasksDir.unsafeGetFileIter()) {
+                if (claimedCount >= maxBatch) break void;
+                vs.next() match {
+                | None() -> void
+                | Some(f) ->
+                  t = CoordTaskFile::type(f);
+                  tKey = SKStore.SID(t.taskId);
+                  if (tx.maybeGet(coordResultsHandle(), tKey).isSome()) {
+                    continue
+                  };
+                  if (!workerMatchesCapabilities(t.capabilities, caps)) {
+                    continue
+                  };
+                  attemptOpt = tx.maybeGet(coordLeasesHandle(), tKey) match {
+                  | Some(lease) if (lease.expiresAtMs > nowMs) -> None()
+                  | Some(expired) -> Some(expired.attempt + 1)
+                  | None() -> Some(1)
+                  };
+                  attemptOpt.each(attempt -> {
+                    tx.set(
+                      coordLeasesHandle(),
+                      tKey,
+                      CoordLeaseFile{
+                        taskId => t.taskId,
+                        workerId,
+                        expiresAtMs => if (nowMs > Int::max - leaseMs) {
+                          Int::max
+                        } else {
+                          nowMs + leaseMs
+                        },
+                        attempt,
+                        digest => t.digest,
+                        claimToken,
+                      },
+                    );
+                    !claimedCount = claimedCount + 1
+                  })
+                }
+              }
+            },
+          ],
+        };
+
+        claimed = ctx.graph.read(kStageId, snap -> {
+          out = mutable Vector<(CoordTaskFile, Int)>[];
+          for ((_k, vs) in snap
+            .unsafeGetEagerDir(kCoordLeasesDir)
+            .unsafeGetFileIter()) {
+            vs.next() match {
+            | Some(f) ->
+              lease = CoordLeaseFile::type(f);
+              if (lease.claimToken == claimToken) {
+                coordTasksHandle()
+                  .unsafeMaybeGet(snap, SKStore.SID(lease.taskId))
+                  .each(t -> out.push((t, lease.attempt)))
+              }
+            | None() -> void
+            }
+          };
+          out.toArray()
+        });
+
+        claimedJson = Vector::createFromItems(
+          claimed.map(pair ->
+            (JSON.Object[
+              "taskId" => JSON.String(pair.i0.taskId),
+              "scopeId" => JSON.String(pair.i0.scopeId),
+              "ecosystem" => JSON.String(pair.i0.ecosystem),
+              "digest" => JSON.String(pair.i0.digest),
+              "attempt" => JSON.IntNumber(pair.i1),
+              "claimToken" => JSON.String(claimToken),
+            ] : JSON.Value)
+          ),
+        );
+        Success(
+          JSON.Object[
+            "workerId" => JSON.String(workerId),
+            "claimed" => JSON.Array(claimedJson),
+          ],
+        )
+      },
+    )
+    .mutation(
+      "coord-complete",
+      "Mark a claimed CI task complete and release its lease",
+      Array[
+        Skapi.ParamSpec{
+          name => "taskId",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Completed task ID",
+        },
+        Skapi.ParamSpec{
+          name => "workerId",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Worker identifier",
+        },
+        Skapi.ParamSpec{
+          name => "passed",
+          kind => Skapi.PBool(),
+          required => true,
+          description => "Whether the task succeeded",
+        },
+        Skapi.ParamSpec{
+          name => "summary",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("")),
+          description => "Optional execution summary",
+        },
+        Skapi.ParamSpec{
+          name => "durationMs",
+          kind => Skapi.PInt(),
+          defaultValue => Some(JSON.IntNumber(0)),
+          description => "Observed task wall duration in ms",
+        },
+        Skapi.ParamSpec{
+          name => "peakRssMb",
+          kind => Skapi.PInt(),
+          defaultValue => Some(JSON.IntNumber(0)),
+          description => "Observed peak RSS memory in MiB",
+        },
+        Skapi.ParamSpec{
+          name => "cpuCores",
+          kind => Skapi.PInt(),
+          defaultValue => Some(JSON.IntNumber(1)),
+          description => "Observed CPU cores utilized",
+        },
+        Skapi.ParamSpec{
+          name => "attempt",
+          kind => Skapi.PInt(),
+          defaultValue => Some(JSON.IntNumber(0)),
+          description => "Optional lease attempt fencing token (0 skips attempt check)",
+        },
+        Skapi.ParamSpec{
+          name => "digest",
+          kind => Skapi.PString(),
+          defaultValue => Some(JSON.String("")),
+          description => "Optional task digest fencing token",
+        },
+        Skapi.ParamSpec{
+          name => "claimToken",
+          kind => Skapi.PString(),
+          required => true,
+          description => "Lease claim fencing token returned by coord-claim",
+        },
+      ],
+      untracked (ctx, params) ~> {
+        taskId = params.getString("taskId");
+        workerId = params.getString("workerId");
+        durationMs = min(604800000, max(0, params.getInt("durationMs")));
+        peakRssMb = min(1048576, max(0, params.getInt("peakRssMb")));
+        cpuCores = min(1024, max(1, params.getInt("cpuCores")));
+        reqAttempt = params.getInt("attempt");
+        reqDigest = params.getString("digest");
+        reqClaimToken = params.getString("claimToken");
+        completionToken = Ksuid::create().toString();
+        resFile = CoordResultFile{
+          taskId,
+          workerId,
+          passed => params.getBool("passed"),
+          summary => params.getString("summary"),
+          durationMs,
+          peakRssMb,
+          cpuCores,
+          completionToken,
+        };
+        _ = ctx.graph.run{
+          targets => Some(Array[kStageId]),
+          inputs => Map[
+            kStageId => (tx: mutable SKStore.TxContext) ~> {
+              tKey = SKStore.SID(taskId);
+              valid = tx.maybeGet(coordTasksHandle(), tKey) match {
+              | None() -> false
+              | Some(task) ->
+                tx.maybeGet(coordLeasesHandle(), tKey) match {
+                | None() -> false
+                | Some(lease) ->
+                  !reqClaimToken.isEmpty() &&
+                    lease.claimToken == reqClaimToken &&
+                    lease.workerId == workerId &&
+                    (reqAttempt <= 0 || lease.attempt == reqAttempt) &&
+                    lease.digest == task.digest &&
+                    (reqDigest.isEmpty() || reqDigest == task.digest)
+                }
+              };
+              if (valid) {
+                tx.set(coordResultsHandle(), tKey, resFile);
+                tx.remove(coordLeasesHandle(), tKey);
+                if (durationMs > 0 || peakRssMb > 0) {
+                  tx.set(
+                    coordMetricsHandle(),
+                    tKey,
+                    CoordMetricFile{taskId, durationMs, peakRssMb, cpuCores},
+                  )
+                }
+              }
+            },
+          ],
+        };
+        outcome = ctx.graph.read(kStageId, snap -> {
+          tKey = SKStore.SID(taskId);
+          coordResultsHandle().unsafeMaybeGet(snap, tKey) match {
+          | Some(r) if (r.completionToken == completionToken) ->
+            Success(
+              JSON.Object[
+                "taskId" => JSON.String(taskId),
+                "recorded" => JSON.Bool(true),
+              ],
+            )
+          | _ ->
+            coordTasksHandle().unsafeMaybeGet(snap, tKey) match {
+            | None() ->
+              Failure(
+                Skapi.ServiceError(
+                  404,
+                  "not_found",
+                  `Unknown coordinator task '${taskId}'`,
+                ),
+              )
+            | Some _ ->
+              Failure(
+                Skapi.ServiceError(
+                  409,
+                  "lease_conflict",
+                  `Task '${taskId}' lease missing or does not match worker '${workerId}'`,
+                ),
+              )
+            }
+          }
+        });
+        outcome
+      },
+    )
+    .query(
+      "coord-plan",
+      "Compute dynamic worker count, CPU, and RAM per capability pool for pending tasks",
+      Array[
+        Skapi.ParamSpec{
+          name => "targetWallMs",
+          kind => Skapi.PInt(),
+          defaultValue => Some(JSON.IntNumber(30000)),
+          description => "Target wall-clock latency per pool in ms",
+        },
+        Skapi.ParamSpec{
+          name => "maxWorkers",
+          kind => Skapi.PInt(),
+          defaultValue => Some(JSON.IntNumber(8)),
+          description => "Maximum workers per capability pool",
+        },
+        Skapi.ParamSpec{
+          name => "nowMs",
+          kind => Skapi.PInt(),
+          defaultValue => Some(JSON.IntNumber(-1)),
+          description => "Optional timestamp in ms (-1 uses coordinator wall clock)",
+        },
+      ],
+      untracked (ctx, params) ~> {
+        targetWallMs = params.getInt("targetWallMs");
+        maxWorkers = params.getInt("maxWorkers");
+        rawNowMs = params.getInt("nowMs");
+        nowMs = if (rawNowMs < 0) Time.time_ms() else rawNowMs;
+        plans = ctx.graph.read(kStageId, snap -> {
+          pending = mutable Vector<CoordTaskFile>[];
+          for ((_k, vs) in snap
+            .unsafeGetEagerDir(kCoordTasksDir)
+            .unsafeGetFileIter()) {
+            vs.next() match {
+            | Some(f) ->
+              t = CoordTaskFile::type(f);
+              tKey = SKStore.SID(t.taskId);
+              if (coordResultsHandle().unsafeMaybeGet(snap, tKey).isSome()) {
+                continue
+              };
+              isActivelyLeased = coordLeasesHandle().unsafeMaybeGet(
+                snap,
+                tKey,
+              ) match {
+              | Some(l) -> l.expiresAtMs > nowMs
+              | None() -> false
+              };
+              if (!isActivelyLeased) {
+                pending.push(t)
+              }
+            | None() -> void
+            }
+          };
+          metricsMap = mutable Map<String, CoordMetricFile>[];
+          for ((_k, vs) in snap
+            .unsafeGetEagerDir(kCoordMetricsDir)
+            .unsafeGetFileIter()) {
+            vs.next() match {
+            | Some(f) ->
+              m = CoordMetricFile::type(f);
+              metricsMap.set(m.taskId, m)
+            | None() -> void
+            }
+          };
+          computeCoordinatorPlan(
+            pending.toArray(),
+            metricsMap.chill(),
+            targetWallMs,
+            maxWorkers,
+          )
+        });
+        poolsJson = Vector::createFromItems(
+          plans.map(p ->
+            (JSON.Object[
+              "poolKey" => JSON.String(p.poolKey),
+              "pendingTasks" => JSON.IntNumber(p.pendingTasks),
+              "recommendedWorkers" => JSON.IntNumber(p.recommendedWorkers),
+              "recommendedCpu" => JSON.IntNumber(p.recommendedCpu),
+              "recommendedMemMb" => JSON.IntNumber(p.recommendedMemMb),
+              "estimatedTotalMs" => JSON.IntNumber(p.estimatedTotalMs),
+            ] : JSON.Value)
+          ),
+        );
+        Success(JSON.Object["pools" => JSON.Array(poolsJson)])
+      },
+    )
+    .query(
+      "coord-status",
+      "Query live Coordinator queue, lease, and result counts",
+      Array[
+        Skapi.ParamSpec{
+          name => "nowMs",
+          kind => Skapi.PInt(),
+          defaultValue => Some(JSON.IntNumber(-1)),
+          description => "Optional timestamp in ms (-1 uses coordinator wall clock)",
+        },
+      ],
+      untracked (ctx, params) ~> {
+        rawNowMs = params.getInt("nowMs");
+        nowMs = if (rawNowMs < 0) Time.time_ms() else rawNowMs;
+        (total, leased, passed, failed) = ctx.graph.read(kStageId, snap -> {
+          tCount = 0;
+          for (_ in snap
+            .unsafeGetEagerDir(kCoordTasksDir)
+            .unsafeGetFileIter()) {
+            !tCount = tCount + 1
+          };
+          lCount = 0;
+          for ((_k, vs) in snap
+            .unsafeGetEagerDir(kCoordLeasesDir)
+            .unsafeGetFileIter()) {
+            vs.next() match {
+            | Some(f) ->
+              if (CoordLeaseFile::type(f).expiresAtMs > nowMs) {
+                !lCount = lCount + 1
+              }
+            | None() -> void
+            }
+          };
+          pCount = 0;
+          fCount = 0;
+          for ((_k, vs) in snap
+            .unsafeGetEagerDir(kCoordResultsDir)
+            .unsafeGetFileIter()) {
+            vs.next() match {
+            | Some(f) ->
+              r = CoordResultFile::type(f);
+              if (r.passed) !pCount = pCount + 1 else !fCount = fCount + 1
+            | None() -> void
+            }
+          };
+          (tCount, lCount, pCount, fCount)
+        });
+        Success(
+          JSON.Object[
+            "totalTasks" => JSON.IntNumber(total),
+            "activeLeases" => JSON.IntNumber(leased),
+            "passed" => JSON.IntNumber(passed),
+            "failed" => JSON.IntNumber(failed),
+          ],
+        )
+      },
+    )
     .build()
 }
 
