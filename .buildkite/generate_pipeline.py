@@ -239,7 +239,7 @@ JOBS: dict[str, dict[str, Any]] = {
     },
     "compiler": {
         "label": ":hammer: compiler (stage1 skc)",
-        "size": "xlarge",
+        "resource_class": "cpu-4x16gi",
         "submodules": "bootstrap",
         "env": {
             "SKIP_CAPACITY": "12G",
@@ -731,7 +731,7 @@ def kubernetes_plugins(
 def _base_step(
     key: str,
     label: str,
-    size: str,
+    resource_class: str,
     image: str,
     timeout: int,
     *,
@@ -766,7 +766,7 @@ def _base_step(
 
     step["agents"] = {
         "queue": QUEUE,
-        "resource_class": RESOURCE_CLASSES[size],
+        "resource_class": resource_class,
     }
     step["image"] = image
     if not skip_warden_checkout:
@@ -1277,7 +1277,7 @@ def build_job_step(key: str, candidate: bool, image: str) -> dict[str, Any]:
     return _base_step(
         key,
         job["label"],
-        job["size"],
+        job.get("resource_class") or RESOURCE_CLASSES[job["size"]],
         step_image,
         job["timeout"],
         env=env_map or None,
@@ -1425,7 +1425,7 @@ def build_pkg_step(
     return _base_step(
         pkg_name,
         label,
-        size,
+        RESOURCE_CLASSES[size],
         image,
         timeout,
         env=env,

@@ -247,10 +247,14 @@ def test_package_steps_and_skargo_override() -> None:
     assert gp.CANDIDATE_INSTALL_CMD not in skargo["command"]
     assert "dev-pkg-deps-v1" not in skargo["command"]
 
-    for job_name in ("compiler", "compiler-tests", "skdb"):
+    for job_name in ("compiler-tests", "skdb"):
         st = gp.build_job_step(job_name, candidate=True, image=img)
         assert st["agents"]["resource_class"] == "cpu-16x48gi", job_name
         assert st["env"]["SKC_COMPILE_WORKERS"] == "16", job_name
+
+    comp = gp.build_job_step("compiler", candidate=True, image=img)
+    assert comp["agents"]["resource_class"] == "cpu-4x16gi"
+    assert comp["env"]["SKC_COMPILE_WORKERS"] == "16"
 
     wasm = gp.build_job_step("skdb-wasm", candidate=True, image=img)
     assert wasm["agents"]["resource_class"] == "cpu-8x32gi"
@@ -559,6 +563,11 @@ def test_azure_blob_caches() -> None:
     assert "cp package-lock.json /tmp/npm-cache-key" in cts["command"]
 
 
+def test_job_size_or_resource_class() -> None:
+    for key, job in gp.JOBS.items():
+        assert ("size" in job) != ("resource_class" in job), key
+
+
 def test_yaml_dump_roundtrip() -> None:
     import yaml
 
@@ -628,6 +637,7 @@ def main() -> int:
         test_package_steps_and_skargo_override,
         test_job_scoped_annotations,
         test_azure_blob_caches,
+        test_job_size_or_resource_class,
         test_yaml_dump_roundtrip,
         test_run_selector_surfaces_stderr,
     ]
