@@ -12,13 +12,23 @@ fun testFixturePath(rel: String): String {
   Path.join(Path.join(compilerDir(), "tests"), rel)
 }
 
+fun resolveExecutable(bin: String): String {
+  if (bin.contains("/")) return bin;
+  (ok, out, _) = runCmd(
+    Array["/bin/sh", "-c", `command -v "$1" || true`, "--", bin],
+  );
+  resolved = out.trim();
+  if (ok && !resolved.isEmpty()) resolved else bin
+}
+
 fun locateSkcBin(): String {
-  Environ.varOpt("SKC_BIN") match {
+  raw = Environ.varOpt("SKC_BIN") match {
   | Some(p) if (!p.isEmpty()) -> p
   | _ ->
     stage1 = Path.join(compilerDir(), "stage1/bin/skc");
     if (FileSystem.exists(stage1)) stage1 else "skc"
-  }
+  };
+  resolveExecutable(raw)
 }
 
 fun locateLlvmBinDir(): String {
