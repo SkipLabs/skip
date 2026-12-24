@@ -1,0 +1,633 @@
+module alias T = SKTest;
+
+module SkpmPhase4Tests;
+
+@test
+untracked fun testPolyglotManifestParsersAndEphemeralProjections(): void {
+  // 1. Skiplang (`Skargo.toml` — inline fixture so it runs on any checkout path).
+  skargoSrc = `
+[package]
+name = "skpm"
+version = "0.1.0"
+
+[dependencies]
+std = { path = "../prelude" }
+semver = { path = "../semver" }
+toml = { path = "../toml" }
+skglob = { path = "../skglob" }
+skapi = { path = "../skapi" }
+sknet = { path = "../sknet" }
+`;
+  skMf = Skpm.parseSkargoToml("skiplang/skpm", skargoSrc).fromSuccess();
+  T.expectEq(skMf.pkgName, "skpm");
+  T.expectEq(skMf.ecosystem, Skpm.EcoSkip());
+  T.expectEq(skMf.deps.size(), 6);
+
+  // 2. Rust (`Cargo.toml` -> ephemeral `Cargo.lock` v3).
+  cargoSrc = `
+[package]
+name = "demo-rs"
+version = "0.2.0"
+
+[dependencies]
+serde = "^1.0.0"
+local_lib = { path = "../local_lib" }
+`;
+  rsMf = Skpm.parseCargoToml("crates/demo-rs", cargoSrc).fromSuccess();
+  T.expectEq(rsMf.pkgName, "demo-rs");
+  T.expectEq(rsMf.ecosystem, Skpm.EcoCargo());
+  T.expectEq(rsMf.deps.size(), 2);
+
+  rsScope = Skpm.ResolvedScopeFile{
+    scopeId => "demo-rs@published",
+    pkgName => "demo-rs",
+    profile => Skpm.ProfilePublished(),
+    deps => Array[
+      Skpm.ResolvedDep{
+        name => "serde",
+        version => "1.0.215",
+        integrity => "blake3-abcd",
+        source => "repo",
+        reason => "direct",
+      },
+    ],
+    errors => Array[],
+    closureHash => "h-rs",
+  };
+  cargoLock = Skpm.emitEphemeralCargoLock("demo-rs", "0.2.0", rsScope);
+  T.expectTrue(cargoLock.contains("version = 3"));
+  T.expectTrue(cargoLock.contains(`name = "serde"`));
+  T.expectTrue(cargoLock.contains(`checksum = "blake3-abcd"`));
+
+  // 3. Python (`pyproject.toml` -> pinned requirements).
+  pySrc = `
+[project]
+name = "demo-py"
+version = "0.1.0"
+dependencies = [
+  "pydantic>=2.0.0",
+  "httpx==0.27.0",
+]
+`;
+  pyMf = Skpm.parsePyprojectToml("py/demo", pySrc).fromSuccess();
+  T.expectEq(pyMf.pkgName, "demo-py");
+  T.expectEq(pyMf.ecosystem, Skpm.EcoPyPi());
+  T.expectEq(pyMf.deps.size(), 2);
+
+  // 4. Go (`go.mod` -> ephemeral `go.sum`).
+  goSrc = `
+module example.com/demo
+
+go 1.23
+
+require (
+  github.com/pkg/errors v0.9.1
+  golang.org/x/sync v0.8.0
+)
+`;
+  goMf = Skpm.parseGoMod("go/demo", goSrc).fromSuccess();
+  T.expectEq(goMf.pkgName, "example.com/demo");
+  T.expectEq(goMf.ecosystem, Skpm.EcoGo());
+  T.expectEq(goMf.deps.size(), 2);
+
+  goScope = Skpm.ResolvedScopeFile{
+    scopeId => "go-demo@published",
+    pkgName => "example.com/demo",
+    profile => Skpm.ProfilePublished(),
+    deps => Array[
+      Skpm.ResolvedDep{
+        name => "github.com/pkg/errors",
+        version => "0.9.1",
+        integrity => "blake3-go1",
+        source => "repo",
+        reason => "direct",
+      },
+    ],
+    errors => Array[],
+    closureHash => "h-go",
+  };
+  goSum = Skpm.emitEphemeralGoSum(goScope).fromSuccess();
+  T.expectTrue(goSum.contains("github.com/pkg/errors v0.9.1 h1:blake3-go1"));
+
+  // 5. C/C++ ABI tuple projection.
+  abi = Skpm.CppAbiTuple{
+    target => "x86_64-pc-linux-gnu",
+    pic => true,
+    release => true,
+    stdlib => "libstdc++",
+  };
+  cppPlan = Skpm.emitCppPlanFragment(rsScope, abi, "/var/cache/skpm");
+  T.expectTrue(cppPlan.contains("[[c]]"));
+  T.expectTrue(cppPlan.contains("x86_64-pc-linux-gnu-pic-release-libstdc++"));
+
+  // 6. Skip `plan.toml` fragment & unified `AdapterRegistry` dispatch.
+  skipPlan = Skpm.emitSkipPlanFragment(rsScope);
+  T.expectTrue(skipPlan.contains("[[dep]]"));
+  T.expectTrue(skipPlan.contains(`integrity = "blake3-abcd"`));
+
+  reg = Skpm.createDefaultAdapterRegistry();
+  T.expectEq(
+    reg.registeredEcosystems(),
+    Array["cargo", "cpp", "go", "npm", "pypi", "skip"],
+  );
+  rsViaReg = reg
+    .get(Skpm.EcoCargo())
+    .fromSuccess()
+    .projectLockOrPlan("demo-rs", "0.2.0", rsScope)
+    .fromSuccess();
+  T.expectTrue(rsViaReg.contains("version = 3"))
+}
+
+@test
+untracked fun testDistributedCoordinatorOverSkapiHttp(): void {
+  svc = Skpm.buildService();
+  rt = svc.openRuntime{oneShot => true};
+  try {
+    // Enqueue 2 tasks with distinct required capabilities (`linux-x64` vs `wasm32`).
+    r1 = rt.dispatchHttp(
+      "POST",
+      "/coord-enqueue",
+      `{"taskId":"t-native","scopeId":"skc@published","ecosystem":"skip","capabilities":["linux-x64"],"digest":"d1"}`,
+    );
+    T.expectEq(r1.status, 200);
+    r2 = rt.dispatchHttp(
+      "POST",
+      "/coord-enqueue",
+      `{"taskId":"t-wasm","scopeId":"skipruntime@published","ecosystem":"npm","capabilities":["wasm32"],"digest":"d2"}`,
+    );
+    T.expectEq(r2.status, 200);
+
+    // Worker-1 (linux-x64 only) claims -> gets ONLY `t-native` (attempt=1, lease expires at 1000).
+    c1 = rt.dispatchHttp(
+      "POST",
+      "/coord-claim",
+      `{"workerId":"w1","capabilities":["linux-x64"],"maxBatch":4,"nowMs":0,"leaseMs":1000}`,
+    );
+    T.expectEq(c1.status, 200);
+    claimed1 = JSON.decode(c1.body).expectMap()["claimed"].expectVector();
+    T.expectEq(claimed1.size(), 1);
+    T.expectEq(claimed1[0].expectMap()["taskId"].expectString(), "t-native");
+    T.expectEq(claimed1[0].expectMap()["attempt"].expectInt(), 1);
+    token1 = claimed1[0].expectMap()["claimToken"].expectString();
+    T.expectTrue(!token1.isEmpty());
+
+    // Re-enqueuing `t-native` with the SAME digest while actively leased is a deduplicated no-op.
+    dedupEnq = rt.dispatchHttp(
+      "POST",
+      "/coord-enqueue",
+      `{"taskId":"t-native","scopeId":"skc@published","ecosystem":"skip","capabilities":["linux-x64"],"digest":"d1","nowMs":500}`,
+    );
+    T.expectEq(dedupEnq.status, 200);
+    T.expectTrue(
+      JSON.decode(dedupEnq.body).expectMap()["deduplicated"].expectBool(),
+    );
+
+    // Before lease expiry (nowMs=500), Worker-2 (linux-x64) gets 0 tasks.
+    c2 = rt.dispatchHttp(
+      "POST",
+      "/coord-claim",
+      `{"workerId":"w2","capabilities":["linux-x64"],"maxBatch":4,"nowMs":500,"leaseMs":1000}`,
+    );
+    T.expectEq(c2.status, 200);
+    T.expectEq(
+      JSON.decode(c2.body).expectMap()["claimed"].expectVector().size(),
+      0,
+    );
+
+    // After lease expiry (nowMs=1500, simulating w1 crash), Worker-2 reclaims `t-native` (attempt=2).
+    c3 = rt.dispatchHttp(
+      "POST",
+      "/coord-claim",
+      `{"workerId":"w2","capabilities":["linux-x64"],"maxBatch":4,"nowMs":1500,"leaseMs":1000}`,
+    );
+    T.expectEq(c3.status, 200);
+    claimed3 = JSON.decode(c3.body).expectMap()["claimed"].expectVector();
+    T.expectEq(claimed3.size(), 1);
+    T.expectEq(claimed3[0].expectMap()["taskId"].expectString(), "t-native");
+    T.expectEq(claimed3[0].expectMap()["attempt"].expectInt(), 2);
+    token3 = claimed3[0].expectMap()["claimToken"].expectString();
+    T.expectTrue(token3 != token1);
+
+    // Stale worker w1 attempting to complete after w2 reclaimed MUST be rejected (409).
+    staleDone = rt.dispatchHttp(
+      "POST",
+      "/coord-complete",
+      `{"taskId":"t-native","workerId":"w1","passed":true,"attempt":1,"claimToken":"${token1}"}`,
+    );
+    T.expectEq(staleDone.status, 409);
+
+    // Stale claimToken with matching workerId MUST also be rejected (409, ABA guard).
+    abaDone = rt.dispatchHttp(
+      "POST",
+      "/coord-complete",
+      `{"taskId":"t-native","workerId":"w2","passed":true,"claimToken":"${token1}"}`,
+    );
+    T.expectEq(abaDone.status, 409);
+
+    // Unknown task completion MUST be rejected (404).
+    unknownDone = rt.dispatchHttp(
+      "POST",
+      "/coord-complete",
+      `{"taskId":"t-does-not-exist","workerId":"w2","passed":true,"claimToken":"${token3}"}`,
+    );
+    T.expectEq(unknownDone.status, 404);
+
+    // Worker-2 completes `t-native` -> passed=1, activeLeases=0.
+    done1 = rt.dispatchHttp(
+      "POST",
+      "/coord-complete",
+      `{"taskId":"t-native","workerId":"w2","passed":true,"summary":"all green","attempt":2,"digest":"d1","claimToken":"${token3}"}`,
+    );
+    T.expectEq(done1.status, 200);
+
+    // Worker-3 (wasm32) claims with huge leaseMs (clamped, no overflow) and completes `t-wasm`.
+    c4 = rt.dispatchHttp(
+      "POST",
+      "/coord-claim",
+      `{"workerId":"w3","capabilities":["wasm32"],"maxBatch":4,"nowMs":1600,"leaseMs":9223372036854775807}`,
+    );
+    T.expectEq(c4.status, 200);
+    claimed4 = JSON.decode(c4.body).expectMap()["claimed"].expectVector();
+    T.expectEq(claimed4.size(), 1);
+    token4 = claimed4[0].expectMap()["claimToken"].expectString();
+
+    // Even at nowMs=2000, the clamped lease is NOT expired (no negative overflow).
+    c4Check = rt.dispatchHttp(
+      "POST",
+      "/coord-claim",
+      `{"workerId":"w4","capabilities":["wasm32"],"maxBatch":4,"nowMs":2000,"leaseMs":1000}`,
+    );
+    T.expectEq(
+      JSON.decode(c4Check.body).expectMap()["claimed"].expectVector().size(),
+      0,
+    );
+
+    done2 = rt.dispatchHttp(
+      "POST",
+      "/coord-complete",
+      `{"taskId":"t-wasm","workerId":"w3","passed":true,"summary":"wasm ok","claimToken":"${token4}"}`,
+    );
+    T.expectEq(done2.status, 200);
+
+    // Final Coordinator status: totalTasks=2, activeLeases=0, passed=2, failed=0.
+    st = rt.dispatchHttp("GET", "/coord-status");
+    T.expectEq(st.status, 200);
+    stObj = JSON.decode(st.body).expectMap();
+    T.expectEq(stObj["totalTasks"].expectInt(), 2);
+    T.expectEq(stObj["activeLeases"].expectInt(), 0);
+    T.expectEq(stObj["passed"].expectInt(), 2);
+    T.expectEq(stObj["failed"].expectInt(), 0);
+
+    // 0 pending tasks -> `/coord-plan` recommends 0 pools / 0 workers!
+    p0 = rt.dispatchHttp("GET", "/coord-plan");
+    T.expectEq(p0.status, 200);
+    T.expectEq(
+      JSON.decode(p0.body).expectMap()["pools"].expectVector().size(),
+      0,
+    )
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+untracked fun testCoordinatorAutoSizingPlanFromHistoricalTelemetry(): void {
+  svc = Skpm.buildService();
+  rt = svc.openRuntime{oneShot => true};
+  try {
+    // 1. Seed historical telemetry by claiming & completing a light task and two heavy tasks.
+    _ = rt.dispatchHttp(
+      "POST",
+      "/coord-enqueue",
+      `{"taskId":"t-light","scopeId":"addon@published","ecosystem":"npm","capabilities":["light"]}`,
+    );
+    claimL = rt.dispatchHttp(
+      "POST",
+      "/coord-claim",
+      `{"workerId":"w0","capabilities":["light"],"maxBatch":4,"nowMs":100,"leaseMs":5000}`,
+    );
+    tokL = JSON.decode(claimL.body)
+      .expectMap()
+      ["claimed"].expectVector()[0]
+      .expectMap()
+      ["claimToken"].expectString();
+    doneL = rt.dispatchHttp(
+      "POST",
+      "/coord-complete",
+      `{"taskId":"t-light","workerId":"w0","passed":true,"durationMs":200,"peakRssMb":120,"cpuCores":1,"claimToken":"${tokL}"}`,
+    );
+    T.expectEq(doneL.status, 200);
+
+    _ = rt.dispatchHttp(
+      "POST",
+      "/coord-enqueue",
+      `{"taskId":"t-heavy-1","scopeId":"skc@published","ecosystem":"skip","capabilities":["linux-x64"]}`,
+    );
+    _ = rt.dispatchHttp(
+      "POST",
+      "/coord-enqueue",
+      `{"taskId":"t-heavy-2","scopeId":"skdb@published","ecosystem":"skip","capabilities":["linux-x64"]}`,
+    );
+    claimH = rt.dispatchHttp(
+      "POST",
+      "/coord-claim",
+      `{"workerId":"w0","capabilities":["linux-x64"],"maxBatch":4,"nowMs":100,"leaseMs":5000}`,
+    );
+    tokH = JSON.decode(claimH.body)
+      .expectMap()
+      ["claimed"].expectVector()[0]
+      .expectMap()
+      ["claimToken"].expectString();
+    doneH1 = rt.dispatchHttp(
+      "POST",
+      "/coord-complete",
+      `{"taskId":"t-heavy-1","workerId":"w0","passed":true,"durationMs":45000,"peakRssMb":5200,"cpuCores":4,"claimToken":"${tokH}"}`,
+    );
+    T.expectEq(doneH1.status, 200);
+    doneH2 = rt.dispatchHttp(
+      "POST",
+      "/coord-complete",
+      `{"taskId":"t-heavy-2","workerId":"w0","passed":true,"durationMs":40000,"peakRssMb":3000,"cpuCores":4,"claimToken":"${tokH}"}`,
+    );
+    T.expectEq(doneH2.status, 200);
+
+    // 2. Re-enqueue ONLY `t-light` -> 1 worker, 1 CPU, 512 MiB tier.
+    _ = rt.dispatchHttp(
+      "POST",
+      "/coord-enqueue",
+      `{"taskId":"t-light","scopeId":"addon@published","ecosystem":"npm","capabilities":["light"],"digest":"v2"}`,
+    );
+    planLight = rt.dispatchHttp(
+      "GET",
+      "/coord-plan?targetWallMs=30000&maxWorkers=8",
+    );
+    T.expectEq(planLight.status, 200);
+    pools1 = JSON.decode(planLight.body).expectMap()["pools"].expectVector();
+    T.expectEq(pools1.size(), 1);
+    lPool = pools1[0].expectMap();
+    T.expectEq(lPool["poolKey"].expectString(), `["light"]`);
+    T.expectEq(lPool["recommendedWorkers"].expectInt(), 1);
+    T.expectEq(lPool["recommendedCpu"].expectInt(), 1);
+    T.expectEq(lPool["recommendedMemMb"].expectInt(), 512);
+
+    // 3. Re-enqueue both heavy tasks (85s total, peak 5200 MiB * 1.3 = 6760 -> 8192 MiB tier).
+    _ = rt.dispatchHttp(
+      "POST",
+      "/coord-enqueue",
+      `{"taskId":"t-heavy-1","scopeId":"skc@published","ecosystem":"skip","capabilities":["linux-x64"],"digest":"v2"}`,
+    );
+    _ = rt.dispatchHttp(
+      "POST",
+      "/coord-enqueue",
+      `{"taskId":"t-heavy-2","scopeId":"skdb@published","ecosystem":"skip","capabilities":["linux-x64"],"digest":"v2"}`,
+    );
+    planHeavy = rt.dispatchHttp(
+      "GET",
+      "/coord-plan?targetWallMs=30000&maxWorkers=8",
+    );
+    T.expectEq(planHeavy.status, 200);
+    pools2 = JSON.decode(planHeavy.body).expectMap()["pools"].expectVector();
+    T.expectEq(pools2.size(), 2);
+    // Sorted by JSON poolKey: `["light"]` then `["linux-x64"]`.
+    hPool = pools2[1].expectMap();
+    T.expectEq(hPool["poolKey"].expectString(), `["linux-x64"]`);
+    T.expectEq(hPool["pendingTasks"].expectInt(), 2);
+    T.expectEq(hPool["recommendedWorkers"].expectInt(), 2);
+    T.expectEq(hPool["recommendedCpu"].expectInt(), 4);
+    T.expectEq(hPool["recommendedMemMb"].expectInt(), 8192)
+  } finally {
+    rt.close()
+  }
+}
+
+@test
+untracked fun testPolyglotParsersAndPoolKeyHardening(): void {
+  // Tab-separated top-level `go.mod` directives + Cargo `[build-dependencies]`.
+  goTab = "module\texample.com/tab\nrequire\texample.com/top\tv0.5.0\nrequire (\n\texample.com/lib\tv1.2.3\n)\n";
+  goMf = Skpm.parseGoMod("go/tab", goTab).fromSuccess();
+  T.expectEq(goMf.pkgName, "example.com/tab");
+  T.expectEq(goMf.deps.size(), 2);
+
+  // PEP 508 `@git+...` / `@file://...` direct URL rejection.
+  pyGit = `[project]
+name = "p"
+dependencies = ["pkg@git+https://example.com/repo.git"]
+`;
+  T.expectTrue(Skpm.parsePyprojectToml("py/git", pyGit).isFailure());
+  pyFile = `[project]
+name = "p"
+dependencies = ["pkg@file:///tmp/pkg"]
+`;
+  T.expectTrue(Skpm.parsePyprojectToml("py/file", pyFile).isFailure());
+
+  // Newline / option injection rejection in `emitPinnedRequirements` and `emitEphemeralGoSum`.
+  injScope = Skpm.ResolvedScopeFile{
+    scopeId => "inj@published",
+    pkgName => "inj",
+    profile => Skpm.ProfilePublished(),
+    deps => Array[
+      Skpm.ResolvedDep{
+        name => "pkg",
+        version => "1.0\n--extra-index-url https://evil/simple",
+        integrity => "h1",
+        source => "repo",
+        reason => "direct",
+      },
+    ],
+    errors => Array[],
+    closureHash => "h",
+  };
+  T.expectTrue(Skpm.emitPinnedRequirements(injScope).isFailure());
+  T.expectTrue(Skpm.emitEphemeralGoSum(injScope).isFailure());
+
+  cargoBuild = `[package]
+name = "b"
+version = "0.1.0"
+[build-dependencies]
+cc = "1.0"
+`;
+  cMf = Skpm.parseCargoToml("rs/b", cargoBuild).fromSuccess();
+  T.expectEq(cMf.deps.size(), 1);
+  T.expectEq(cMf.deps[0].name, "cc");
+
+  // PEP 508 extras + markers, non-string entry, and direct URL rejection.
+  pyOk = `[project]
+name = "p"
+version = "0.1.0"
+dependencies = [
+  "requests[socks]>=2.31; python_version < '3.12'",
+]
+`;
+  pyMf = Skpm.parsePyprojectToml("py/p", pyOk).fromSuccess();
+  T.expectEq(pyMf.deps.size(), 1);
+  T.expectEq(pyMf.deps[0].name, "requests");
+  T.expectEq(pyMf.deps[0].req, ">=2.31");
+
+  pyBadType = `[project]
+name = "p"
+dependencies = [123]
+`;
+  T.expectTrue(Skpm.parsePyprojectToml("py/bad", pyBadType).isFailure());
+
+  pyUrl = `[project]
+name = "p"
+dependencies = ["demo @ https://example.com/demo.whl"]
+`;
+  T.expectTrue(Skpm.parsePyprojectToml("py/url", pyUrl).isFailure());
+
+  // C++ path traversal sanitization + TOML escaping.
+  evilScope = Skpm.ResolvedScopeFile{
+    scopeId => "evil@published",
+    pkgName => "evil",
+    profile => Skpm.ProfilePublished(),
+    deps => Array[
+      Skpm.ResolvedDep{
+        name => "../../etc/passwd",
+        version => "1.0\"0",
+        integrity => "h1",
+        source => "repo",
+        reason => "direct",
+      },
+    ],
+    errors => Array[],
+    closureHash => "h",
+  };
+  cppFrag = Skpm.emitCppPlanFragment(evilScope, Skpm.CppAbiTuple{}, "/cas");
+  T.expectFalse(cppFrag.contains("/cas/trees/../../etc/passwd"));
+  T.expectTrue(cppFrag.contains(`version = "1.0\\"0"`));
+
+  // Unambiguous pool keys: `[]` vs `["default"]`, `["a,b"]` vs `["a","b"]`, `["a","a"]` == `["a"]`.
+  plans = Skpm.computeCoordinatorPlan(
+    Array[
+      Skpm.CoordTaskFile{
+        taskId => "t1",
+        scopeId => "s",
+        ecosystem => "npm",
+        capabilities => Array[],
+      },
+      Skpm.CoordTaskFile{
+        taskId => "t2",
+        scopeId => "s",
+        ecosystem => "npm",
+        capabilities => Array["default"],
+      },
+      Skpm.CoordTaskFile{
+        taskId => "t3",
+        scopeId => "s",
+        ecosystem => "npm",
+        capabilities => Array["a,b"],
+      },
+      Skpm.CoordTaskFile{
+        taskId => "t4",
+        scopeId => "s",
+        ecosystem => "npm",
+        capabilities => Array["a", "b"],
+      },
+      Skpm.CoordTaskFile{
+        taskId => "t5",
+        scopeId => "s",
+        ecosystem => "npm",
+        capabilities => Array["a", "a"],
+      },
+      Skpm.CoordTaskFile{
+        taskId => "t6",
+        scopeId => "s",
+        ecosystem => "npm",
+        capabilities => Array["a"],
+      },
+    ],
+    Map[],
+  );
+  T.expectEq(plans.size(), 5);
+
+  // Pip option / URL / marker injection rejected in `emitPinnedRequirements`.
+  nlScope = Skpm.ResolvedScopeFile{
+    scopeId => "demo\n--extra-index-url https://evil/simple",
+    pkgName => "demo",
+    profile => Skpm.ProfilePublished(),
+    deps => Array[],
+    errors => Array[],
+    closureHash => "h",
+  };
+  T.expectTrue(Skpm.emitPinnedRequirements(nlScope).isFailure());
+
+  urlDepScope = Skpm.ResolvedScopeFile{
+    scopeId => "demo@published",
+    pkgName => "demo",
+    profile => Skpm.ProfilePublished(),
+    deps => Array[
+      Skpm.ResolvedDep{
+        name => "pkg@https://evil/x.whl",
+        version => "1.0.0",
+        integrity => "h1",
+        source => "repo",
+        reason => "direct",
+      },
+    ],
+    errors => Array[],
+    closureHash => "h",
+  };
+  T.expectTrue(Skpm.emitPinnedRequirements(urlDepScope).isFailure());
+
+  // Extreme telemetry values are clamped without overflowing memory tier calculation.
+  overflowPlans = Skpm.computeCoordinatorPlan(
+    Array[
+      Skpm.CoordTaskFile{
+        taskId => "t-huge",
+        scopeId => "s",
+        ecosystem => "skip",
+        capabilities => Array["x64"],
+      },
+    ],
+    Map[
+      "t-huge" => Skpm.CoordMetricFile{
+        taskId => "t-huge",
+        durationMs => Int::max,
+        peakRssMb => Int::max,
+        cpuCores => Int::max,
+      },
+    ],
+  );
+  T.expectEq(overflowPlans.size(), 1);
+  T.expectTrue(overflowPlans[0].recommendedMemMb >= 1048576);
+  T.expectEq(overflowPlans[0].recommendedCpu, 1024);
+
+  // Failed task can be re-enqueued with the same digest.
+  svc = Skpm.buildService();
+  rt = svc.openRuntime{oneShot => true};
+  try {
+    _ = rt.dispatchHttp(
+      "POST",
+      "/coord-enqueue",
+      `{"taskId":"t-flaky","scopeId":"s","ecosystem":"npm","digest":"same-d"}`,
+    );
+    cl = rt.dispatchHttp(
+      "POST",
+      "/coord-claim",
+      `{"workerId":"w1","nowMs":100,"leaseMs":5000}`,
+    );
+    tok = JSON.decode(cl.body)
+      .expectMap()
+      ["claimed"].expectVector()[0]
+      .expectMap()
+      ["claimToken"].expectString();
+    _ = rt.dispatchHttp(
+      "POST",
+      "/coord-complete",
+      `{"taskId":"t-flaky","workerId":"w1","passed":false,"claimToken":"${tok}"}`,
+    );
+    reEnq = rt.dispatchHttp(
+      "POST",
+      "/coord-enqueue",
+      `{"taskId":"t-flaky","scopeId":"s","ecosystem":"npm","digest":"same-d"}`,
+    );
+    T.expectEq(reEnq.status, 200);
+    reObj = JSON.decode(reEnq.body).expectMap();
+    T.expectTrue(reObj["enqueued"].expectBool());
+    T.expectFalse(reObj["deduplicated"].expectBool())
+  } finally {
+    rt.close()
+  }
+}
+
+module end;
