@@ -1,0 +1,833 @@
+module alias T = SKTest;
+
+module SkpmPhase3Tests;
+
+private fun strBytes(s: String): Array<UInt8> {
+  s.bytes().collect(Array)
+}
+
+@test
+untracked fun testDiscoverRealSkipMonorepoJsWorkspaces(): void {
+  // Discover the real JS/TS workspaces from the repo root dynamically.
+  manifestDir = #env ("SKARGO_MANIFEST_DIR");
+  repoRoot = Path.dirname(Path.dirname(manifestDir));
+  T.expectTrue(FileSystem.exists(Path.join(repoRoot, "package.json")));
+  disc = Skpm.discoverJsWorkspace(repoRoot).fromSuccess();
+  T.expectTrue(disc.manifests.size() >= 15);
+  T.expectTrue(disc.rootOverrides.size() >= 1);
+
+  foundCore = false;
+  foundHn = false;
+  for (mf in disc.manifests) {
+    if (mf.relPath == "skipruntime-ts/core") !foundCore = true;
+    if (mf.relPath == "examples/hackernews/reactive_service") !foundHn = true
+  };
+  T.expectTrue(foundCore);
+  T.expectTrue(foundHn);
+
+  // Feed all discovered manifests into the reactive SKStore graph and verify
+  // `examples/hackernews/reactive_service` resolves `@skipruntime/core` from
+  // the live workspace under `ProfileWorkspaceOverride()`.
+  graph = Skpm.createGraph(SKStore.InMemory());
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(
+          Skpm.policyHandle(),
+          SKStore.SID("active"),
+          Skpm.PolicyFile{
+            profile => Skpm.ProfileWorkspaceOverride(),
+            globalOverrides => disc.rootOverrides,
+            workspaceOverrideGlobs => Array["examples/**"],
+          },
+        );
+        for (mf in disc.manifests) {
+          tx.set(Skpm.manifestsHandle(), SKStore.SID(mf.pkgName), mf)
+        }
+      },
+    ],
+  };
+
+  hnPkgName = "";
+  for (mf in disc.manifests) {
+    if (mf.relPath == "examples/hackernews/reactive_service") {
+      !hnPkgName = mf.pkgName
+    }
+  };
+  T.expectTrue(!hnPkgName.isEmpty());
+  hnWs = graph.read(Skpm.kStageId, snap ->
+    Skpm.resolvedHandle().unsafeGet(
+      snap,
+      SKStore.SID(Skpm.scopeKey(hnPkgName, Skpm.ProfileWorkspaceOverride())),
+    )
+  );
+  foundCoreWs = false;
+  for (d in hnWs.deps) {
+    if (d.name == "@skipruntime/core" && d.source == "workspace") {
+      !foundCoreWs = true
+    }
+  };
+  T.expectTrue(foundCoreWs)
+}
+
+@test
+untracked fun testJsAdapterScopedNodeModulesAndPerFunctionNodeTestE2E(): void {
+  tmpDir = `/tmp/sk-skpm-js-e2e-${Ksuid::create()}`;
+  wsRoot = Path.join(tmpDir, "ws");
+  miniDir = Path.join(wsRoot, "packages/mini");
+  appDir = Path.join(wsRoot, "packages/app");
+  _ = system(`mkdir -p "${miniDir}" "${appDir}"`);
+
+  try {
+    // Workspace package `@skipruntime/mini` with two functions in the SAME file.
+    FileSystem.writeTextFile(
+      Path.join(miniDir, "package.json"),
+      `{"name":"@skipruntime/mini","version":"1.0.0","type":"module","main":"index.mjs"}`,
+    );
+    miniIndex = Path.join(miniDir, "index.mjs");
+    FileSystem.writeTextFile(
+      miniIndex,
+      `export function fnA(x) {
+  return x + 10;
+}
+
+export function fnB(x) {
+  return x * 2;
+}
+`,
+    );
+
+    // CAS package `math-helper` v1.0.0 and v1.0.1.
+    cas = Skpm.CasStore(Path.join(tmpDir, "cas"));
+    tgz100 = Skpm.targzEncode(
+      Map[
+        "package/package.json" => strBytes(
+          `{"name":"math-helper","version":"1.0.0","type":"module","main":"index.mjs"}`,
+        ),
+        "package/index.mjs" => strBytes(
+          "export function helperBonus() { return 1; }\n",
+        ),
+      ],
+    );
+    int100 = `blake3-${Skpm.blake3BytesHex(tgz100)}`;
+    _ = cas.putTargz(int100, tgz100).fromSuccess();
+
+    tgz101 = Skpm.targzEncode(
+      Map[
+        "package/package.json" => strBytes(
+          `{"name":"math-helper","version":"1.0.1","type":"module","main":"index.mjs"}`,
+        ),
+        "package/index.mjs" => strBytes(
+          "export function helperBonus() { return 2; }\n",
+        ),
+      ],
+    );
+    int101 = `blake3-${Skpm.blake3BytesHex(tgz101)}`;
+    _ = cas.putTargz(int101, tgz101).fromSuccess();
+
+    // App package with two real `node:test` test files.
+    FileSystem.writeTextFile(
+      Path.join(appDir, "package.json"),
+      `{"name":"app","version":"0.1.0","type":"module"}`,
+    );
+    testA = Path.join(appDir, "a.test.mjs");
+    FileSystem.writeTextFile(
+      testA,
+      `import test from "node:test";
+import assert from "node:assert/strict";
+import { fnA } from "@skipruntime/mini";
+import { helperBonus } from "math-helper";
+
+test("uses fnA and math-helper", () => {
+  assert.ok(fnA(1) + helperBonus() > 0);
+});
+`,
+    );
+    testB = Path.join(appDir, "b.test.mjs");
+    FileSystem.writeTextFile(
+      testB,
+      `import test from "node:test";
+import assert from "node:assert/strict";
+import { fnB } from "@skipruntime/mini";
+
+test("uses fnB only", () => {
+  assert.equal(fnB(5), 10);
+});
+`,
+    );
+
+    // Resolve and materialize scoped node_modules via `skpm`.
+    graph = Skpm.createGraph(SKStore.InMemory());
+    _ = graph.run{
+      targets => Some(Array[Skpm.kStageId]),
+      inputs => Map[
+        Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+          tx.set(
+            Skpm.repoHandle(),
+            SKStore.SID("math-helper"),
+            Skpm.RepoPackageFile(
+              "math-helper",
+              Array[
+                Skpm.PackageRelease{
+                  name => "math-helper",
+                  version => "1.0.0",
+                  integrity => int100,
+                },
+                Skpm.PackageRelease{
+                  name => "math-helper",
+                  version => "1.0.1",
+                  integrity => int101,
+                },
+              ],
+            ),
+          );
+          tx.set(
+            Skpm.catalogHandle(),
+            SKStore.SID(Skpm.catalogKey("default", "math-helper")),
+            Skpm.CatalogEntryFile("default", "math-helper", "=1.0.0"),
+          );
+          tx.set(
+            Skpm.manifestsHandle(),
+            SKStore.SID("@skipruntime/mini"),
+            Skpm.WorkspaceManifestFile{
+              pkgName => "@skipruntime/mini",
+              version => "1.0.0",
+              relPath => "packages/mini",
+            },
+          );
+          tx.set(
+            Skpm.manifestsHandle(),
+            SKStore.SID("app"),
+            Skpm.WorkspaceManifestFile{
+              pkgName => "app",
+              version => "0.1.0",
+              relPath => "packages/app",
+              deps => Array[
+                Skpm.DepSpec{name => "@skipruntime/mini", req => "workspace:*"},
+                Skpm.DepSpec{name => "math-helper", req => "catalog:"},
+              ],
+            },
+          )
+        },
+      ],
+    };
+
+    lay1 = graph.read(Skpm.kStageId, snap ->
+      Skpm.layoutHandle().unsafeGet(
+        snap,
+        SKStore.SID(Skpm.scopeKey("app", Skpm.ProfilePublished())),
+      )
+    );
+    _ = Skpm.materializeLayoutIncremental(
+      appDir,
+      cas,
+      lay1,
+      wsRoot,
+    ).fromSuccess();
+
+    // 1. Cold run: both `node --test` files execute and pass.
+    (recA1, ranA1) = Skpm.runJsTestReactive(
+      None(),
+      appDir,
+      wsRoot,
+      testA,
+      lay1.layoutHash,
+    );
+    (recB1, ranB1) = Skpm.runJsTestReactive(
+      None(),
+      appDir,
+      wsRoot,
+      testB,
+      lay1.layoutHash,
+    );
+    T.expectTrue(ranA1);
+    T.expectTrue(ranB1);
+    T.expectTrue(recA1.passed);
+    T.expectTrue(recB1.passed);
+
+    // 2. Warm no-op: 0 executions.
+    (recA2, ranA2) = Skpm.runJsTestReactive(
+      Some(recA1),
+      appDir,
+      wsRoot,
+      testA,
+      lay1.layoutHash,
+    );
+    (recB2, ranB2) = Skpm.runJsTestReactive(
+      Some(recB1),
+      appDir,
+      wsRoot,
+      testB,
+      lay1.layoutHash,
+    );
+    T.expectFalse(ranA2);
+    T.expectFalse(ranB2);
+
+    // 3. Edit ONLY `fnA` in `packages/mini/index.mjs` (same file as `fnB`!).
+    //    -> ONLY `testA` re-executes; `testB` is cut off (0 executions)!
+    FileSystem.writeTextFile(
+      miniIndex,
+      `export function fnA(x) {
+  return x + 99;
+}
+
+export function fnB(x) {
+  return x * 2;
+}
+`,
+    );
+    (recA3, ranA3) = Skpm.runJsTestReactive(
+      Some(recA2),
+      appDir,
+      wsRoot,
+      testA,
+      lay1.layoutHash,
+    );
+    (recB3, ranB3) = Skpm.runJsTestReactive(
+      Some(recB2),
+      appDir,
+      wsRoot,
+      testB,
+      lay1.layoutHash,
+    );
+    T.expectTrue(ranA3);
+    T.expectTrue(recA3.passed);
+    T.expectFalse(ranB3);
+
+    // 4. Upgrade `math-helper` 1.0.0 -> 1.0.1 in `skpm` catalog and sync layout:
+    //    -> ONLY `testA` (which calls `helperBonus`) re-executes; `testB` stays cut off!
+    _ = graph.run{
+      targets => Some(Array[Skpm.kStageId]),
+      inputs => Map[
+        Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+          tx.set(
+            Skpm.catalogHandle(),
+            SKStore.SID(Skpm.catalogKey("default", "math-helper")),
+            Skpm.CatalogEntryFile("default", "math-helper", "^1.0.0"),
+          )
+        },
+      ],
+    };
+    lay2 = graph.read(Skpm.kStageId, snap ->
+      Skpm.layoutHandle().unsafeGet(
+        snap,
+        SKStore.SID(Skpm.scopeKey("app", Skpm.ProfilePublished())),
+      )
+    );
+    stUpd = Skpm.materializeLayoutIncremental(
+      appDir,
+      cas,
+      lay2,
+      wsRoot,
+    ).fromSuccess();
+    T.expectEq(stUpd.updated, 1);
+
+    (recA4, ranA4) = Skpm.runJsTestReactive(
+      Some(recA3),
+      appDir,
+      wsRoot,
+      testA,
+      lay2.layoutHash,
+    );
+    (_recB4, ranB4) = Skpm.runJsTestReactive(
+      Some(recB3),
+      appDir,
+      wsRoot,
+      testB,
+      lay2.layoutHash,
+    );
+    T.expectTrue(ranA4);
+    T.expectTrue(recA4.passed);
+    T.expectFalse(ranB4)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+fun testJsFunctionSliceAndModuleSkeleton(): void {
+  // Default object parameter + braces inside strings, comments, templates, and regexes.
+  src1 = `const K = 10;
+export function f(opts = { a: 1 }) {
+  const s = "}";
+  // }
+  /* } */
+  const t = \`}\${opts.a}\`;
+  const r = /}/;
+  return opts.a + K;
+}
+export function g(x) {
+  return x + 1;
+}
+`;
+  src2 = `const K = 10;
+export function f(opts = { a: 1 }) {
+  const s = "}";
+  // }
+  /* } */
+  const t = \`}\${opts.a}\`;
+  const r = /}/;
+  return opts.a + K + 999;
+}
+export function g(x) {
+  return x + 1;
+}
+`;
+  // Editing after the string/comment/regex braces inside `f` MUST change `f`'s slice,
+  // MUST NOT change `g`'s slice, and MUST NOT change the module skeleton.
+  T.expectTrue(
+    Skpm.hashJsFunctionSlice(src1, "f") != Skpm.hashJsFunctionSlice(src2, "f"),
+  );
+  T.expectEq(
+    Skpm.hashJsFunctionSlice(src1, "g"),
+    Skpm.hashJsFunctionSlice(src2, "g"),
+  );
+  T.expectEq(Skpm.hashJsModuleSkeleton(src1), Skpm.hashJsModuleSkeleton(src2));
+
+  // Editing top-level constant `K` MUST change the module skeleton.
+  src3 = `const K = 99;
+export function f(opts = { a: 1 }) {
+  const s = "}";
+  // }
+  /* } */
+  const t = \`}\${opts.a}\`;
+  const r = /}/;
+  return opts.a + K;
+}
+export function g(x) {
+  return x + 1;
+}
+`;
+  T.expectTrue(
+    Skpm.hashJsModuleSkeleton(src1) != Skpm.hashJsModuleSkeleton(src3),
+  );
+
+  // Duplicate same-named nested functions fall back to whole-file hash.
+  dup1 = `export function outer() {
+  function dup() { return 1; }
+  return dup();
+}
+export function other() {
+  function dup() { return 2; }
+  return dup();
+}
+`;
+  dup2 = `export function outer() {
+  function dup() { return 1; }
+  return dup();
+}
+export function other() {
+  function dup() { return 3; }
+  return dup();
+}
+`;
+  T.expectTrue(
+    Skpm.hashJsFunctionSlice(dup1, "dup") !=
+      Skpm.hashJsFunctionSlice(dup2, "dup"),
+  )
+}
+
+@test
+untracked fun testDecodeFileUrlAndV8CoverageBoundary(): void {
+  T.expectEq(
+    Skpm.decodeFileUrl("file:///tmp/my%20dir/a%23b.mjs?v=1#frag"),
+    Some("/tmp/my dir/a#b.mjs"),
+  );
+  T.expectEq(Skpm.decodeFileUrl("node:internal/test"), None());
+
+  tmpDir = `/tmp/sk-skpm-v8bound-${Ksuid::create()}`;
+  wsDir = Path.join(tmpDir, "ws");
+  wsOther = Path.join(tmpDir, "ws-other");
+  covDir = Path.join(tmpDir, "cov");
+  _ = FileSystem.mkdirAll(Path.join(wsDir, "my dir")).fromSuccess();
+  _ = FileSystem.mkdirAll(wsOther).fromSuccess();
+  _ = FileSystem.mkdirAll(covDir).fromSuccess();
+  try {
+    insideFile = Path.join(wsDir, "my dir/a.mjs");
+    outsideFile = Path.join(wsOther, "leak.mjs");
+    FileSystem.writeTextFile(
+      insideFile,
+      "export function ok() { return 1; }\n",
+    );
+    FileSystem.writeTextFile(
+      outsideFile,
+      "export function bad() { return 2; }\n",
+    );
+    canonInside = FileSystem.realpath(insideFile).fromSome();
+    encodedInside = canonInside.replace(" ", "%20");
+    canonOutside = FileSystem.realpath(outsideFile).fromSome();
+    covJson = `{"result":[
+      {"url":"file://${encodedInside}?v=1","functions":[
+        {"functionName":"","ranges":[{"startOffset":0,"endOffset":35,"count":1}]},
+        {"functionName":"ok","ranges":[{"startOffset":7,"endOffset":34,"count":1}]}
+      ]},
+      {"url":"file://${canonOutside}","functions":[
+        {"functionName":"","ranges":[{"startOffset":0,"endOffset":36,"count":1}]},
+        {"functionName":"bad","ranges":[{"startOffset":7,"endOffset":35,"count":1}]}
+      ]}
+    ]}`;
+    FileSystem.writeTextFile(Path.join(covDir, "cov.json"), covJson);
+    deps = Skpm.collectV8CoverageFnDeps(covDir, wsDir);
+    hasInsideFn = false;
+    hasInsideMod = false;
+    hasOutside = false;
+    for (d in deps) {
+      if (d == `FN\t${canonInside}\tok`) !hasInsideFn = true;
+      if (d == `MOD\t${canonInside}`) !hasInsideMod = true;
+      if (d.contains("ws-other")) !hasOutside = true
+    };
+    T.expectTrue(hasInsideFn);
+    T.expectTrue(hasInsideMod);
+    T.expectFalse(hasOutside)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+untracked fun testDiscoverJsWorkspaceValidationAndMultiLevelGlobs(): void {
+  tmpDir = `/tmp/sk-skpm-wsdisc-${Ksuid::create()}`;
+  _ = FileSystem.mkdirAll(Path.join(tmpDir, "packages/a/nested")).fromSuccess();
+  _ = FileSystem.mkdirAll(Path.join(tmpDir, "packages/b")).fromSuccess();
+  _ = FileSystem.mkdirAll(
+    Path.join(tmpDir, "packages/node_modules/ignored"),
+  ).fromSuccess();
+  try {
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "packages/a/nested/package.json"),
+      `{"name":"@ex/nested","version":"1.0.0"}`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "packages/b/package.json"),
+      `{"name":"@ex/b","version":"1.0.0"}`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "packages/node_modules/ignored/package.json"),
+      `{"name":"ignored","version":"1.0.0"}`,
+    );
+    // Regular file inside `packages/` must not crash directory traversal.
+    FileSystem.writeTextFile(Path.join(tmpDir, "packages/README.md"), "hi\n");
+
+    // Multi-level glob, trailing slash, and overlapping globs deduplicated.
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "package.json"),
+      `{"name":"root","private":true,"workspaces":["packages/**","packages/b/","packages/*/*"]}`,
+    );
+    disc = Skpm.discoverJsWorkspace(tmpDir).fromSuccess();
+    T.expectEq(disc.memberPaths, Array["packages/a/nested", "packages/b"]);
+
+    // Parent traversal `..` is rejected.
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "package.json"),
+      `{"name":"root","private":true,"workspaces":["../outside"]}`,
+    );
+    T.expectTrue(Skpm.discoverJsWorkspace(tmpDir).isFailure());
+
+    // Absolute path is rejected.
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "package.json"),
+      `{"name":"root","private":true,"workspaces":["/etc/passwd"]}`,
+    );
+    T.expectTrue(Skpm.discoverJsWorkspace(tmpDir).isFailure());
+
+    // Malformed glob returns Failure instead of panicking.
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "package.json"),
+      `{"name":"root","private":true,"workspaces":["packages/[unclosed"]}`,
+    );
+    T.expectTrue(Skpm.discoverJsWorkspace(tmpDir).isFailure())
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+untracked fun testJsReactiveInvalidationEdgeCases(): void {
+  tmpDir = `/tmp/sk-skpm-edge-${Ksuid::create()}`;
+  wsRoot = Path.join(tmpDir, "ws");
+  appDir = Path.join(wsRoot, "app");
+  pkgDir = Path.join(appDir, "node_modules/mylib");
+  _ = FileSystem.mkdirAll(pkgDir).fromSuccess();
+  try {
+    FileSystem.writeTextFile(
+      Path.join(appDir, "package.json"),
+      `{"name":"app","version":"1.0.0","type":"module"}`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(pkgDir, "package.json"),
+      `{"name":"mylib","version":"1.0.0","type":"module","main":"index.mjs"}`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(pkgDir, "index.mjs"),
+      `export const K = 10;
+export function getVal() { return K; }
+`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(pkgDir, "index2.mjs"),
+      `export const K = 20;
+export function getVal() { return K; }
+`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(appDir, "rel.test.mjs"),
+      `import test from "node:test";
+import assert from "node:assert/strict";
+import { getVal } from "mylib";
+test("top-level const and main switch", () => {
+  assert.equal(getVal(), 10);
+});
+`,
+    );
+
+    // 1. Relative `testFile` executes in `scopeRoot` and caches on pass.
+    (r1, ran1) = Skpm.runJsTestReactive(
+      None(),
+      appDir,
+      wsRoot,
+      "rel.test.mjs",
+      "lay1",
+    );
+    T.expectTrue(ran1);
+    T.expectTrue(r1.passed);
+
+    (_, ran1Warm) = Skpm.runJsTestReactive(
+      Some(r1),
+      appDir,
+      wsRoot,
+      "rel.test.mjs",
+      "lay1",
+    );
+    T.expectFalse(ran1Warm);
+
+    // 2. Editing top-level `const K = 10 -> 99` invalidates via `MOD\t` and fails.
+    FileSystem.writeTextFile(
+      Path.join(pkgDir, "index.mjs"),
+      `export const K = 99;
+export function getVal() { return K; }
+`,
+    );
+    (r2, ran2) = Skpm.runJsTestReactive(
+      Some(r1),
+      appDir,
+      wsRoot,
+      "rel.test.mjs",
+      "lay1",
+    );
+    T.expectTrue(ran2);
+    T.expectFalse(r2.passed);
+
+    // 3. Failed record MUST NOT be cached even with identical `layoutHash` & files.
+    (r3, ran3) = Skpm.runJsTestReactive(
+      Some(r2),
+      appDir,
+      wsRoot,
+      "rel.test.mjs",
+      "lay1",
+    );
+    T.expectTrue(ran3);
+    T.expectFalse(r3.passed);
+
+    // Restore `K = 10` so test passes again.
+    FileSystem.writeTextFile(
+      Path.join(pkgDir, "index.mjs"),
+      `export const K = 10;
+export function getVal() { return K; }
+`,
+    );
+    (r4, ran4) = Skpm.runJsTestReactive(
+      Some(r3),
+      appDir,
+      wsRoot,
+      "rel.test.mjs",
+      "lay1",
+    );
+    T.expectTrue(ran4);
+    T.expectTrue(r4.passed);
+
+    // 4. Switching `package.json` `"main"` to `index2.mjs` while keeping
+    //    `index.mjs` untouched on disk MUST invalidate the test.
+    FileSystem.writeTextFile(
+      Path.join(pkgDir, "package.json"),
+      `{"name":"mylib","version":"1.0.1","type":"module","main":"index2.mjs"}`,
+    );
+    (r5, ran5) = Skpm.runJsTestReactive(
+      Some(r4),
+      appDir,
+      wsRoot,
+      "rel.test.mjs",
+      "lay2",
+    );
+    T.expectTrue(ran5);
+    T.expectFalse(r5.passed)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+untracked fun testJsAdapterReviewRound2Regressions(): void {
+  // 1. Regex/division lexing (`i++ / 2`, `x.in / 2`, `if (true) /[{]/.test("")`)
+  //    and unbalanced EOF fallback must never erase top-level constants.
+  divA = `export function f(i, x) { if (true) /[{]/.test(""); return (i++ / 2) + (x.in / 2); }
+export const K = 1;`;
+  divB = `export function f(i, x) { if (true) /[{]/.test(""); return (i++ / 2) + (x.in / 2); }
+export const K = 2;`;
+  T.expectTrue(
+    Skpm.hashJsModuleSkeleton(divA) != Skpm.hashJsModuleSkeleton(divB),
+  );
+  unbalA = `export function broken() { return 1;
+export const K = 1;
+function ok() { return 0; }`;
+  unbalB = `export function broken() { return 1;
+export const K = 2;
+function ok() { return 0; }`;
+  T.expectTrue(
+    Skpm.hashJsModuleSkeleton(unbalA) != Skpm.hashJsModuleSkeleton(unbalB),
+  );
+
+  // 2. Non-matching symlink `a -> z/pkg` visited before `z/pkg` under `**/pkg`
+  //    must NOT prevent `z/pkg` from being discovered.
+  tmpDir = `/tmp/sk-skpm-js-r2-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}/z/pkg" "${tmpDir}/pkgA" "${tmpDir}/pkgB"`);
+  try {
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "package.json"),
+      `{"name":"root","private":true,"workspaces":["**/pkg"]}`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "z/pkg/package.json"),
+      `{"name":"z-pkg","version":"1.0.0"}`,
+    );
+    _ = system(`ln -s "${tmpDir}/z/pkg" "${tmpDir}/a"`);
+    disc = Skpm.discoverJsWorkspace(tmpDir).fromSuccess();
+    T.expectEq(disc.memberPaths, Array["z/pkg"]);
+
+    // 3. E2E `runJsTestReactive` symlink retargeting under default Node:
+    //    `app/node_modules/mylib -> ../pkgA` retargeted to `../pkgB` (leaving
+    //    `pkgA` untouched on disk) MUST invalidate `testA` while `testB` stays cut off.
+    appDir = Path.join(tmpDir, "app");
+    nmDir = Path.join(appDir, "node_modules");
+    _ = system(`mkdir -p "${nmDir}"`);
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "pkgA/package.json"),
+      `{"name":"mylib","version":"1.0.0","type":"module","main":"index.mjs"}`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "pkgA/index.mjs"),
+      "export function val() { return 1; }\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "pkgB/package.json"),
+      `{"name":"mylib","version":"2.0.0","type":"module","main":"index.mjs"}`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "pkgB/index.mjs"),
+      "export function val() { return 2; }\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(appDir, "package.json"),
+      `{"name":"app","version":"1.0.0","type":"module"}`,
+    );
+    _ = system(`ln -s "${tmpDir}/pkgA" "${nmDir}/mylib"`);
+    FileSystem.writeTextFile(
+      Path.join(appDir, "a.test.mjs"),
+      `import test from "node:test";
+import assert from "node:assert/strict";
+import { val } from "mylib";
+test("uses mylib", () => { assert.equal(val(), 1); });
+`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(appDir, "b.test.mjs"),
+      `import test from "node:test";
+import assert from "node:assert/strict";
+test("independent", () => { assert.equal(2 + 2, 4); });
+`,
+    );
+    (ra1, ranA1) = Skpm.runJsTestReactive(
+      None(),
+      appDir,
+      tmpDir,
+      "a.test.mjs",
+      "lay1",
+    );
+    (rb1, ranB1) = Skpm.runJsTestReactive(
+      None(),
+      appDir,
+      tmpDir,
+      "b.test.mjs",
+      "lay1",
+    );
+    T.expectTrue(ranA1);
+    T.expectTrue(ra1.passed);
+    T.expectTrue(ranB1);
+    T.expectTrue(rb1.passed);
+
+    // Retarget symlink `app/node_modules/mylib` from `pkgA` to `pkgB` without editing `pkgA`.
+    _ = system(
+      `rm -f "${nmDir}/mylib" && ln -s "${tmpDir}/pkgB" "${nmDir}/mylib"`,
+    );
+    (ra2, ranA2) = Skpm.runJsTestReactive(
+      Some(ra1),
+      appDir,
+      tmpDir,
+      "a.test.mjs",
+      "lay2",
+    );
+    (rb2, ranB2) = Skpm.runJsTestReactive(
+      Some(rb1),
+      appDir,
+      tmpDir,
+      "b.test.mjs",
+      "lay2",
+    );
+    T.expectTrue(ranA2);
+    T.expectFalse(ra2.passed);
+    T.expectFalse(ranB2);
+    T.expectTrue(rb2.passed);
+
+    // 4. Newly added intermediate `package.json` invalidates cached test.
+    subDir = Path.join(appDir, "sub");
+    _ = system(`mkdir -p "${subDir}"`);
+    FileSystem.writeTextFile(
+      Path.join(subDir, "helper.js"),
+      "export function h() { return 7; }\n",
+    );
+    FileSystem.writeTextFile(
+      Path.join(appDir, "c.test.mjs"),
+      `import test from "node:test";
+import assert from "node:assert/strict";
+import { h } from "./sub/helper.js";
+test("sub helper", () => { assert.equal(h(), 7); });
+`,
+    );
+    (rc1, ranC1) = Skpm.runJsTestReactive(
+      None(),
+      appDir,
+      tmpDir,
+      "c.test.mjs",
+      "lay2",
+    );
+    T.expectTrue(ranC1);
+    T.expectTrue(rc1.passed);
+    FileSystem.writeTextFile(
+      Path.join(subDir, "package.json"),
+      `{"type":"commonjs"}`,
+    );
+    (rc2, ranC2) = Skpm.runJsTestReactive(
+      Some(rc1),
+      appDir,
+      tmpDir,
+      "c.test.mjs",
+      "lay2",
+    );
+    T.expectTrue(ranC2);
+    T.expectFalse(rc2.passed)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+module end;

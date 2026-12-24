@@ -1,0 +1,1397 @@
+// JS/TS ecosystem adapter for `skpm`:
+//   - Discovers real npm/monorepo workspaces from root `package.json` (`workspaces` + `overrides`)
+//   - Materializes strictly scoped `node_modules` from `/skpm/layout/<scope>`
+//   - Runs `node --test` with `NODE_V8_COVERAGE` and computes module-skeleton
+//     (`MOD\t`) and per-function (`FN\t<file>\t<fnName>`) stamps in 100% pure
+//     Skip for sound same-file function-level reactive invalidation.
+
+module Skpm;
+
+class JsWorkspaceDiscovery{
+  manifests: Array<WorkspaceManifestFile>,
+  rootOverrides: Array<OverrideRule>,
+  memberPaths: Array<String>,
+}
+
+private fun stripTrailingSlash(p: String): String {
+  res = p;
+  while (res.length() > 1 && res.endsWith("/")) {
+    !res = res.stripSuffix("/")
+  };
+  res
+}
+
+private fun isPathUnderRoot(path: String, canonRoot: String): Bool {
+  if (canonRoot == "/") {
+    path.startsWith("/")
+  } else {
+    path == canonRoot || path.startsWith(`${canonRoot}/`)
+  }
+}
+
+private fun hasGlobMeta(s: String): Bool {
+  s.contains("*") || s.contains("?") || s.contains("{") || s.contains("[")
+}
+
+private fun normalizeWorkspacePattern(rawPat: String): Result<String, String> {
+  pat = rawPat;
+  while (pat.endsWith("/") && pat.length() > 1) {
+    !pat = pat.stripSuffix("/")
+  };
+  while (pat.startsWith("./")) {
+    !pat = pat.stripPrefix("./")
+  };
+  if (pat.isEmpty() || pat == "/") {
+    return Failure(`invalid empty workspace pattern '${rawPat}'`)
+  };
+  if (pat.startsWith("/")) {
+    return Failure(`absolute workspace pattern not allowed: '${rawPat}'`)
+  };
+  for (seg in pat.split("/")) {
+    if (seg == "..") {
+      return Failure(
+        `workspace pattern must not traverse parent directories: '${rawPat}'`,
+      )
+    }
+  };
+  Success(pat)
+}
+
+private untracked fun ensureInsideRoot(
+  absPath: String,
+  canonRoot: String,
+): ?String {
+  FileSystem.realpath(absPath) match {
+  | Some(real) ->
+    clean = stripTrailingSlash(real);
+    if (isPathUnderRoot(clean, canonRoot)) Some(clean) else None()
+  | None() -> None()
+  }
+}
+
+private untracked fun walkWorkspaceDirs(
+  canonRoot: String,
+  curAbs: String,
+  curRel: String,
+  depth: Int,
+  maxDepth: ?Int,
+  glob: SKGlob.Glob,
+  activeStack: mutable UnorderedSet<String>,
+  matchedRels: mutable Vector<String>,
+): void {
+  if (!FileSystem.isDirectory(curAbs)) return void;
+  realCur = ensureInsideRoot(curAbs, canonRoot) match {
+  | Some(r) -> r
+  | None() -> return void
+  };
+  if (activeStack.contains(realCur)) return void;
+  activeStack.insert(realCur);
+  try {
+    if (!curRel.isEmpty() && glob.isMatch(curRel)) {
+      matchedRels.push(curRel)
+    };
+    maxDepth match {
+    | Some(limit) if (depth >= limit) -> return void
+    | _ -> void
+    };
+    entries = try {
+      FileSystem.readDirectory(curAbs).sorted()
+    } catch {
+    | _ -> return void
+    };
+    for (ent in entries) {
+      if (ent == "node_modules" || ent.startsWith(".")) continue;
+      childAbs = Path.join(curAbs, ent);
+      if (!FileSystem.isDirectory(childAbs)) continue;
+      childRel = if (curRel.isEmpty()) ent else `${curRel}/${ent}`;
+      walkWorkspaceDirs(
+        canonRoot,
+        childAbs,
+        childRel,
+        depth + 1,
+        maxDepth,
+        glob,
+        activeStack,
+        matchedRels,
+      )
+    }
+  } finally {
+    activeStack.remove(realCur)
+  }
+}
+
+// Discover all JS/TS workspace members declared in `<repoRoot>/package.json`.
+untracked fun discoverJsWorkspace(
+  repoRoot: String,
+): Result<JsWorkspaceDiscovery, String> {
+  canonRoot = FileSystem.realpath(repoRoot) match {
+  | Some(p) -> stripTrailingSlash(p)
+  | None() -> return Failure(`cannot resolve repoRoot '${repoRoot}'`)
+  };
+  rootPkgPath = Path.join(canonRoot, "package.json");
+  if (!FileSystem.exists(rootPkgPath)) {
+    return Failure(`missing root package.json at '${rootPkgPath}'`)
+  };
+  raw = try {
+    JSON.decode(FileSystem.readTextFile(rootPkgPath))
+  } catch {
+  | exn -> return Failure(`invalid root package.json: ${exn.getMessage()}`)
+  };
+  obj = raw match {
+  | JSON.Object(m) -> m
+  | _ -> return Failure("root package.json must be a JSON object")
+  };
+
+  wsPatterns = mutable Vector<String>[];
+  obj.maybeGet("workspaces") match {
+  | Some(JSON.Array(arr)) ->
+    for (v in arr) {
+      v match {
+      | JSON.String(s) -> wsPatterns.push(s)
+      | _ -> void
+      }
+    }
+  | _ -> void
+  };
+
+  rootOverrides = mutable Vector<OverrideRule>[];
+  obj.maybeGet("overrides") match {
+  | Some(JSON.Object(ovMap)) ->
+    for (depName => v in ovMap) {
+      v match {
+      | JSON.String(req) ->
+        rootOverrides.push(
+          OverrideRule{
+            scopeGlob => "**",
+            depName,
+            targetReq => req,
+            reason => "root package.json override",
+          },
+        )
+      | _ -> void
+      }
+    }
+  | _ -> void
+  };
+
+  // Resolve explicit paths and glob patterns confined strictly under `canonRoot`.
+  seenMembers = mutable UnorderedSet<String>[];
+  seenRealMembers = mutable UnorderedSet<String>[];
+  memberPaths = mutable Vector<String>[];
+  manifests = mutable Vector<WorkspaceManifestFile>[];
+  for (rawPat in wsPatterns) {
+    pat = normalizeWorkspacePattern(rawPat)?;
+    if (!hasGlobMeta(pat)) {
+      memberAbs = Path.join(canonRoot, pat);
+      if (FileSystem.isDirectory(memberAbs)) {
+        realMember = ensureInsideRoot(memberAbs, canonRoot) match {
+        | Some(r) -> r
+        | None() ->
+          return Failure(`workspace member '${rawPat}' escapes repository root`)
+        };
+        pkgJsonPath = Path.join(realMember, "package.json");
+        if (
+          FileSystem.exists(pkgJsonPath) &&
+          ensureInsideRoot(pkgJsonPath, canonRoot).isSome() &&
+          !seenMembers.contains(pat) &&
+          !seenRealMembers.contains(realMember)
+        ) {
+          mf = parsePackageJson(pat, FileSystem.readTextFile(pkgJsonPath))?;
+          seenMembers.insert(pat);
+          seenRealMembers.insert(realMember);
+          memberPaths.push(pat);
+          manifests.push(mf)
+        }
+      }
+    } else {
+      glob = SKGlob.Glob::compile(pat) match {
+      | Success(g) -> g
+      | Failure(err) ->
+        return Failure(`invalid workspace glob '${rawPat}': ${err}`)
+      };
+      prefixParts = mutable Vector<String>[];
+      segs = pat.split("/");
+      for (seg in segs) {
+        if (hasGlobMeta(seg)) break void;
+        prefixParts.push(seg)
+      };
+      baseRel = prefixParts.toArray().join("/");
+      baseAbs = if (baseRel.isEmpty()) canonRoot else {
+        Path.join(canonRoot, baseRel)
+      };
+      maxDepth = if (pat.contains("**")) None() else Some(segs.size());
+      matchedRels = mutable Vector<String>[];
+      activeStack = mutable UnorderedSet<String>[];
+      if (FileSystem.isDirectory(baseAbs)) {
+        walkWorkspaceDirs(
+          canonRoot,
+          baseAbs,
+          baseRel,
+          prefixParts.size(),
+          maxDepth,
+          glob,
+          activeStack,
+          matchedRels,
+        )
+      };
+      for (candRel in matchedRels.toArray().sorted()) {
+        if (seenMembers.contains(candRel)) continue;
+        candAbs = Path.join(canonRoot, candRel);
+        realCand = ensureInsideRoot(candAbs, canonRoot) match {
+        | Some(r) -> r
+        | None() -> continue
+        };
+        if (seenRealMembers.contains(realCand)) continue;
+        pkgJsonPath = Path.join(realCand, "package.json");
+        if (
+          FileSystem.exists(pkgJsonPath) &&
+          ensureInsideRoot(pkgJsonPath, canonRoot).isSome()
+        ) {
+          mf = parsePackageJson(candRel, FileSystem.readTextFile(pkgJsonPath))?;
+          seenMembers.insert(candRel);
+          seenRealMembers.insert(realCand);
+          memberPaths.push(candRel);
+          manifests.push(mf)
+        }
+      }
+    }
+  };
+
+  Success(
+    JsWorkspaceDiscovery{
+      manifests => manifests.toArray(),
+      rootOverrides => rootOverrides.toArray().sorted(),
+      memberPaths => memberPaths.toArray().sorted(),
+    },
+  )
+}
+
+private class JsFnSpan{
+  name: String,
+  declStart: Int,
+  bodyStart: Int,
+  bodyEnd: Int,
+  isTopLevel: Bool,
+}
+
+private fun isJsIdentStart(c: Char): Bool {
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+private fun isJsIdentPart(c: Char): Bool {
+  isJsIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+private fun isJsWhitespace(c: Char): Bool {
+  c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+private fun isRegexAllowedAfterKeyword(word: String): Bool {
+  word == "return" ||
+    word == "throw" ||
+    word == "case" ||
+    word == "typeof" ||
+    word == "void" ||
+    word == "in" ||
+    word == "of" ||
+    word == "delete" ||
+    word == "new" ||
+    word == "yield" ||
+    word == "await" ||
+    word == "else" ||
+    word == "do"
+}
+
+private fun isRegexAllowedAfterPunct(c: Char): Bool {
+  c == '(' ||
+    c == '[' ||
+    c == '{' ||
+    c == ',' ||
+    c == ';' ||
+    c == ':' ||
+    c == '=' ||
+    c == '!' ||
+    c == '&' ||
+    c == '|' ||
+    c == '?' ||
+    c == '+' ||
+    c == '-' ||
+    c == '*' ||
+    c == '%' ||
+    c == '~' ||
+    c == '^' ||
+    c == '<' ||
+    c == '>'
+}
+
+private fun isControlFlowParenKeyword(word: String): Bool {
+  word == "if" || word == "while" || word == "for" || word == "with"
+}
+
+// Advance past a JS string literal (`'...'` or `"..."`) starting at `start`.
+private fun skipJsQuotedString(chars: Array<Char>, start: Int): Int {
+  quote = chars[start];
+  i = start + 1;
+  n = chars.size();
+  while (i < n) {
+    c = chars[i];
+    if (c == '\\') {
+      !i = i + 2;
+      continue
+    };
+    if (c == quote) return i + 1;
+    !i = i + 1
+  };
+  n
+}
+
+// Advance past a JS template literal (`` `...` ``) including nested `${...}`.
+private fun skipJsTemplateLiteral(chars: Array<Char>, start: Int): Int {
+  i = start + 1;
+  n = chars.size();
+  while (i < n) {
+    c = chars[i];
+    if (c == '\\') {
+      !i = i + 2;
+      continue
+    };
+    if (c == '`') return i + 1;
+    if (c == '$' && i + 1 < n && chars[i + 1] == '{') {
+      skipJsBalancedDelim(chars, i + 1, '{', '}') match {
+      | Some(nextI) -> !i = nextI
+      | None() -> return n
+      };
+      continue
+    };
+    !i = i + 1
+  };
+  n
+}
+
+// Advance past a JS regex literal (`/pattern/flags`) starting at `start`.
+// Returns `None()` if `\n`, `\r`, or EOF is reached before a closing `/`,
+// allowing the caller to fall back to treating `/` as division.
+private fun skipJsRegexLiteral(chars: Array<Char>, start: Int): ?Int {
+  i = start + 1;
+  n = chars.size();
+  inClass = false;
+  while (i < n) {
+    c = chars[i];
+    if (c == '\\') {
+      if (i + 1 >= n || chars[i + 1] == '\n' || chars[i + 1] == '\r') {
+        return None()
+      };
+      !i = i + 2;
+      continue
+    };
+    if (c == '\n' || c == '\r') return None();
+    if (c == '[') {
+      !inClass = true
+    } else if (c == ']') {
+      !inClass = false
+    } else if (c == '/' && !inClass) {
+      !i = i + 1;
+      while (i < n && isJsIdentPart(chars[i])) {
+        !i = i + 1
+      };
+      return Some(i)
+    };
+    !i = i + 1
+  };
+  None()
+}
+
+// Advance past whitespace and `//` or `/* ... */` comments.
+private fun skipJsWsAndComments(chars: Array<Char>, start: Int): Int {
+  i = start;
+  n = chars.size();
+  while (i < n) {
+    c = chars[i];
+    if (isJsWhitespace(c)) {
+      !i = i + 1
+    } else if (c == '/' && i + 1 < n && chars[i + 1] == '/') {
+      !i = i + 2;
+      while (i < n && chars[i] != '\n') {
+        !i = i + 1
+      }
+    } else if (c == '/' && i + 1 < n && chars[i + 1] == '*') {
+      !i = i + 2;
+      while (i + 1 < n && !(chars[i] == '*' && chars[i + 1] == '/')) {
+        !i = i + 1
+      };
+      if (i + 1 < n) !i = i + 2 else !i = n
+    } else {
+      break void
+    }
+  };
+  i
+}
+
+// Scan from `openCh` at `start` to the matching `closeCh` (returning `Some(i)`
+// immediately after `closeCh`, or `None()` if unterminated/unbalanced),
+// skipping comments, strings, template literals, and regex literals.
+private fun skipJsBalancedDelim(
+  chars: Array<Char>,
+  start: Int,
+  openCh: Char,
+  closeCh: Char,
+): ?Int {
+  n = chars.size();
+  if (start >= n || chars[start] != openCh) return None();
+  depth = 1;
+  i = start + 1;
+  canStartRegex = true;
+  prevWasDot = false;
+  lastWord = "";
+  parenControlStack = mutable Vector<Bool>[];
+  while (i < n && depth > 0) {
+    c = chars[i];
+    if (isJsWhitespace(c)) {
+      !i = i + 1;
+      continue
+    };
+    if (c == '/' && i + 1 < n && chars[i + 1] == '/') {
+      !i = i + 2;
+      while (i < n && chars[i] != '\n') {
+        !i = i + 1
+      };
+      continue
+    };
+    if (c == '/' && i + 1 < n && chars[i + 1] == '*') {
+      !i = i + 2;
+      while (i + 1 < n && !(chars[i] == '*' && chars[i + 1] == '/')) {
+        !i = i + 1
+      };
+      !i = if (i + 1 < n) i + 2 else n;
+      continue
+    };
+    if (c == '\'' || c == '"') {
+      !i = skipJsQuotedString(chars, i);
+      !canStartRegex = false;
+      !prevWasDot = false;
+      !lastWord = "";
+      continue
+    };
+    if (c == '`') {
+      !i = skipJsTemplateLiteral(chars, i);
+      !canStartRegex = false;
+      !prevWasDot = false;
+      !lastWord = "";
+      continue
+    };
+    if (c == '/' && canStartRegex) {
+      skipJsRegexLiteral(chars, i) match {
+      | Some(nextI) ->
+        !i = nextI;
+        !canStartRegex = false
+      | None() ->
+        !i = i + 1;
+        !canStartRegex = true
+      };
+      !prevWasDot = false;
+      !lastWord = "";
+      continue
+    };
+    if (isJsIdentStart(c)) {
+      wStart = i;
+      !i = i + 1;
+      while (i < n && isJsIdentPart(chars[i])) {
+        !i = i + 1
+      };
+      word = String::fromChars(chars.slice(wStart, i));
+      !canStartRegex = !prevWasDot && isRegexAllowedAfterKeyword(word);
+      !lastWord = if (prevWasDot) "" else word;
+      !prevWasDot = false;
+      continue
+    };
+    if (
+      (c == '+' && i + 1 < n && chars[i + 1] == '+') ||
+      (c == '-' && i + 1 < n && chars[i + 1] == '-')
+    ) {
+      !canStartRegex = false;
+      !prevWasDot = false;
+      !lastWord = "";
+      !i = i + 2;
+      continue
+    };
+    if (c == openCh) {
+      if (openCh == '(') {
+        parenControlStack.push(isControlFlowParenKeyword(lastWord))
+      };
+      !depth = depth + 1;
+      !canStartRegex = true;
+      !prevWasDot = false;
+      !lastWord = "";
+      !i = i + 1;
+      continue
+    };
+    if (c == closeCh) {
+      !depth = depth - 1;
+      !canStartRegex = if (closeCh == ')' && !parenControlStack.isEmpty()) {
+        parenControlStack.pop()
+      } else {
+        false
+      };
+      !prevWasDot = false;
+      !lastWord = "";
+      !i = i + 1;
+      continue
+    };
+    if (c == '(') {
+      parenControlStack.push(isControlFlowParenKeyword(lastWord));
+      !canStartRegex = true;
+      !prevWasDot = false;
+      !lastWord = "";
+      !i = i + 1;
+      continue
+    };
+    if (c == ')') {
+      !canStartRegex = if (!parenControlStack.isEmpty()) {
+        parenControlStack.pop()
+      } else {
+        false
+      };
+      !prevWasDot = false;
+      !lastWord = "";
+      !i = i + 1;
+      continue
+    };
+    !prevWasDot = (c == '.');
+    !canStartRegex = isRegexAllowedAfterPunct(c);
+    !lastWord = "";
+    !i = i + 1
+  };
+  if (depth == 0) Some(i) else None()
+}
+
+// Extract all named `function <name>(...) { ... }` spans in `fileContent`
+// using a comment/string/template/regex-aware JS lexer. Returns `None()` if
+// delimiters are unbalanced or top-level spans overlap (signalling callers to
+// fall back to whole-file hashing).
+private fun extractNamedJsFunctionSpans(fileContent: String): ?Array<JsFnSpan> {
+  chars = fileContent.chars().collect(Array);
+  n = chars.size();
+  spans = mutable Vector<JsFnSpan>[];
+  braceDepth = 0;
+  canStartRegex = true;
+  prevWasDot = false;
+  lastWord = "";
+  parenControlStack = mutable Vector<Bool>[];
+  i = 0;
+  while (i < n) {
+    c = chars[i];
+    if (isJsWhitespace(c)) {
+      !i = i + 1;
+      continue
+    };
+    if (c == '/' && i + 1 < n && chars[i + 1] == '/') {
+      !i = i + 2;
+      while (i < n && chars[i] != '\n') {
+        !i = i + 1
+      };
+      continue
+    };
+    if (c == '/' && i + 1 < n && chars[i + 1] == '*') {
+      !i = i + 2;
+      while (i + 1 < n && !(chars[i] == '*' && chars[i + 1] == '/')) {
+        !i = i + 1
+      };
+      !i = if (i + 1 < n) i + 2 else n;
+      continue
+    };
+    if (c == '\'' || c == '"') {
+      !i = skipJsQuotedString(chars, i);
+      !canStartRegex = false;
+      !prevWasDot = false;
+      !lastWord = "";
+      continue
+    };
+    if (c == '`') {
+      !i = skipJsTemplateLiteral(chars, i);
+      !canStartRegex = false;
+      !prevWasDot = false;
+      !lastWord = "";
+      continue
+    };
+    if (c == '/' && canStartRegex) {
+      skipJsRegexLiteral(chars, i) match {
+      | Some(nextI) ->
+        !i = nextI;
+        !canStartRegex = false
+      | None() ->
+        !i = i + 1;
+        !canStartRegex = true
+      };
+      !prevWasDot = false;
+      !lastWord = "";
+      continue
+    };
+    if (isJsIdentStart(c)) {
+      wStart = i;
+      !i = i + 1;
+      while (i < n && isJsIdentPart(chars[i])) {
+        !i = i + 1
+      };
+      word = String::fromChars(chars.slice(wStart, i));
+      if (word == "function" && !prevWasDot) {
+        p = skipJsWsAndComments(chars, i);
+        if (p < n && chars[p] == '*') {
+          !p = skipJsWsAndComments(chars, p + 1)
+        };
+        if (p < n && isJsIdentStart(chars[p])) {
+          nameStart = p;
+          !p = p + 1;
+          while (p < n && isJsIdentPart(chars[p])) {
+            !p = p + 1
+          };
+          fnName = String::fromChars(chars.slice(nameStart, p));
+          !p = skipJsWsAndComments(chars, p);
+          if (p < n && chars[p] == '(') {
+            afterParams = skipJsBalancedDelim(chars, p, '(', ')') match {
+            | Some(ap) -> ap
+            | None() -> return None()
+            };
+            bodyPos = skipJsWsAndComments(chars, afterParams);
+            if (bodyPos < n && chars[bodyPos] == '{') {
+              bodyEnd = skipJsBalancedDelim(chars, bodyPos, '{', '}') match {
+              | Some(be) -> be
+              | None() -> return None()
+              };
+              spans.push(
+                JsFnSpan{
+                  name => fnName,
+                  declStart => wStart,
+                  bodyStart => bodyPos,
+                  bodyEnd,
+                  isTopLevel => braceDepth == 0,
+                },
+              )
+            }
+          }
+        }
+      };
+      !canStartRegex = !prevWasDot && isRegexAllowedAfterKeyword(word);
+      !lastWord = if (prevWasDot) "" else word;
+      !prevWasDot = false;
+      continue
+    };
+    if (
+      (c == '+' && i + 1 < n && chars[i + 1] == '+') ||
+      (c == '-' && i + 1 < n && chars[i + 1] == '-')
+    ) {
+      !canStartRegex = false;
+      !prevWasDot = false;
+      !lastWord = "";
+      !i = i + 2;
+      continue
+    };
+    if (c == '(') {
+      parenControlStack.push(isControlFlowParenKeyword(lastWord));
+      !canStartRegex = true;
+      !prevWasDot = false;
+      !lastWord = "";
+      !i = i + 1;
+      continue
+    };
+    if (c == ')') {
+      !canStartRegex = if (!parenControlStack.isEmpty()) {
+        parenControlStack.pop()
+      } else {
+        false
+      };
+      !prevWasDot = false;
+      !lastWord = "";
+      !i = i + 1;
+      continue
+    };
+    if (c == '{') {
+      !braceDepth = braceDepth + 1;
+      !canStartRegex = true;
+      !prevWasDot = false;
+      !lastWord = "";
+      !i = i + 1;
+      continue
+    };
+    if (c == '}') {
+      if (braceDepth == 0) return None();
+      !braceDepth = braceDepth - 1;
+      !canStartRegex = false;
+      !prevWasDot = false;
+      !lastWord = "";
+      !i = i + 1;
+      continue
+    };
+    !prevWasDot = (c == '.');
+    !canStartRegex = isRegexAllowedAfterPunct(c);
+    !lastWord = "";
+    !i = i + 1
+  };
+  if (braceDepth != 0) return None();
+  arr = spans.toArray();
+  prevTopEnd = 0;
+  for (sp in arr) {
+    if (sp.isTopLevel) {
+      if (sp.declStart < prevTopEnd) return None();
+      !prevTopEnd = sp.bodyEnd
+    }
+  };
+  Some(arr)
+}
+
+// Extract a single JS/TS function's source slice (`function <name>(...) { ... }`)
+// and hash it with BLAKE3-128 for same-file per-function invalidation. Falls
+// back to hashing the whole file when the function is missing, ambiguous, or
+// the file has unbalanced delimiters.
+fun hashJsFunctionSlice(fileContent: String, fnName: String): String {
+  spans = extractNamedJsFunctionSpans(fileContent) match {
+  | Some(s) -> s
+  | None() -> return blake3Hex(fileContent)
+  };
+  matches = mutable Vector<JsFnSpan>[];
+  for (sp in spans) {
+    if (sp.name == fnName) matches.push(sp)
+  };
+  if (matches.size() != 1) {
+    return blake3Hex(fileContent)
+  };
+  sp = matches[0];
+  chars = fileContent.chars().collect(Array);
+  blake3Hex(String::fromChars(chars.slice(sp.declStart, sp.bodyEnd)))
+}
+
+// Hash the module-level skeleton of `fileContent`: everything outside top-level
+// named `function` bodies (imports, exports, constants, top-level code, and
+// function signatures/parameter lists). Editing a top-level constant or import
+// invalidates `MOD\t<file>`, while editing only the body of an unused named
+// function leaves `MOD\t<file>` unchanged. Falls back to hashing the whole
+// file on unbalanced delimiters.
+fun hashJsModuleSkeleton(fileContent: String): String {
+  spans = extractNamedJsFunctionSpans(fileContent) match {
+  | Some(s) -> s
+  | None() -> return blake3Hex(fileContent)
+  };
+  chars = fileContent.chars().collect(Array);
+  out = mutable Vector<Char>[];
+  cursor = 0;
+  for (sp in spans) {
+    if (!sp.isTopLevel) continue;
+    if (sp.bodyStart < cursor) return blake3Hex(fileContent);
+    for (idx in Range(cursor, sp.bodyStart)) {
+      out.push(chars[idx])
+    };
+    out.push('{');
+    out.push('}');
+    !cursor = sp.bodyEnd
+  };
+  for (idx in Range(cursor, chars.size())) {
+    out.push(chars[idx])
+  };
+  blake3Hex(String::fromChars(out.toArray()))
+}
+
+private untracked fun tryReadTextFile(absPath: String): ?String {
+  if (!FileSystem.exists(absPath) || FileSystem.isDirectory(absPath)) {
+    return None()
+  };
+  try {
+    Some(FileSystem.readTextFile(absPath))
+  } catch {
+  | _ -> None()
+  }
+}
+
+// Compute a deterministic digest over a list of `FN\t<absPath>\t<fnName>`,
+// `MOD\t<absPath>`, `F\t<absPath>`, and `SYM\t<logicalPath>` dependency keys.
+untracked fun computeJsDepsStamp(depKeys: Array<String>): String {
+  parts = mutable Vector<String>[];
+  for (k in depKeys.sorted()) {
+    if (k.startsWith("FN\t")) {
+      rest = k.stripPrefix("FN\t");
+      (absPath, fnName) = rest.splitFirst("\t");
+      tryReadTextFile(absPath) match {
+      | Some(content) ->
+        h = hashJsFunctionSlice(content, fnName);
+        parts.push(`${k}=${h}`)
+      | None() -> parts.push(`${k}=<missing>`)
+      }
+    } else if (k.startsWith("MOD\t")) {
+      absPath = k.stripPrefix("MOD\t");
+      tryReadTextFile(absPath) match {
+      | Some(content) ->
+        h = hashJsModuleSkeleton(content);
+        parts.push(`${k}=${h}`)
+      | None() -> parts.push(`${k}=<missing>`)
+      }
+    } else if (k.startsWith("F\t")) {
+      absPath = k.stripPrefix("F\t");
+      tryReadTextFile(absPath) match {
+      | Some(content) ->
+        h = blake3Hex(content);
+        parts.push(`${k}=${h}`)
+      | None() -> parts.push(`${k}=<missing>`)
+      }
+    } else if (k.startsWith("SYM\t")) {
+      logicalPath = k.stripPrefix("SYM\t");
+      target = FileSystem.realpath(logicalPath)
+        .map(stripTrailingSlash)
+        .default("<missing>");
+      parts.push(`${k}=${blake3Hex(target)}`)
+    } else {
+      parts.push(k)
+    }
+  };
+  blake3Hex(parts.toArray().join("\n"))
+}
+
+private fun hexDigitVal(c: Char): ?Int {
+  if (c >= '0' && c <= '9') Some(c.code() - '0'.code()) else if (
+    c >= 'a' &&
+    c <= 'f'
+  ) Some(10 + c.code() - 'a'.code()) else if (c >= 'A' && c <= 'F') {
+    Some(10 + c.code() - 'A'.code())
+  } else {
+    None()
+  }
+}
+
+// Decode a `file://` URL into a filesystem path, stripping `?query` and
+// `#fragment` suffixes and percent-decoding `%XX` UTF-8 byte sequences.
+fun decodeFileUrl(url: String): ?String {
+  if (!url.startsWith("file://")) return None();
+  raw = url.stripPrefix("file://");
+  chars = raw.chars().collect(Array);
+  n = chars.size();
+  // Strip `?query` or `#fragment`.
+  endIdx = n;
+  for (idx in Range(0, n)) {
+    if (chars[idx] == '?' || chars[idx] == '#') {
+      !endIdx = idx;
+      break void
+    }
+  };
+  bytes = mutable Vector<UInt8>[];
+  i = 0;
+  while (i < endIdx) {
+    if (chars[i] == '%' && i + 2 < endIdx) {
+      (hexDigitVal(chars[i + 1]), hexDigitVal(chars[i + 2])) match {
+      | (Some(hi), Some(lo)) ->
+        bytes.push(UInt8::truncate(hi * 16 + lo));
+        !i = i + 3;
+        continue
+      | _ -> void
+      }
+    };
+    for (b in String::fromChars(Array[chars[i]]).bytes()) {
+      bytes.push(b)
+    };
+    !i = i + 1
+  };
+  try {
+    Some(String::fromUtf8(bytes.toArray()))
+  } catch {
+  | _ -> None()
+  }
+}
+
+private untracked fun addAncestorPackageJsonDeps(
+  filePath: String,
+  canonRoot: String,
+  seen: mutable UnorderedSet<String>,
+  out: mutable Vector<String>,
+): void {
+  cur = Path.dirname(filePath);
+  loop {
+    cleanCur = stripTrailingSlash(cur);
+    if (!isPathUnderRoot(cleanCur, canonRoot)) break void;
+    pkgJson = Path.join(cleanCur, "package.json");
+    if (FileSystem.exists(pkgJson) && !FileSystem.isDirectory(pkgJson)) {
+      canonPkg = FileSystem.realpath(pkgJson).default(Path.normalize(pkgJson));
+      if (isPathUnderRoot(canonPkg, canonRoot)) {
+        key = `F\t${canonPkg}`;
+        if (!seen.contains(key)) {
+          seen.insert(key);
+          out.push(key)
+        }
+      }
+    } else if (!FileSystem.exists(pkgJson)) {
+      // Also record absent ancestor `package.json` paths so creating a new
+      // intermediate `package.json` (e.g. changing `"type"`) invalidates.
+      key = `F\t${Path.normalize(pkgJson)}`;
+      if (!seen.contains(key)) {
+        seen.insert(key);
+        out.push(key)
+      }
+    };
+    if (cleanCur == canonRoot || Path.isRoot(cleanCur)) break void;
+    parent = Path.dirname(cleanCur);
+    if (parent == cur) break void;
+    !cur = parent
+  }
+}
+
+private untracked fun scanNodeModulesDirForSymlinks(
+  nmDir: String,
+  executedAbsPaths: Array<String>,
+  seen: mutable UnorderedSet<String>,
+  out: mutable Vector<String>,
+): void {
+  if (!FileSystem.exists(nmDir) || !FileSystem.isDirectory(nmDir)) return void;
+  entries = try {
+    FileSystem.readDirectory(nmDir).sorted()
+  } catch {
+  | _ -> return void
+  };
+  for (ent in entries) {
+    if (ent.startsWith(".")) continue;
+    entryPath = Path.join(nmDir, ent);
+    if (ent.startsWith("@") && FileSystem.isDirectory(entryPath)) {
+      scopedEntries = try {
+        FileSystem.readDirectory(entryPath).sorted()
+      } catch {
+      | _ -> Array[]
+      };
+      for (sub in scopedEntries) {
+        if (sub.startsWith(".")) continue;
+        pkgPath = stripTrailingSlash(Path.normalize(Path.join(entryPath, sub)));
+        FileSystem.realpath(pkgPath).each(rawTarget -> {
+          realTarget = stripTrailingSlash(rawTarget);
+          if (executedAbsPaths.any(p -> isPathUnderRoot(p, realTarget))) {
+            symKey = `SYM\t${pkgPath}`;
+            if (!seen.contains(symKey)) {
+              seen.insert(symKey);
+              out.push(symKey)
+            }
+          }
+        })
+      }
+    } else {
+      pkgPath = stripTrailingSlash(Path.normalize(entryPath));
+      FileSystem.realpath(pkgPath).each(rawTarget -> {
+        realTarget = stripTrailingSlash(rawTarget);
+        if (executedAbsPaths.any(p -> isPathUnderRoot(p, realTarget))) {
+          symKey = `SYM\t${pkgPath}`;
+          if (!seen.contains(symKey)) {
+            seen.insert(symKey);
+            out.push(symKey)
+          }
+        }
+      })
+    }
+  }
+}
+
+private untracked fun addNodeModulesSymlinkDeps(
+  scopeRoot: String,
+  canonRoot: String,
+  executedAbsPaths: Array<String>,
+  seen: mutable UnorderedSet<String>,
+  out: mutable Vector<String>,
+): void {
+  if (executedAbsPaths.isEmpty()) return void;
+  cur = stripTrailingSlash(
+    FileSystem.realpath(scopeRoot).default(Path.normalize(scopeRoot)),
+  );
+  loop {
+    if (!isPathUnderRoot(cur, canonRoot)) break void;
+    scanNodeModulesDirForSymlinks(
+      Path.join(cur, "node_modules"),
+      executedAbsPaths,
+      seen,
+      out,
+    );
+    if (cur == canonRoot || Path.isRoot(cur)) break void;
+    parent = Path.dirname(cur);
+    if (parent == cur) break void;
+    !cur = parent
+  }
+}
+
+// Decode V8 coverage JSON files produced by `NODE_V8_COVERAGE=<covDir>` and
+// emit `MOD\t<absPath>`, `FN\t<absPath>\t<fnName>`, whole-file `F\t<absPath>`
+// (for executed anonymous functions), `SYM\t<normDecoded>` (when a symlink was
+// traversed), and ancestor `package.json` keys for every executed module
+// strictly under `projectRoot`. Returns `(depKeys, coverageComplete)`.
+private untracked fun collectV8CoverageFnDepsChecked(
+  covDir: String,
+  projectRoot: String,
+  expectedTestFile: ?String = None(),
+): (Array<String>, Bool) {
+  seen = mutable UnorderedSet<String>[];
+  out = mutable Vector<String>[];
+  if (!FileSystem.exists(covDir)) return (Array[], false);
+  entries = try {
+    FileSystem.readDirectory(covDir).sorted()
+  } catch {
+  | _ -> return (Array[], false)
+  };
+  canonRoot = stripTrailingSlash(
+    FileSystem.realpath(projectRoot).default(Path.normalize(projectRoot)),
+  );
+  jsonCount = 0;
+  complete = true;
+  sawExpectedTest = expectedTestFile.isNone();
+  for (fname in entries) {
+    if (!fname.endsWith(".json")) continue;
+    !jsonCount = jsonCount + 1;
+    raw = try {
+      JSON.decode(FileSystem.readTextFile(Path.join(covDir, fname)))
+    } catch {
+    | _ ->
+      !complete = false;
+      continue
+    };
+    obj = raw match {
+    | JSON.Object(m) -> m
+    | _ ->
+      !complete = false;
+      continue
+    };
+    results = obj.maybeGet("result") match {
+    | Some(JSON.Array(arr)) -> arr
+    | _ ->
+      !complete = false;
+      continue
+    };
+    for (entry in results) {
+      eObj = entry match {
+      | JSON.Object(m) -> m
+      | _ -> continue
+      };
+      url = eObj.maybeGet("url") match {
+      | Some(JSON.String(u)) -> u
+      | _ -> continue
+      };
+      decodedPath = decodeFileUrl(url) match {
+      | Some(p) -> p
+      | None() -> continue
+      };
+      normDecoded = stripTrailingSlash(Path.normalize(decodedPath));
+      absPath = stripTrailingSlash(
+        FileSystem.realpath(decodedPath).default(normDecoded),
+      );
+      insideRoot = isPathUnderRoot(absPath, canonRoot);
+      fns = eObj.maybeGet("functions") match {
+      | Some(JSON.Array(a)) -> a
+      | _ -> continue
+      };
+      fileExecuted = false;
+      hasExecutedAnonymous = false;
+      for (fnVal in fns) {
+        fObj = fnVal match {
+        | JSON.Object(m) -> m
+        | _ -> continue
+        };
+        fnName = fObj.maybeGet("functionName") match {
+        | Some(JSON.String(s)) -> s
+        | _ -> ""
+        };
+        ranges = fObj.maybeGet("ranges") match {
+        | Some(JSON.Array(a)) -> a
+        | _ -> continue
+        };
+        executed = false;
+        firstStartOffset = 0;
+        for ((rIdx, rVal) in ranges.items()) {
+          rObj = rVal match {
+          | JSON.Object(m) -> m
+          | _ -> continue
+          };
+          if (rIdx == 0) {
+            rObj.maybeGet("startOffset") match {
+            | Some(JSON.IntNumber(off)) -> !firstStartOffset = off
+            | _ -> void
+            }
+          };
+          cnt = rObj.maybeGet("count") match {
+          | Some(JSON.IntNumber(n)) -> n
+          | _ -> 0
+          };
+          if (cnt > 0) {
+            !executed = true;
+            break void
+          }
+        };
+        if (executed) {
+          !fileExecuted = true;
+          if (!insideRoot) break void;
+          if (fnName.isEmpty()) {
+            // `startOffset == 0` is the module top-level script (covered by `MOD\t`);
+            // `startOffset > 0` is an executed anonymous function/callback.
+            if (firstStartOffset > 0) {
+              !hasExecutedAnonymous = true
+            }
+          } else {
+            key = `FN\t${absPath}\t${fnName}`;
+            if (!seen.contains(key)) {
+              seen.insert(key);
+              out.push(key)
+            }
+          }
+        }
+      };
+      if (fileExecuted) {
+        if (!insideRoot) {
+          // Executed `file://` module outside `projectRoot`: fail closed so
+          // edits to external untracked dependencies never serve stale passes.
+          !complete = false;
+          continue
+        };
+        expectedTestFile.each(exp -> {
+          if (absPath == exp) !sawExpectedTest = true
+        });
+        modKey = `MOD\t${absPath}`;
+        if (!seen.contains(modKey)) {
+          seen.insert(modKey);
+          out.push(modKey)
+        };
+        if (normDecoded != absPath) {
+          symKey = `SYM\t${normDecoded}`;
+          if (!seen.contains(symKey)) {
+            seen.insert(symKey);
+            out.push(symKey)
+          }
+        };
+        if (hasExecutedAnonymous) {
+          fKey = `F\t${absPath}`;
+          if (!seen.contains(fKey)) {
+            seen.insert(fKey);
+            out.push(fKey)
+          }
+        };
+        // Track ancestor `package.json` files (e.g. `node_modules/<pkg>/package.json`)
+        // so `exports`/`main` resolution switches invalidate affected tests.
+        addAncestorPackageJsonDeps(absPath, canonRoot, seen, out);
+        if (normDecoded != absPath && isPathUnderRoot(normDecoded, canonRoot)) {
+          addAncestorPackageJsonDeps(normDecoded, canonRoot, seen, out)
+        }
+      }
+    }
+  };
+  isComplete = complete && jsonCount > 0 && sawExpectedTest;
+  (out.toArray().sorted(), isComplete)
+}
+
+untracked fun collectV8CoverageFnDeps(
+  covDir: String,
+  projectRoot: String,
+): Array<String> {
+  (deps, _) = collectV8CoverageFnDepsChecked(covDir, projectRoot);
+  deps
+}
+
+class JsTestRecord{
+  testFile: String,
+  passed: Bool,
+  output: String,
+  depKeys: Array<String>,
+  depStamp: String,
+  layoutHash: String,
+  runCount: Int,
+  cacheable: Bool = true,
+} extends SKStore.File uses Equality
+
+// Execute a single `node --test <testFile>` under `scopeRoot` (using the
+// `skpm`-materialized `node_modules`) with `NODE_V8_COVERAGE` enabled,
+// returning `(passed, output, depKeys, coverageComplete)`.
+private untracked fun executeNodeTestWithCoverageChecked(
+  scopeRoot: String,
+  projectRoot: String,
+  testFile: String,
+): (Bool, String, Array<String>, Bool) {
+  resolvedTestFile = if (Path.isAbsolute(testFile)) {
+    testFile
+  } else {
+    Path.join(scopeRoot, testFile)
+  };
+  absTestFile = stripTrailingSlash(
+    FileSystem.realpath(resolvedTestFile).default(
+      Path.normalize(resolvedTestFile),
+    ),
+  );
+  covDir = `/tmp/sk-skpm-v8cov-${Ksuid::create()}`;
+  FileSystem.mkdirAll(covDir) match {
+  | Failure(err) ->
+    return (
+      false,
+      `failed to create coverage dir '${covDir}': ${err}`,
+      Array[],
+      false,
+    )
+  | Success _ -> void
+  };
+  try {
+    p = System.popen{
+      args => Array["node", "--test", absTestFile],
+      env => Map["NODE_V8_COVERAGE" => covDir],
+      cwd => Some(scopeRoot),
+    } match {
+    | Success(proc) -> proc
+    | Failure(err) -> return (false, `spawn failed: ${err}`, Array[], false)
+    };
+    passed = p.exitstatus match {
+    | Posix.WExited(0) -> true
+    | _ -> false
+    };
+    (fnDeps, covComplete) = collectV8CoverageFnDepsChecked(
+      covDir,
+      projectRoot,
+      Some(absTestFile),
+    );
+    seen = mutable UnorderedSet<String>[];
+    allDeps = mutable Vector<String>[];
+    testKey = `F\t${absTestFile}`;
+    seen.insert(testKey);
+    allDeps.push(testKey);
+    canonRoot = stripTrailingSlash(
+      FileSystem.realpath(projectRoot).default(Path.normalize(projectRoot)),
+    );
+    addAncestorPackageJsonDeps(absTestFile, canonRoot, seen, allDeps);
+    executedAbsPaths = mutable Vector<String>[];
+    for (k in fnDeps) {
+      if (k.startsWith("MOD\t")) {
+        executedAbsPaths.push(k.stripPrefix("MOD\t"))
+      };
+      if (!seen.contains(k)) {
+        seen.insert(k);
+        allDeps.push(k)
+      }
+    };
+    addNodeModulesSymlinkDeps(
+      scopeRoot,
+      canonRoot,
+      executedAbsPaths.toArray(),
+      seen,
+      allDeps,
+    );
+    (
+      passed,
+      `${p.stdout}${p.stderr}`,
+      allDeps.toArray().sorted(),
+      passed && covComplete,
+    )
+  } finally {
+    _ = system(`rm -rf "${covDir}"`)
+  }
+}
+
+untracked fun executeNodeTestWithCoverage(
+  scopeRoot: String,
+  projectRoot: String,
+  testFile: String,
+): (Bool, String, Array<String>) {
+  (passed, output, deps, cacheable) = executeNodeTestWithCoverageChecked(
+    scopeRoot,
+    projectRoot,
+    testFile,
+  );
+  (passed, output, if (cacheable) deps else Array[])
+}
+
+// Run or serve from cache a JS/TS test keyed by module-skeleton `MOD\t`,
+// per-function `FN\t`, symlink resolution `SYM\t`, and file `F\t` coverage
+// stamps (which automatically include materialized `node_modules/` files and
+// their `package.json` manifests actually executed by the test, preserving
+// per-test granularity even across `skpm` dependency upgrades). Failed runs,
+// spawn errors, and incomplete coverage runs are never cached.
+// Returns `(updatedRecord, didExecute)`.
+untracked fun runJsTestReactive(
+  prev: ?JsTestRecord,
+  scopeRoot: String,
+  projectRoot: String,
+  testFile: String,
+  layoutHash: String,
+): (JsTestRecord, Bool) {
+  prev match {
+  | Some(rec) if (rec.passed && rec.cacheable && !rec.depKeys.isEmpty()) ->
+    curStamp = computeJsDepsStamp(rec.depKeys);
+    if (curStamp == rec.depStamp) {
+      return (rec with {layoutHash}, false)
+    }
+  | _ -> void
+  };
+  (passed, output, depKeys, cacheable) = executeNodeTestWithCoverageChecked(
+    scopeRoot,
+    projectRoot,
+    testFile,
+  );
+  depStamp = computeJsDepsStamp(depKeys);
+  prevRuns = prev.map(r -> r.runCount).default(0);
+  (
+    JsTestRecord{
+      testFile,
+      passed,
+      output,
+      depKeys,
+      depStamp,
+      layoutHash,
+      runCount => prevRuns + 1,
+      cacheable,
+    },
+    true,
+  )
+}
+
+// `LanguageAdapter` implementation for JS/TS (`EcoNpm()`), combining
+// `package.json` manifest parsing, scoped `node_modules` projection,
+// `NODE_V8_COVERAGE` per-function tracing, `node --test` execution, and
+// optional LSP symbol extraction (`typescript-language-server` / `vtsls`).
+class JsLanguageAdapter(
+  private lspConfig: ?LspServerConfig = None(),
+) extends LanguageAdapter {
+  fun ecosystem(): Ecosystem {
+    EcoNpm()
+  }
+
+  fun capabilities(): AdapterCapabilities {
+    lspActive = this.lspConfig match {
+    | Some(c) -> c.enabled && !c.command.isEmpty()
+    | None() -> false
+    };
+    AdapterCapabilities{
+      manifestParse => true,
+      layoutProject => true,
+      symbolExtraction => lspActive,
+      dependencyTracing => true,
+      testExecution => true,
+      lspBacked => lspActive,
+    }
+  }
+
+  fun parseManifest(
+    relPath: String,
+    content: String,
+  ): Result<WorkspaceManifestFile, String> {
+    parsePackageJson(relPath, content)
+  }
+
+  untracked fun extractSymbols(
+    filePath: String,
+    content: String,
+  ): Result<Array<SymbolSpan>, String> {
+    LspLanguageAdapter(EcoNpm(), this.lspConfig).extractSymbols(
+      filePath,
+      content,
+    )
+  }
+
+  untracked fun runTest(
+    scopeRoot: String,
+    projectRoot: String,
+    testFile: String,
+  ): Result<AdapterTestOutcome, String> {
+    (passed, output, depKeys, cacheable) = executeNodeTestWithCoverageChecked(
+      scopeRoot,
+      projectRoot,
+      testFile,
+    );
+    Success(
+      AdapterTestOutcome{
+        passed,
+        output,
+        depKeys => if (cacheable) depKeys else Array[],
+      },
+    )
+  }
+}
+
+module end;
