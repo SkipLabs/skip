@@ -25,4 +25,7 @@ RUN mkdir -p /var/db && chown -R ubuntu:ubuntu /skdb /var/db
 
 USER ubuntu
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD bash -c '</dev/tcp/127.0.0.1/3586' || exit 1
+
 ENTRYPOINT ["/skdb/build/start.sh"]
