@@ -1,0 +1,418 @@
+module alias T = SKTest;
+
+module SkpmPhase2Tests;
+
+private fun strBytes(s: String): Array<UInt8> {
+  s.bytes().collect(Array)
+}
+
+@test
+fun testTargzCodecRoundTripAndZipSlipRejection(): void {
+  entries = Map[
+    "package/package.json" => strBytes(`{"name":"zod","version":"3.23.8"}`),
+    "package/index.js" => strBytes("export const z = 42;\n"),
+  ];
+  tgz = Skpm.targzEncode(entries);
+  decoded = Skpm.targzDecode(tgz, true).fromSuccess();
+  T.expectEq(decoded.size(), 2);
+  T.expectEq(String::fromUtf8(decoded["index.js"]), "export const z = 42;\n");
+  T.expectEq(
+    String::fromUtf8(decoded["package.json"]),
+    `{"name":"zod","version":"3.23.8"}`,
+  );
+
+  // Path traversal must be rejected.
+  evil = Map["package/../../etc/evil" => strBytes("pwned")];
+  evilTgz = Skpm.targzEncode(evil);
+  Skpm.targzDecode(evilTgz, true) match {
+  | Failure(msg) -> T.expectTrue(msg.contains("unsafe archive path"))
+  | Success _ -> invariant_violation("expected path traversal rejection")
+  }
+}
+
+@test
+untracked fun testCasStoreDeduplicationAndIntegrityMismatch(): void {
+  tmpDir = `/tmp/sk-skpm-cas-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  try {
+    cas = Skpm.CasStore(Path.join(tmpDir, "cas"));
+    tgz = Skpm.targzEncode(
+      Map[
+        "package/index.js" => strBytes("export const v = 1;\n"),
+        "package/sub/util.js" => strBytes("export const u = 2;\n"),
+      ],
+    );
+    expected = `blake3-${Skpm.blake3BytesHex(tgz)}`;
+
+    // First unpack populates CAS.
+    tDir1 = cas.putTargz(expected, tgz).fromSuccess();
+    T.expectTrue(cas.hasTree(expected));
+    T.expectEq(
+      FileSystem.readTextFile(Path.join(tDir1, "index.js")),
+      "export const v = 1;\n",
+    );
+    T.expectEq(
+      FileSystem.readTextFile(Path.join(tDir1, "sub/util.js")),
+      "export const u = 2;\n",
+    );
+
+    // Second unpack is idempotent.
+    tDir2 = cas.putTargz(expected, tgz).fromSuccess();
+    T.expectEq(tDir2, tDir1);
+
+    // Tampered integrity fails verification.
+    cas.putTargz("blake3-00000000000000000000000000000000", tgz) match {
+    | Failure(msg) -> T.expectTrue(msg.contains("integrity mismatch"))
+    | Success _ -> invariant_violation("expected integrity mismatch failure")
+    }
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+untracked fun testIncrementalLayoutMaterializationColdWarmAndUpdate(): void {
+  tmpDir = `/tmp/sk-skpm-layout-${Ksuid::create()}`;
+  _ = system(
+    `mkdir -p "${tmpDir}/ws/packages/core" "${tmpDir}/ws/packages/app"`,
+  );
+  try {
+    FileSystem.writeTextFile(
+      Path.join(tmpDir, "ws/packages/core/index.js"),
+      "export const core = 'workspace';\n",
+    );
+
+    cas = Skpm.CasStore(Path.join(tmpDir, "cas"));
+    tgzV1 = Skpm.targzEncode(
+      Map["package/index.js" => strBytes("export const zod = '3.23.4';\n")],
+    );
+    intV1 = `blake3-${Skpm.blake3BytesHex(tgzV1)}`;
+    _ = cas.putTargz(intV1, tgzV1).fromSuccess();
+
+    tgzV2 = Skpm.targzEncode(
+      Map["package/index.js" => strBytes("export const zod = '3.23.8';\n")],
+    );
+    intV2 = `blake3-${Skpm.blake3BytesHex(tgzV2)}`;
+    _ = cas.putTargz(intV2, tgzV2).fromSuccess();
+
+    graph = Skpm.createGraph(SKStore.InMemory());
+    _ = graph.run{
+      targets => Some(Array[Skpm.kStageId]),
+      inputs => Map[
+        Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+          tx.set(
+            Skpm.repoHandle(),
+            SKStore.SID("zod"),
+            Skpm.RepoPackageFile(
+              "zod",
+              Array[
+                Skpm.PackageRelease{
+                  name => "zod",
+                  version => "3.23.4",
+                  integrity => intV1,
+                },
+                Skpm.PackageRelease{
+                  name => "zod",
+                  version => "3.23.8",
+                  integrity => intV2,
+                },
+              ],
+            ),
+          );
+          tx.set(
+            Skpm.catalogHandle(),
+            SKStore.SID(Skpm.catalogKey("default", "zod")),
+            Skpm.CatalogEntryFile("default", "zod", "=3.23.4"),
+          );
+          tx.set(
+            Skpm.manifestsHandle(),
+            SKStore.SID("@myorg/core"),
+            Skpm.WorkspaceManifestFile{
+              pkgName => "@myorg/core",
+              version => "1.0.0",
+              relPath => "packages/core",
+            },
+          );
+          tx.set(
+            Skpm.manifestsHandle(),
+            SKStore.SID("app"),
+            Skpm.WorkspaceManifestFile{
+              pkgName => "app",
+              version => "0.1.0",
+              relPath => "packages/app",
+              deps => Array[
+                Skpm.DepSpec{name => "zod", req => "catalog:"},
+                Skpm.DepSpec{name => "@myorg/core", req => "workspace:*"},
+              ],
+            },
+          )
+        },
+      ],
+    };
+
+    scopeRoot = Path.join(tmpDir, "ws/packages/app");
+    wsRoot = Path.join(tmpDir, "ws");
+
+    lay1 = graph.read(Skpm.kStageId, snap ->
+      Skpm.layoutHandle().unsafeGet(
+        snap,
+        SKStore.SID(Skpm.scopeKey("app", Skpm.ProfilePublished())),
+      )
+    );
+
+    // 1. Cold sync materializes 2 entries (zod hardlinked from CAS + @myorg/core symlinked).
+    stCold = Skpm.materializeLayoutIncremental(
+      scopeRoot,
+      cas,
+      lay1,
+      wsRoot,
+    ).fromSuccess();
+    T.expectEq(stCold.added, 2);
+    T.expectEq(stCold.updated, 0);
+    T.expectEq(stCold.removed, 0);
+    T.expectEq(
+      FileSystem.readTextFile(
+        Path.join(scopeRoot, "node_modules/zod/index.js"),
+      ),
+      "export const zod = '3.23.4';\n",
+    );
+    T.expectEq(
+      FileSystem.readTextFile(
+        Path.join(scopeRoot, "node_modules/@myorg/core/index.js"),
+      ),
+      "export const core = 'workspace';\n",
+    );
+
+    // 2. Warm no-op sync touches 0 entries.
+    stWarm = Skpm.materializeLayoutIncremental(
+      scopeRoot,
+      cas,
+      lay1,
+      wsRoot,
+    ).fromSuccess();
+    T.expectEq(stWarm.added, 0);
+    T.expectEq(stWarm.updated, 0);
+    T.expectEq(stWarm.removed, 0);
+    T.expectEq(stWarm.unchanged, 2);
+
+    // 3. Bump catalog["zod"] -> ^3.23.0 (3.23.8): ONLY zod updates, @myorg/core stays unchanged.
+    _ = graph.run{
+      targets => Some(Array[Skpm.kStageId]),
+      inputs => Map[
+        Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+          tx.set(
+            Skpm.catalogHandle(),
+            SKStore.SID(Skpm.catalogKey("default", "zod")),
+            Skpm.CatalogEntryFile("default", "zod", "^3.23.0"),
+          )
+        },
+      ],
+    };
+    lay2 = graph.read(Skpm.kStageId, snap ->
+      Skpm.layoutHandle().unsafeGet(
+        snap,
+        SKStore.SID(Skpm.scopeKey("app", Skpm.ProfilePublished())),
+      )
+    );
+    stUpd = Skpm.materializeLayoutIncremental(
+      scopeRoot,
+      cas,
+      lay2,
+      wsRoot,
+    ).fromSuccess();
+    T.expectEq(stUpd.added, 0);
+    T.expectEq(stUpd.updated, 1);
+    T.expectEq(stUpd.removed, 0);
+    T.expectEq(stUpd.unchanged, 1);
+    T.expectEq(
+      FileSystem.readTextFile(
+        Path.join(scopeRoot, "node_modules/zod/index.js"),
+      ),
+      "export const zod = '3.23.8';\n",
+    )
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+untracked fun testLocalSknetHttpRegistryEndToEnd(): void {
+  tmpDir = `/tmp/sk-skpm-http-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}/ws/packages/app"`);
+
+  tgz = Skpm.targzEncode(
+    Map[
+      "package/package.json" => strBytes(`{"name":"zod","version":"3.23.8"}`),
+      "package/index.js" => strBytes("export const fromRegistry = true;\n"),
+    ],
+  );
+  integrity = `blake3-${Skpm.blake3BytesHex(tgz)}`;
+  metaJson = `{"name":"zod","versions":{"3.23.8":{"dist":{"integrity":"${integrity}","tarball":"/zod/-/zod-3.23.8.tgz"}}}}`;
+  expectedToken = "skpm-test-token-42";
+
+  listener = Sknet.TcpListener::bind("127.0.0.1", 0).fromSuccess();
+  port = listener.port;
+
+  pid = Posix.fork().fromSuccess();
+  if (pid == 0) {
+    // Child: serve 2 HTTP/1.1 requests (metadata JSON + binary .tgz) and exit.
+    for (_ in Range(0, 2)) {
+      conn = listener.accept() match {
+      | Success(c) -> c
+      | Failure _ -> exit(1)
+      };
+      try {
+        req = Sknet.readHttpRequest(conn) match {
+        | Success(Some(r)) -> r
+        | _ -> exit(2)
+        };
+        auth = req.headers.maybeGet("authorization").default("");
+        if (auth != `Bearer ${expectedToken}`) {
+          _ = conn.writeString(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+          )
+        } else if (req.target == "/zod") {
+          bodyBs = metaJson.bytes();
+          _ = conn.writeString(
+            `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bodyBs.size()}\r\nConnection: close\r\n\r\n`,
+          );
+          _ = conn.writeAll(bodyBs)
+        } else if (req.target == "/zod/-/zod-3.23.8.tgz") {
+          _ = conn.writeString(
+            `HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${tgz.size()}\r\nConnection: close\r\n\r\n`,
+          );
+          _ = conn.writeAll(tgz.bytes())
+        } else {
+          _ = conn.writeString(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+          )
+        }
+      } finally {
+        conn.close()
+      }
+    };
+    listener.close();
+    exit(0)
+  };
+
+  listener.close();
+  try {
+    cfg = Skpm.RegistryConfig{
+      scheme => "http",
+      host => "127.0.0.1",
+      port,
+      bearerToken => expectedToken,
+    };
+
+    // 1. Fetch package metadata over HTTP/1.1 with Bearer auth.
+    repoPkg = Skpm.fetchPackageMetadata(cfg, "zod").fromSuccess();
+    T.expectEq(repoPkg.releases.size(), 1);
+    T.expectEq(repoPkg.releases[0].version, "3.23.8");
+    T.expectEq(repoPkg.releases[0].integrity, integrity);
+
+    // 2. Feed metadata into reactive SKStore graph and resolve layout.
+    graph = Skpm.createGraph(SKStore.InMemory());
+    _ = graph.run{
+      targets => Some(Array[Skpm.kStageId]),
+      inputs => Map[
+        Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+          tx.set(Skpm.repoHandle(), SKStore.SID("zod"), repoPkg);
+          tx.set(
+            Skpm.manifestsHandle(),
+            SKStore.SID("app"),
+            Skpm.WorkspaceManifestFile{
+              pkgName => "app",
+              version => "0.1.0",
+              relPath => "packages/app",
+              deps => Array[Skpm.DepSpec{name => "zod", req => "^3.23.0"}],
+            },
+          )
+        },
+      ],
+    };
+    layout = graph.read(Skpm.kStageId, snap ->
+      Skpm.layoutHandle().unsafeGet(
+        snap,
+        SKStore.SID(Skpm.scopeKey("app", Skpm.ProfilePublished())),
+      )
+    );
+
+    // 3. Download binary .tgz into CAS and materialize scoped node_modules.
+    cas = Skpm.CasStore(Path.join(tmpDir, "cas"));
+    _ = Skpm.fetchTarballToCas(
+      cfg,
+      "/zod/-/zod-3.23.8.tgz",
+      integrity,
+      cas,
+    ).fromSuccess();
+
+    scopeRoot = Path.join(tmpDir, "ws/packages/app");
+    stats = Skpm.materializeLayoutIncremental(
+      scopeRoot,
+      cas,
+      layout,
+      Path.join(tmpDir, "ws"),
+    ).fromSuccess();
+    T.expectEq(stats.added, 1);
+    T.expectEq(
+      FileSystem.readTextFile(
+        Path.join(scopeRoot, "node_modules/zod/index.js"),
+      ),
+      "export const fromRegistry = true;\n",
+    )
+  } finally {
+    _ = Posix.waitpid(pid);
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+untracked fun testSecurityHardeningValidationIntegrityAndHttpGuards(): void {
+  // 1. Package name validation blocks traversal, shell metacharacters, and control chars.
+  T.expectTrue(Skpm.validatePackageName("zod").isSuccess());
+  T.expectTrue(Skpm.validatePackageName("@myorg/core-pkg").isSuccess());
+  T.expectTrue(Skpm.validatePackageName("../../victim").isFailure());
+  T.expectTrue(Skpm.validatePackageName("foo$(id)").isFailure());
+  T.expectTrue(Skpm.validatePackageName("a\tb").isFailure());
+  T.expectTrue(Skpm.validatePackageName(".hidden").isFailure());
+
+  // 2. Tar normalizes `./` before stripping `package/` and rejects `.skpm-complete`.
+  dotTgz = Skpm.targzEncode(Map["./package/index.js" => strBytes("ok")]);
+  dotFiles = Skpm.targzDecode(dotTgz, true).fromSuccess();
+  T.expectEq(String::fromUtf8(dotFiles["index.js"]), "ok");
+
+  markerTgz = Skpm.targzEncode(
+    Map["package/.skpm-complete" => strBytes("forged")],
+  );
+  T.expectTrue(Skpm.targzDecode(markerTgz, true).isFailure());
+
+  // 3. CAS rejects unverified sha512- SRI and `..` keys.
+  tmpDir = `/tmp/sk-skpm-sec-${Ksuid::create()}`;
+  _ = FileSystem.mkdirAll(tmpDir);
+  try {
+    cas = Skpm.CasStore(Path.join(tmpDir, "cas"));
+    T.expectTrue(cas.putTargz("sha512-fakebase64==", dotTgz).isFailure());
+    T.expectTrue(cas.putTargz("..", dotTgz).isFailure())
+  } finally {
+    _ = FileSystem.removeDirAll(tmpDir)
+  };
+
+  // 4. Registry refuses CR/LF in target and plaintext Bearer token to non-loopback host.
+  remoteHttp = Skpm.RegistryConfig{
+    scheme => "http",
+    host => "registry.example.com",
+    port => 80,
+    bearerToken => "secret-token",
+  };
+  T.expectTrue(Skpm.registryGetBytes(remoteHttp, "/zod").isFailure());
+  localHttp = Skpm.RegistryConfig{
+    scheme => "http",
+    host => "127.0.0.1",
+    port => 1,
+  };
+  T.expectTrue(
+    Skpm.registryGetBytes(localHttp, "/zod\r\nX-Injected: 1").isFailure(),
+  )
+}
+
+module end;

@@ -1,0 +1,341 @@
+// Pure Skip HTTP/HTTPS registry client built on `Sknet` and `Sktls`.
+// Supports binary tarball downloads (raw `Array<UInt8>` without UTF-8 coercion),
+// Bearer authentication, npm-compatible package metadata JSON decoding, and
+// direct streaming/unpacking into `CasStore`.
+
+module Skpm;
+
+class RegistryConfig{
+  scheme: String = "https",
+  host: String,
+  port: Int,
+  bearerToken: String = "",
+  caPath: String = "",
+}
+
+class BinaryHttpResponse{
+  status: Int,
+  headers: Map<String, String>,
+  body: Array<UInt8>,
+}
+
+private fun hasHttpControlOrSpace(s: String): Bool {
+  for (c in s.chars()) {
+    code = c.code();
+    if (code <= 32 || code == 127) return true
+  };
+  false
+}
+
+private fun isLoopbackHost(host: String): Bool {
+  h = host.lowercase();
+  h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+}
+
+private fun parseHexChunkSize(
+  line: String,
+  maxAllowed: Int,
+): Result<Int, String> {
+  raw = line.split(";")[0].trim();
+  if (raw.isEmpty()) return Failure("empty chunk size line");
+  acc = 0;
+  for (c in raw.chars()) {
+    digit = if (c >= '0' && c <= '9') {
+      c.code() - '0'.code()
+    } else if (c >= 'a' && c <= 'f') {
+      10 + (c.code() - 'a'.code())
+    } else if (c >= 'A' && c <= 'F') {
+      10 + (c.code() - 'A'.code())
+    } else {
+      return Failure(`invalid hex digit '${c}' in chunk size '${raw}'`)
+    };
+    if (acc > (maxAllowed - digit) / 16) {
+      return Failure(`chunk size '${raw}' exceeds ${maxAllowed} byte limit`)
+    };
+    !acc = acc * 16 + digit
+  };
+  Success(acc)
+}
+
+private untracked fun readChunkedBody(
+  stream: mutable Sknet.Stream,
+  maxBodyBytes: Int,
+): Result<Array<UInt8>, String> {
+  out = mutable Vector<UInt8>[];
+  loop {
+    sizeLine = stream.readLine(4096) match {
+    | Success(Some(l)) -> l
+    | Success(None()) -> return Failure("EOF while reading chunk size")
+    | Failure(err) -> return Failure(`failed to read chunk size: ${err}`)
+    };
+    remaining = maxBodyBytes - out.size();
+    chunkSize = parseHexChunkSize(sizeLine, remaining)?;
+    if (chunkSize == 0) {
+      // Drain trailing headers until empty line.
+      loop {
+        trailer = stream.readLine(4096) match {
+        | Success(Some(l)) -> l
+        | _ -> break void
+        };
+        if (trailer.isEmpty()) break void
+      };
+      break void
+    };
+    if (chunkSize < 0 || chunkSize > remaining) {
+      return Failure(`chunked HTTP body exceeds ${maxBodyBytes} byte limit`)
+    };
+    chunk = stream.readExact(chunkSize) match {
+    | Success(b) -> b
+    | Failure(err) -> return Failure(`failed to read chunk payload: ${err}`)
+    };
+    for (b in chunk) {
+      out.push(b)
+    };
+    // Consume trailing CRLF after chunk payload.
+    _ = stream.readLine(16) match {
+    | Success(Some(l)) if (l.isEmpty()) -> void
+    | _ -> return Failure("missing CRLF after HTTP chunk payload")
+    }
+  };
+  Success(out.toArray())
+}
+
+private untracked fun readBinaryHttpResponse(
+  stream: mutable Sknet.Stream,
+  maxBodyBytes: Int = 67108864,
+): Result<BinaryHttpResponse, String> {
+  statusLine = stream.readLine(8192) match {
+  | Success(Some(l)) -> l
+  | Success(None()) -> return Failure("EOF before HTTP status line")
+  | Failure(err) -> return Failure(`failed to read HTTP status line: ${err}`)
+  };
+  parts = statusLine.split(" ");
+  if (parts.size() < 2) {
+    return Failure(`malformed HTTP status line: '${statusLine}'`)
+  };
+  status = parts[1].trim().toIntOption() match {
+  | Some(s) -> s
+  | None() -> return Failure(`invalid HTTP status code in '${statusLine}'`)
+  };
+
+  headers = Sknet.readHttpHeaders(stream) match {
+  | Success(h) -> h
+  | Failure(err) -> return Failure(`failed to read HTTP headers: ${err}`)
+  };
+
+  isChunked = headers
+    .maybeGet("transfer-encoding")
+    .map(te -> te.lowercase().contains("chunked"))
+    .default(false);
+
+  bodyBytes = if (isChunked) {
+    readChunkedBody(stream, maxBodyBytes)?
+  } else {
+    headers.maybeGet("content-length") match {
+    | Some(clRaw) ->
+      cl = clRaw.trim().toIntOption() match {
+      | Some(n) if (n >= 0 && n <= maxBodyBytes) -> n
+      | _ -> return Failure(`invalid Content-Length '${clRaw}'`)
+      };
+      if (cl == 0) {
+        Array[]
+      } else {
+        stream.readExact(cl) match {
+        | Success(b) -> b
+        | Failure(err) -> return Failure(`failed to read HTTP body: ${err}`)
+        }
+      }
+    | None() ->
+      stream.readAllBounded(maxBodyBytes) match {
+      | Success(b) -> b
+      | Failure(err) -> return Failure(`failed to read HTTP body: ${err}`)
+      }
+    }
+  };
+
+  Success(BinaryHttpResponse{status, headers, body => bodyBytes})
+}
+
+// Execute an HTTP/1.1 or HTTPS GET request and return raw binary response bytes.
+untracked fun registryGetBytes(
+  cfg: RegistryConfig,
+  target: String,
+): Result<BinaryHttpResponse, String> {
+  if (
+    target.isEmpty() ||
+    !target.startsWith("/") ||
+    hasHttpControlOrSpace(target)
+  ) {
+    return Failure(`invalid HTTP request target '${target}'`)
+  };
+  if (cfg.host.isEmpty() || hasHttpControlOrSpace(cfg.host)) {
+    return Failure(`invalid registry host '${cfg.host}'`)
+  };
+  if (hasHttpControlOrSpace(cfg.bearerToken)) {
+    return Failure("invalid characters in registry bearerToken")
+  };
+  isHttps = cfg.scheme.lowercase() == "https";
+  if (!isHttps && !cfg.bearerToken.isEmpty() && !isLoopbackHost(cfg.host)) {
+    return Failure(
+      `refusing to send Bearer token over plaintext HTTP to non-loopback host '${
+        cfg.host
+      }'`,
+    )
+  };
+  stream: mutable Sknet.Stream = if (isHttps) {
+    Sktls.TlsStream::connect(
+      cfg.host,
+      cfg.port,
+      Sktls.TlsClientConfig{caPath => cfg.caPath},
+    ) match {
+    | Success(s) -> s
+    | Failure(err) -> return Failure(`TLS connect failed: ${err}`)
+    }
+  } else {
+    Sknet.TcpStream::connect(cfg.host, cfg.port) match {
+    | Success(s) -> s
+    | Failure(err) -> return Failure(`TCP connect failed: ${err}`)
+    }
+  };
+
+  try {
+    reqBuf = mutable Vector<String>[
+      `GET ${target} HTTP/1.1\r\n`,
+      `Host: ${cfg.host}:${cfg.port}\r\n`,
+      "Connection: close\r\n",
+      "Accept: application/json, application/octet-stream\r\n",
+    ];
+    if (!cfg.bearerToken.isEmpty()) {
+      reqBuf.push(`Authorization: Bearer ${cfg.bearerToken}\r\n`)
+    };
+    reqBuf.push("\r\n");
+    stream.writeString(reqBuf.toArray().join("")) match {
+    | Success _ -> void
+    | Failure(err) -> return Failure(`failed to send HTTP request: ${err}`)
+    };
+    readBinaryHttpResponse(stream)
+  } finally {
+    stream.close()
+  }
+}
+
+private fun parseRegistryDepMap(
+  obj: Map<String, JSON.Value>,
+  field: String,
+  kind: DepKind,
+): Result<Array<DepSpec>, String> {
+  out = mutable Vector<DepSpec>[];
+  obj.maybeGet(field) match {
+  | Some(JSON.Object(m)) ->
+    for (name => v in m) {
+      v match {
+      | JSON.String(req) ->
+        _ = validatePackageName(name)?;
+        out.push(DepSpec{name, req, kind})
+      | _ -> void
+      }
+    }
+  | _ -> void
+  };
+  Success(out.toArray().sorted())
+}
+
+// Parse an npm-compatible registry package metadata document into `RepoPackageFile`.
+fun parseRegistryPackageJson(
+  pkgName: String,
+  jsonText: String,
+): Result<RepoPackageFile, String> {
+  _ = validatePackageName(pkgName)?;
+  raw = try {
+    JSON.decode(jsonText)
+  } catch {
+  | exn ->
+    return Failure(`invalid registry JSON for ${pkgName}: ${exn.getMessage()}`)
+  };
+  obj = raw match {
+  | JSON.Object(m) -> m
+  | _ ->
+    return Failure(`registry metadata for ${pkgName} must be a JSON object`)
+  };
+  versionsMap = obj.maybeGet("versions") match {
+  | Some(JSON.Object(m)) -> m
+  | _ -> return Failure(`registry metadata for ${pkgName} missing 'versions'`)
+  };
+
+  releases = mutable Vector<PackageRelease>[];
+  for (ver => vVal in versionsMap) {
+    vObj = vVal match {
+    | JSON.Object(m) -> m
+    | _ -> continue
+    };
+    integrity = vObj.maybeGet("dist") match {
+    | Some(JSON.Object(dist)) ->
+      dist.maybeGet("integrity") match {
+      | Some(JSON.String(s)) -> s
+      | _ -> ""
+      }
+    | _ -> ""
+    };
+    evicted = vObj.maybeGet("evicted") match {
+    | Some(JSON.Bool(b)) -> b
+    | _ -> false
+    };
+    advisory = vObj.maybeGet("advisory") match {
+    | Some(JSON.String(s)) -> s
+    | _ -> ""
+    };
+    deps = parseRegistryDepMap(vObj, "dependencies", DepProd())?;
+    peerDeps = parseRegistryDepMap(vObj, "peerDependencies", DepPeer())?;
+    releases.push(
+      PackageRelease{
+        name => pkgName,
+        version => ver,
+        integrity,
+        deps,
+        peerDeps,
+        evicted,
+        advisory,
+      },
+    )
+  };
+  Success(RepoPackageFile(pkgName, releases.toArray().sorted()))
+}
+
+// Fetch package metadata from the configured registry over HTTP/HTTPS.
+untracked fun fetchPackageMetadata(
+  cfg: RegistryConfig,
+  pkgName: String,
+): Result<RepoPackageFile, String> {
+  _ = validatePackageName(pkgName)?;
+  encodedPkg = pkgName.replace("/", "%2F");
+  target = `/${encodedPkg}`;
+  resp = registryGetBytes(cfg, target)?;
+  if (resp.status != 200) {
+    return Failure(`registry GET ${target} returned HTTP ${resp.status}`)
+  };
+  text = Sknet.safeFromUtf8(resp.body) match {
+  | Success(s) -> s
+  | Failure(err) -> return Failure(`invalid UTF-8 in metadata: ${err}`)
+  };
+  parseRegistryPackageJson(pkgName, text)
+}
+
+// Download a `.tar.gz` tarball from the registry, verify its integrity, and
+// unpack it into `cas`.
+untracked fun fetchTarballToCas(
+  cfg: RegistryConfig,
+  tarballTarget: String,
+  expectedIntegrity: String,
+  cas: CasStore,
+): Result<String, String> {
+  if (!expectedIntegrity.isEmpty() && cas.hasTree(expectedIntegrity)) {
+    return Success(cas.treePath(expectedIntegrity))
+  };
+  resp = registryGetBytes(cfg, tarballTarget)?;
+  if (resp.status != 200) {
+    return Failure(`registry GET ${tarballTarget} returned HTTP ${resp.status}`)
+  };
+  cas.putTargz(expectedIntegrity, resp.body)
+}
+
+module end;
