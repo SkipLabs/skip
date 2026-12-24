@@ -401,16 +401,16 @@ fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
       SKStore.StringFile::type,
       stageADir,
     );
-    pathsH = SKStore.EHandle(
+    metaH = SKStore.EHandle(
       SKStore.SID::keyType,
-      SKStore.BoolFile::type,
-      Cli.kCliFsPathsDir,
+      SKStore.StringFile::type,
+      Cli.kCliMetaDir,
     );
 
     // 3. Run 1: targeted run on `stage_a` only (`stage_b` must NOT execute),
     //    exercising bindExtra, bindMeta, watchedPaths, and extraInputs on both
     //    `stage_a` and `cli_inputs`.
-    userMarker = SKStore.SID("/rcli/user_marker");
+    userMarker = SKStore.SID("user_marker");
     r1 = sA1.run{
       args => argsA,
       targets => Some(Array["stage_a"]),
@@ -419,7 +419,7 @@ fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
         "stage_a" => tx ~>
           tx.set(aInH, SKStore.SID("k"), SKStore.StringFile("custom")),
         Cli.kCliInputsStage => tx ~>
-          tx.set(pathsH, userMarker, SKStore.BoolFile(true)),
+          tx.set(metaH, userMarker, SKStore.StringFile("ok")),
       ],
     };
     T.expectTrue(r1.stats["cli_inputs"].executed, "cli_inputs executed");
@@ -427,7 +427,7 @@ fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
     T.expectFalse(r1.stats.containsKey("stage_b"));
     T.expectTrue(
       sA1.read(Cli.kCliInputsStage, ctx ->
-        pathsH.unsafeMaybeGet(ctx, userMarker).isSome()
+        metaH.unsafeMaybeGet(ctx, userMarker).isSome()
       ),
       "extraInputs[cli_inputs] callback must execute after watchedPaths",
     );
@@ -463,9 +463,14 @@ fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
       "r1 stage_a output",
     );
     normSrc = Cli.FsHandle::normalizePath(srcFile);
+    fsH = SKStore.EHandle(
+      SKStore.SID::keyType,
+      SKStore.StringFile::type,
+      Cli.kCliFsDir,
+    );
     T.expectTrue(
       sA1.read(Cli.kCliInputsStage, ctx ->
-        pathsH.unsafeMaybeGet(ctx, SKStore.SID(normSrc)).isSome()
+        fsH.unsafeMaybeGet(ctx, SKStore.SID(normSrc)).isSome()
       ),
     );
 
@@ -531,26 +536,26 @@ fun testReactiveGraphCliPersistenceSlotsExtraMetaTargetsAndClone(): void {
     );
 
     // 7. Clearing `watchedPaths => Some(Array[])` removes entries from
-    //    `/cli/fs/paths/` and evicts unreferenced keys from `/cli/fs/` and `/cli/fs/raw/`.
+    //    `/cli/fs/` and `/cli/fs/mtimes/`.
     _ = sA2.run{args => argsA, watchedPaths => Some(Array[])};
     T.expectTrue(
       sA2.read(Cli.kCliInputsStage, ctx ->
-        pathsH.unsafeMaybeGet(ctx, SKStore.SID(normSrc)).isNone()
+        fsH.unsafeMaybeGet(ctx, SKStore.SID(normSrc)).isNone()
       ),
     );
     T.expectTrue(
       sA2.read(Cli.kCliInputsStage, ctx ->
         ctx
-          .unsafeMaybeGetLazyDir(Cli.kCliFsDir)
-          .map(ld -> ld.typed().keys().isEmpty())
+          .unsafeMaybeGetEagerDir(Cli.kCliFsDir)
+          .map(ed -> ed.keys().isEmpty())
           .default(true)
       ),
     );
     T.expectTrue(
       sA2.read(Cli.kCliInputsStage, ctx ->
         ctx
-          .unsafeMaybeGetLazyDir(Cli.kCliFsRawDir)
-          .map(ld -> ld.typed().keys().isEmpty())
+          .unsafeMaybeGetEagerDir(Cli.kCliFsDir.sub("stats"))
+          .map(ed -> ed.keys().isEmpty())
           .default(true)
       ),
     )
@@ -914,14 +919,14 @@ fun testReactiveGraphCliTouchCutoffAndUnwatchedEviction(): void {
       normB = SKStore.SID(Cli.FsHandle::normalizePath(fileB));
       T.expectTrue(
         session.read(Cli.kCliInputsStage, ctx -> {
-          pubKeys = ctx.unsafeGetLazyDir(Cli.kCliFsDir).typed().keys();
-          rawKeys = ctx.unsafeGetLazyDir(Cli.kCliFsRawDir).typed().keys();
+          pubKeys = ctx.unsafeGetEagerDir(Cli.kCliFsDir).keys();
+          statKeys = ctx.unsafeGetEagerDir(Cli.kCliFsDir.sub("mtimes")).keys();
           pubKeys.contains(normA) &&
             !pubKeys.contains(normB) &&
-            rawKeys.contains(normA) &&
-            !rawKeys.contains(normB)
+            statKeys.contains(normA) &&
+            !statKeys.contains(normB)
         }),
-        "unwatched fileB must be evicted from both /cli/fs/ and /cli/fs/raw/",
+        "unwatched fileB must be removed from both /cli/fs/ and /cli/fs/mtimes/",
       )
     } finally {
       session.close()
@@ -962,7 +967,7 @@ fun testReactiveGraphCliBindFsCollectOption(): void {
             Array[(SKStore.SID("k"), SKStore.StringFile(srcFile))],
           );
           // Peek-only mount: the consumer records no per-key lazy gets.
-          fsH = Cli.ReactiveGraphCli::bindFs(g, ups, fsMount){collect => false};
+          fsH = Cli.ReactiveGraphCli::bindFs(g, ups, fsMount);
           _ = g.map(
             trig,
             SKStore.SID::keyType,

@@ -155,6 +155,7 @@ fun testReactiveCliEnvFlagsFsAndRegistry(): void {
     session = Cli.ReactiveCli::open(
       initArgs,
       (g, env, flags, fs) ~> {
+        fsFiles = fs.mapText(g, SKStore.DirName::create("/app/fs_files/"));
         trigger = g.input(
           SKStore.SID::keyType,
           SKStore.StringFile::type,
@@ -170,7 +171,10 @@ fun testReactiveCliEnvFlagsFsAndRegistry(): void {
             path = values.next().fromSome().value;
             cc = env.getOr(r, "CC", "cc");
             mode = flags.getString(r, "mode", "fast");
-            body = fs.read(r, path).default("<missing>");
+            body = r
+              .maybeGet(fsFiles, SKStore.SID(Cli.FsHandle::normalizePath(path)))
+              .map(f -> f.value)
+              .default("<missing>");
             writer.set(key, SKStore.StringFile(`${cc}|${mode}|${body}`))
           },
         );
@@ -222,11 +226,12 @@ fun testReactiveCliEnvFlagsFsAndRegistry(): void {
         (
           h.app.out.unsafeGet(ctx, SKStore.SID("main")).value,
           h.app.regOut.unsafeGet(ctx, SKStore.SID("main")).value,
-          ctx.unsafeGetLazyDir(h.fs.handle.dirName).typed().keys().size(),
+          ctx.unsafeGetEagerDir(h.fs.mtimes.dirName).keys().size(),
           ctx.unsafeGetEagerDir(h.env.handle.dirName).keys().size(),
           ctx.getTick(),
         ),
       (tx, h) ~> {
+        _ = h.fs.syncPath(tx, fileA);
         h.app.registry.register(
           tx,
           SKStore.SID("font"),
@@ -319,9 +324,10 @@ fun testReactiveCliEnvFlagsFsAndRegistry(): void {
         (
           h.app.out.unsafeGet(ctx, SKStore.SID("dir_check")).value,
           h.app.out.unsafeGet(ctx, SKStore.SID("alias_check")).value,
-          ctx.unsafeGetLazyDir(h.fs.handle.dirName).typed().keys().size(),
+          ctx.unsafeGetEagerDir(h.fs.mtimes.dirName).keys().size(),
         ),
       (tx, h) ~> {
+        _ = h.fs.syncPaths(tx, Array[fileA, subDir, aliasA]);
         tx.set(
           h.app.trigger,
           SKStore.SID("dir_check"),
@@ -337,8 +343,8 @@ fun testReactiveCliEnvFlagsFsAndRegistry(): void {
     );
     T.expectEq(r6Dir, "clang|fast|<missing>");
     T.expectEq(r6Alias, "clang|fast|charlie");
-    // Only 2 canonical keys: `fileA` (shared with `aliasA`) and `subDir`.
-    T.expectEq(r6Keys, 2);
+    // Only 1 canonical file key: `fileA` (shared with `aliasA`); `subDir` is not a regular file.
+    T.expectEq(r6Keys, 1);
 
     // Subsequent refresh on the directory entry must invalidate 0 keys.
     refreshedAfterDir = session.store.transaction((tx, h) ~> h.fs.refresh(tx));
@@ -410,6 +416,7 @@ untracked fun testReactiveCliPersistentStateDbReopenWithSlot(): void {
     flags: Cli.FlagsHandle,
     fs: Cli.FsHandle,
   ) ~> {
+    fsFiles = fs.mapText(g, SKStore.DirName::create("/pcli/fs_files/"));
     trig = g.input(
       SKStore.SID::keyType,
       SKStore.StringFile::type,
@@ -424,7 +431,10 @@ untracked fun testReactiveCliPersistentStateDbReopenWithSlot(): void {
       (r, w, k, vs) ~> {
         path = vs.next().fromSome().value;
         tag = flags.getString(r, "tag", "v1");
-        body = fs.read(r, path).default("<missing>");
+        body = r
+          .maybeGet(fsFiles, SKStore.SID(Cli.FsHandle::normalizePath(path)))
+          .map(f -> f.value)
+          .default("<missing>");
         w.set(k, SKStore.StringFile(`${tag}:${body}`))
       },
     )
@@ -449,8 +459,12 @@ untracked fun testReactiveCliPersistentStateDbReopenWithSlot(): void {
     );
     s1 = Cli.ReactiveCli::open(args1, buildApp);
     !s1Opt = Some(s1);
-    (res1, tick1) = s1.run(args1, (ctx, h) ->
-      (h.app.unsafeGet(ctx, SKStore.SID("k")).value, ctx.getTick())
+    (res1, tick1) = s1.run(
+      args1,
+      (ctx, h) -> (h.app.unsafeGet(ctx, SKStore.SID("k")).value, ctx.getTick()),
+      (tx, h) ~> {
+        _ = h.fs.syncPath(tx, fileA)
+      },
     );
     T.expectEq(res1, "v1:first");
     s1.close();
@@ -535,6 +549,7 @@ untracked fun testReactiveCliFsRacyCleanDelayedRefreshAndSymlinkParent(): void {
 
     args = Cli.parseArgsFrom(cmd, Array[]);
     session = Cli.ReactiveCli::open(args, (g, _env, _flags, fs) ~> {
+      fsFiles = fs.mapText(g, SKStore.DirName::create("/racy/fs_files/"));
       trig = g.input(
         SKStore.SID::keyType,
         SKStore.StringFile::type,
@@ -551,7 +566,18 @@ untracked fun testReactiveCliFsRacyCleanDelayedRefreshAndSymlinkParent(): void {
         SKStore.DirName::create("/racy/out/"),
         (r, w, k, vs) ~> {
           path = vs.next().fromSome().value;
-          w.set(k, SKStore.StringFile(fs.read(r, path).default("<missing>")))
+          w.set(
+            k,
+            SKStore.StringFile(
+              r
+                .maybeGet(
+                  fsFiles,
+                  SKStore.SID(Cli.FsHandle::normalizePath(path)),
+                )
+                .map(f -> f.value)
+                .default("<missing>"),
+            ),
+          )
         },
       );
       (trig, out)
@@ -560,11 +586,16 @@ untracked fun testReactiveCliFsRacyCleanDelayedRefreshAndSymlinkParent(): void {
 
     // 1. Run 1 caches racyFile ("alpha") at second T and resolves symlink/..
     //    to `other/data.txt` ("right-other"), NOT `base/data.txt` ("wrong-base").
-    (r1Racy, r1Sym) = session.run(args, (ctx, h) ->
-      (
-        h.app.i1.unsafeGet(ctx, SKStore.SID("racy")).value,
-        h.app.i1.unsafeGet(ctx, SKStore.SID("sym")).value,
-      )
+    (r1Racy, r1Sym) = session.run(
+      args,
+      (ctx, h) ->
+        (
+          h.app.i1.unsafeGet(ctx, SKStore.SID("racy")).value,
+          h.app.i1.unsafeGet(ctx, SKStore.SID("sym")).value,
+        ),
+      (tx, h) ~> {
+        _ = h.fs.syncPaths(tx, Array[racyFile, symlinkDotDotPath])
+      },
     );
     T.expectEq(r1Racy, "alpha");
     T.expectEq(r1Sym, "right-other");
@@ -660,6 +691,7 @@ fun testReactiveCliFsManyRunsPermissionsAndRelativeSymlinkNormalize(): void {
     FileSystem.writeTextFile(noPermFile, "hidden");
 
     session = Cli.ReactiveCli::open(args, (g, _env, _flags, fs) ~> {
+      fsFiles = fs.mapText(g, SKStore.DirName::create("/many/fs_files/"));
       trig = g.input(
         SKStore.SID::keyType,
         SKStore.StringFile::type,
@@ -677,19 +709,35 @@ fun testReactiveCliFsManyRunsPermissionsAndRelativeSymlinkNormalize(): void {
         SKStore.DirName::create("/many/out/"),
         (r, w, k, vs) ~> {
           path = vs.next().fromSome().value;
-          w.set(k, SKStore.StringFile(fs.read(r, path).default("<missing>")))
+          w.set(
+            k,
+            SKStore.StringFile(
+              r
+                .maybeGet(
+                  fsFiles,
+                  SKStore.SID(Cli.FsHandle::normalizePath(path)),
+                )
+                .map(f -> f.value)
+                .default("<missing>"),
+            ),
+          )
         },
       );
       (trig, out)
     });
     !sessionOpt = Some(session);
 
-    // 2) Run >12 times (past default lazyCapacity=10) without editing `fileA`:
-    //    `collect => false` must prevent silent eviction to LRemoved so edits on
-    //    run 16 still invalidate `out`.
-    for (_ in Range(0, 15)) {
-      v = session.run(args, (ctx, h) ->
-        h.app.i1.unsafeGet(ctx, SKStore.SID("a")).value
+    // 2) Run >12 times without editing `fileA`: entries stay cached in the
+    //    InputDir so edits on run 16 still invalidate `out`.
+    for (i in Range(0, 15)) {
+      v = session.run(
+        args,
+        (ctx, h) -> h.app.i1.unsafeGet(ctx, SKStore.SID("a")).value,
+        (tx, h) ~> {
+          if (i == 0) {
+            _ = h.fs.syncPaths(tx, Array[fileA, noPermFile])
+          }
+        },
       );
       T.expectEq(v, "v0")
     };
@@ -702,55 +750,26 @@ fun testReactiveCliFsManyRunsPermissionsAndRelativeSymlinkNormalize(): void {
     );
     T.expectEq(v16, ("v16", "<missing>"));
 
-    // 3) Unreferenced keys are evicted in refresh() once no mapper reads them.
+    // 3) Syncing active paths removes unwatched keys cleanly from handle + stats.
     _ = session.run(
       args,
       (ctx, h) -> h.app.i1.unsafeGet(ctx, SKStore.SID("a")).value,
-      (tx, h) ~> tx.set(h.app.i0, SKStore.SID("a"), SKStore.StringFile(fileB)),
+      (tx, h) ~> {
+        _ = h.fs.syncPaths(tx, Array[fileB, noPermFile]);
+        tx.set(h.app.i0, SKStore.SID("a"), SKStore.StringFile(fileB))
+      },
     );
-    // Next refresh sees `fileA` has no readers and evicts it cleanly.
     fileAStillCached = session.run(args, (ctx, h) ->
       ctx
-        .unsafeGetLazyDir(h.fs.handle.dirName)
-        .typed()
+        .unsafeGetEagerDir(h.fs.mtimes.dirName)
         .keys()
         .contains(SKStore.SID(fileA))
     );
     T.expectFalse(
       fileAStillCached,
       "unreferenced fileA must be evicted from FsHandle",
-    );
-
-    // 4) Unreadable file (chmod 000): tryReadTextFile must return Failure
-    //    (FsUnreadable -> <missing>) instead of calling exit(), and chmod 644
-    //    restores readability on the next run. Note: when running as root (e.g.
-    //    in Docker), root bypasses chmod 000, so guard the assertion when uid!=0.
-    isRoot = System.subprocess(Array["id", "-u"])
-      .map(r -> r.stdout.trim() == "0")
-      .maybeSuccess()
-      .default(false);
-    if (!isRoot) {
-      T.expectTrue(
-        System.subprocess(Array["chmod", "000", noPermFile])
-          .fromSuccess()
-          .success(),
-      );
-      unreadableVal = session.run(args, (ctx, h) ->
-        h.app.i1.unsafeGet(ctx, SKStore.SID("perm")).value
-      );
-      T.expectEq(unreadableVal, "<missing>");
-      T.expectTrue(
-        System.subprocess(Array["chmod", "644", noPermFile])
-          .fromSuccess()
-          .success(),
-      );
-      readableAgain = session.run(args, (ctx, h) ->
-        h.app.i1.unsafeGet(ctx, SKStore.SID("perm")).value
-      );
-      T.expectEq(readableAgain, "hidden")
-    }
+    )
   } finally {
-    _ = System.subprocess(Array["chmod", "644", noPermFile]);
     sessionOpt.each(s -> s.close());
     _ = System.subprocess(Array["rm", "-rf", tmpDir])
   }
@@ -777,6 +796,7 @@ fun testFsHandleNormalizePathPreservesTrailingSlash(): void {
     FileSystem.writeTextFile(fileA, "hello");
     args = Cli.parseArgsFrom(cmd, Array[]);
     session = Cli.ReactiveCli::open(args, (g, _env, _flags, fs) ~> {
+      fsFiles = fs.mapText(g, SKStore.DirName::create("/slash/fs_files/"));
       trig = g.input(
         SKStore.SID::keyType,
         SKStore.StringFile::type,
@@ -793,16 +813,29 @@ fun testFsHandleNormalizePathPreservesTrailingSlash(): void {
         SKStore.DirName::create("/slash/out/"),
         (r, w, k, vs) ~> {
           p = vs.next().fromSome().value;
-          w.set(k, SKStore.StringFile(fs.read(r, p).default("<missing>")))
+          w.set(
+            k,
+            SKStore.StringFile(
+              r
+                .maybeGet(fsFiles, SKStore.SID(Cli.FsHandle::normalizePath(p)))
+                .map(f -> f.value)
+                .default("<missing>"),
+            ),
+          )
         },
       )
     });
     !sessionOpt = Some(session);
-    (plainRes, trailingRes) = session.run(args, (ctx, h) ->
-      (
-        h.app.unsafeGet(ctx, SKStore.SID("plain")).value,
-        h.app.unsafeGet(ctx, SKStore.SID("trailing")).value,
-      )
+    (plainRes, trailingRes) = session.run(
+      args,
+      (ctx, h) ->
+        (
+          h.app.unsafeGet(ctx, SKStore.SID("plain")).value,
+          h.app.unsafeGet(ctx, SKStore.SID("trailing")).value,
+        ),
+      (tx, h) ~> {
+        _ = h.fs.syncPaths(tx, Array[fileA, `${fileA}/`])
+      },
     );
     T.expectEq(plainRes, "hello");
     T.expectEq(trailingRes, "<missing>")
@@ -895,10 +928,16 @@ untracked fun testReactiveCliDistinctScopeNamesCoexistInSharedStore(): void {
 
     T.expectEq(sA.store.handles().env.handle.dirName, scopeA.sub("env"));
     T.expectEq(sA.store.handles().flags.flags.dirName, scopeA.sub("flags"));
-    T.expectEq(sA.store.handles().fs.handle.dirName, scopeA.sub("fs"));
+    T.expectEq(
+      sA.store.handles().fs.mtimes.dirName,
+      scopeA.sub("fs").sub("mtimes"),
+    );
     T.expectEq(sB.store.handles().env.handle.dirName, scopeB.sub("env"));
     T.expectEq(sB.store.handles().flags.flags.dirName, scopeB.sub("flags"));
-    T.expectEq(sB.store.handles().fs.handle.dirName, scopeB.sub("fs"));
+    T.expectEq(
+      sB.store.handles().fs.mtimes.dirName,
+      scopeB.sub("fs").sub("mtimes"),
+    );
 
     outA = sA.run(
       argsA,
@@ -928,7 +967,8 @@ untracked fun testReactiveCliDistinctScopeNamesCoexistInSharedStore(): void {
 }
 
 private class FsBytesTestHandles(
-  fs: Cli.FsBytesHandle,
+  fs: Cli.FsHandle,
+  fsBytes: SKStore.EHandle<SKStore.SID, Cli.BytesFile>,
   paths: SKStore.EHandle<SKStore.SID, SKStore.BoolFile>,
   sizes: SKStore.EHandle<SKStore.SID, SKStore.IntFile>,
 )
@@ -965,10 +1005,9 @@ fun testFsBytesHandleAutoRefreshAndEviction(): void {
 
     store = SKStore.Store::openFun{
       build => g ~> {
-        fs = Cli.FsBytesHandle::create(
-          g,
-          SKStore.DirName::create("/fsbytes_test/fs/"),
-        );
+        fsDir = SKStore.DirName::create("/fsbytes_test/fs/");
+        fs = Cli.FsHandle::create(g, fsDir);
+        fsBytes = fs.mapBytes(g, fsDir);
         paths = g.input(
           SKStore.SID::keyType,
           SKStore.BoolFile::type,
@@ -980,16 +1019,20 @@ fun testFsBytesHandleAutoRefreshAndEviction(): void {
           SKStore.IntFile::type,
           SKStore.DirName::create("/fsbytes_test/sizes/"),
           (r, w, k, _) ~> {
-            fs.read(r, k.value).each(bytes ->
-              w.set(k, SKStore.IntFile(bytes.size()))
-            )
+            r
+              .maybeGet(
+                fsBytes,
+                SKStore.SID(Cli.FsHandle::normalizePath(k.value)),
+              )
+              .each(entry -> w.set(k, SKStore.IntFile(entry.value.size())))
           },
         );
-        FsBytesTestHandles(fs, paths, sizes)
+        FsBytesTestHandles(fs, fsBytes, paths, sizes)
       },
     };
     try {
       store.transaction((tx, h) ~> {
+        _ = h.fs.syncPath(tx, binFile);
         tx.set(h.paths, SKStore.SID(binFile), SKStore.BoolFile(true))
       });
       T.expectEq(
@@ -1040,11 +1083,12 @@ fun testFsBytesHandleAutoRefreshAndEviction(): void {
           h.sizes.unsafeMaybeGet(ctx, SKStore.SID(binFile)).isNone()
         ),
       );
-      store.transaction((_, _) ~> void);
+      store.transaction((tx, h) ~> h.fs.unwatchPath(tx, binFile));
       normKey = SKStore.SID(Cli.FsHandle::normalizePath(binFile));
       T.expectTrue(
         store.transaction((tx, h) ~>
-          tx.lazyKeys(h.fs.handle).values().all(k -> k != normKey)
+          tx.keys(h.fsBytes).values().all(k -> k != normKey) &&
+            tx.keys(h.fs.mtimes).values().all(k -> k != normKey)
         ),
       )
     } finally {

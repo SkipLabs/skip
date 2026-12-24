@@ -145,6 +145,67 @@ class LambdaStageBuilder(
   }
 }
 
+base class DiagnosticSeverity uses Equality, Show {
+  children =
+  | DiagError()
+  | DiagWarning()
+  | DiagInfo()
+
+  fun toString(): String
+  | DiagError() -> "error"
+  | DiagWarning() -> "warning"
+  | DiagInfo() -> "info"
+}
+
+class DiagnosticSpan{
+  file: String,
+  startLine: Int = 0,
+  startCol: Int = 0,
+  endLine: Int = 0,
+  endCol: Int = 0,
+} uses Equality, Show {
+  fun toString(): String {
+    if (this.startLine > 0) {
+      `${this.file}:${this.startLine}:${this.startCol}`
+    } else {
+      this.file
+    }
+  }
+}
+
+class Diagnostic{
+  severity: DiagnosticSeverity = DiagError(),
+  code: String = "",
+  message: String,
+  span: ?DiagnosticSpan = None(),
+  related: Array<Diagnostic> = Array[],
+} uses Equality, Show {
+  fun hasError(): Bool {
+    (this.severity is DiagError()) || this.related.any(c -> c.hasError())
+  }
+
+  fun toString(): String {
+    loc = this.span.map(s -> `${s}: `).default("");
+    codeStr = if (this.code.isEmpty()) "" else `[${this.code}]`;
+    head = `${loc}${this.severity}${codeStr}: ${this.message}`;
+    if (this.related.isEmpty()) {
+      head
+    } else {
+      sub = this.related.map(c -> `  ${c}`).join("\n");
+      `${head}\n${sub}`
+    }
+  }
+}
+
+class DiagnosticsException(
+  stageId: String,
+  diagnostics: Array<Diagnostic>,
+) extends .Exception {
+  fun getMessage(): String {
+    this.diagnostics.map(d -> d.toString()).join("\n")
+  }
+}
+
 class StageSpec{
   id: String,
   builder: ?StageBuilder = None(),
@@ -154,6 +215,7 @@ class StageSpec{
   peerGroup: ?PeerCloneGroup = None(),
   postUpdate: ?(mutable Context ~> void) = None(),
   wrapUpdate: ?((mutable Context, () -> void) ~> void) = None(),
+  diagnostics: ?(readonly Context ~> Array<Diagnostic>) = None(),
 }
 
 class StageRunStats{
@@ -162,6 +224,7 @@ class StageRunStats{
   cloned: Bool,
   rebased: Bool,
   tick: Tick,
+  diagnostics: Array<Diagnostic> = Array[],
 } uses Equality, Show {
   fun toString(): String {
     `StageRunStats(${this.stageId}, executed=${this.executed}, cloned=${
@@ -937,8 +1000,9 @@ private fun runStageUpdate(
   spec: StageSpec,
   ctx: mutable Context,
   markReported: Bool = false,
-): void {
+): Array<Diagnostic> {
   updateThrew = mutable Ref(false);
+  diagsRef = mutable Ref(Array<Diagnostic>[]);
   body = () -> {
     updateThrew.!value = false;
     try {
@@ -948,6 +1012,13 @@ private fun runStageUpdate(
       updateThrew.!value = true;
       throw exn
     };
+    spec.diagnostics.each(collectDiags -> {
+      diags = collectDiags(ctx);
+      if (diags.any(d -> d.hasError())) {
+        throw DiagnosticsException(spec.id, diags)
+      };
+      diagsRef.!value = diags
+    });
     spec.postUpdate.each(fn -> fn(ctx))
   };
   try {
@@ -959,7 +1030,8 @@ private fun runStageUpdate(
   | exn if (markReported && updateThrew.value) ->
     throw StageUpdateAlreadyReported(exn)
   | exn -> throw exn
-  }
+  };
+  diagsRef.value
 }
 
 private fun executeStageTask(
@@ -1013,7 +1085,7 @@ private fun executeStageTask(
       tx.drainOnCommit()
     | None() -> Array[]
     };
-    runStageUpdate(spec, ctx, true);
+    stageDiags = runStageUpdate(spec, ctx, true);
     committed = ctx.clone();
     isRebase = task.existingOpt.isSome();
     nextState = SysStageStateFile(
@@ -1036,6 +1108,7 @@ private fun executeStageTask(
         cloned => !isRebase,
         rebased => isRebase,
         tick => committed.getTick(),
+        diagnostics => stageDiags,
       },
       nextState,
       onCommit,
@@ -1076,7 +1149,7 @@ private fun executeStageTask(
         !onCommit = onCommit.concat(srcOnCommit)
       }
     };
-    runStageUpdate(spec, ctx, true);
+    stageDiags = runStageUpdate(spec, ctx, true);
     committed = ctx.clone();
     nextState = SysStageStateFile(
       spec.deps,
@@ -1098,6 +1171,7 @@ private fun executeStageTask(
         cloned => false,
         rebased => false,
         tick => committed.getTick(),
+        diagnostics => stageDiags,
       },
       nextState,
       onCommit,
@@ -1260,13 +1334,9 @@ private fun executeStageTask(
     };
 
     if (!stageSources.isEmpty()) {
-      preSourceSeq = ctx.getMutationSeq();
       tx = TxContext::create(ctx);
       for (src in stageSources) {
         src(tx)
-      };
-      if (ctx.getMutationSeq() != preSourceSeq) {
-        !dirty = true
       };
       srcOnCommit = tx.drainOnCommit();
       if (!srcOnCommit.isEmpty()) {
@@ -1302,7 +1372,7 @@ private fun executeStageTask(
       )
     };
 
-    runStageUpdate(spec, ctx, true);
+    stageDiags = runStageUpdate(spec, ctx, true);
     committed = ctx.clone();
     hasRealEdit = !committed
       .getDirsChangesAfter(existingSnap.getTick())
@@ -1332,6 +1402,7 @@ private fun executeStageTask(
         cloned => false,
         rebased => false,
         tick => committed.getTick(),
+        diagnostics => stageDiags,
       },
       nextState,
       onCommit,
@@ -1704,6 +1775,7 @@ mutable class ContextGraph private {
     peerGroup: ?PeerCloneGroup = None(),
     postUpdate: ?(mutable Context ~> void) = None(),
     wrapUpdate: ?((mutable Context, () -> void) ~> void) = None(),
+    diagnostics: ?(readonly Context ~> Array<Diagnostic>) = None(),
   }: void {
     this.registerStage(
       StageSpec{
@@ -1715,6 +1787,7 @@ mutable class ContextGraph private {
         peerGroup,
         postUpdate,
         wrapUpdate,
+        diagnostics,
       },
     )
   }
@@ -1727,6 +1800,7 @@ mutable class ContextGraph private {
     peerGroup: ?PeerCloneGroup = None(),
     postUpdate: ?(mutable Context ~> void) = None(),
     wrapUpdate: ?((mutable Context, () -> void) ~> void) = None(),
+    diagnostics: ?(readonly Context ~> Array<Diagnostic>) = None(),
   }: void {
     this.addStage{
       id,
@@ -1736,6 +1810,7 @@ mutable class ContextGraph private {
       peerGroup,
       postUpdate,
       wrapUpdate,
+      diagnostics,
     }
   }
 
@@ -3910,7 +3985,7 @@ private fun syncStageMountsAndOverlay(
     }
   };
   if (mountDirty) {
-    runStageUpdate(spec, mctx);
+    _ = runStageUpdate(spec, mctx);
     Success((mctx.clone(), true))
   } else if (mctx.hasPendingUpdates()) {
     // Flush updated `LazyMountBaseFile` snapshots for newly-warmed unobserved

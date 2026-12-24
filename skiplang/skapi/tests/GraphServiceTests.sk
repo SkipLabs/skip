@@ -2,6 +2,27 @@ module alias T = SKTest;
 
 module GraphServiceTests;
 
+// Isolate persistent (`--state-db`) tests into a fresh subprocess so parallel
+// `sktest --jobs N` workers never attempt `sk_open_persistent_heap` after an
+// `InMemory` test has already initialized `ginfo->contexts` in the same PID.
+@allow_tracked_call
+untracked fun ensureFreshPersistentSubprocess(testName: String): Bool {
+  if (Environ.varOpt("SKAPI_PERSISTENT_CHILD") == Some("1")) {
+    return false
+  };
+  res = System.popen{
+    args => Array[Environ.current_exe(), "-j", "1", testName],
+    env => Map["SKAPI_PERSISTENT_CHILD" => "1"],
+  }.fromSuccess();
+  T.expectTrue(
+    res.success(),
+    `isolated persistent test '${testName}' failed (exit=${res.exitcode()}):\n${
+      res.stdout
+    }\n${res.stderr}`,
+  );
+  true
+}
+
 private const kGsInDir: SKStore.DirName = SKStore.DirName::create("/gs/in/");
 private const kGsOutDir: SKStore.DirName = SKStore.DirName::create("/gs/out/");
 private const kGsEnvMountDir: SKStore.DirName = SKStore.DirName::create(
@@ -609,6 +630,13 @@ fun testGraphServiceBuildValidations(): void {
 
 @test
 untracked fun testGraphServiceGlobalFlagsPositionalsAndSlotIsolation(): void {
+  if (
+    ensureFreshPersistentSubprocess(
+      "testGraphServiceGlobalFlagsPositionalsAndSlotIsolation",
+    )
+  ) {
+    return void
+  };
   // 1. Global valued flags (`--slot`, `--state-db`) before/after subcommand
   //    and dangling `--state-db` with `defaultOperation`.
   svc = Skapi.GraphServiceBuilder::create("gflags", "0.1.0", "Global flags")
@@ -747,6 +775,13 @@ untracked fun testGraphServiceGlobalFlagsPositionalsAndSlotIsolation(): void {
 
 @test
 untracked fun testGraphServiceEmptyArgvDefaultOpCloseMaskingAndEnvPurge(): void {
+  if (
+    ensureFreshPersistentSubprocess(
+      "testGraphServiceEmptyArgvDefaultOpCloseMaskingAndEnvPurge",
+    )
+  ) {
+    return void
+  };
   // 1. Empty argv and global-flags-only argv route to `defaultOperation`.
   defSvc = Skapi.GraphServiceBuilder::create("def", "0.1.0", "Default op test")
     .query("status", "Status", Array[], untracked (_ctx, _p) ~>
@@ -897,6 +932,13 @@ untracked fun testCliOnlyEnforcedInCallOperationAndPrevalidateShortCircuit(): vo
 
 @test
 untracked fun testOpenRuntimeCreatesMissingStateDbParentDirs(): void {
+  if (
+    ensureFreshPersistentSubprocess(
+      "testOpenRuntimeCreatesMissingStateDbParentDirs",
+    )
+  ) {
+    return void
+  };
   nestedDb = `/tmp/skapi-test-heap-${Posix.getpid()}/nested/sub/state.db`;
   svc = Skapi.GraphServiceBuilder::create(
     "nested_db_test",
@@ -1226,6 +1268,13 @@ untracked fun testServerSecurityAndProtocolGuards(): void {
 
 @test
 untracked fun testGraphServiceAutoRefreshesFsAndFsBytesSources(): void {
+  if (
+    ensureFreshPersistentSubprocess(
+      "testGraphServiceAutoRefreshesFsAndFsBytesSources",
+    )
+  ) {
+    return void
+  };
   tmpDir = `/tmp/sk-graph-fs-auto-${Time.time_ns()}`;
   _ = System.subprocess(Array["mkdir", "-p", tmpDir]);
   txtFile = `${tmpDir}/hello.txt`;
@@ -1243,20 +1292,43 @@ untracked fun testGraphServiceAutoRefreshesFsAndFsBytesSources(): void {
     downstreamOutFeed = SKStore.DirName::create("/gfs/out_feed/");
     sinkOutFile = `${tmpDir}/sink_out.txt`;
 
+    fsTxtDir = SKStore.DirName::create("/gfs/fs_txt/");
+    fsBinDir = SKStore.DirName::create("/gfs/fs_bin/");
+    fsTxtH = Cli.FsHandle(
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        Cli.FsStamp::type,
+        fsTxtDir.sub("mtimes"),
+      ),
+      SKStore.EHandle(
+        SKStore.UnitID::keyType,
+        SKStore.StringFile::type,
+        fsTxtDir.sub("cwd"),
+      ),
+    );
+    fsBinH = Cli.FsHandle(
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        Cli.FsStamp::type,
+        fsBinDir.sub("mtimes"),
+      ),
+      SKStore.EHandle(
+        SKStore.UnitID::keyType,
+        SKStore.StringFile::type,
+        fsBinDir.sub("cwd"),
+      ),
+    );
+
     svc = Skapi.GraphServiceBuilder::create(
       "graph_fs_auto",
       "1.0.0",
-      "multi-stage auto-refreshed FsHandle & FsBytesHandle",
+      "multi-stage auto-refreshed FsHandle text & bytes",
     )
       .stage("reader", (g, _) ~> {
-        fsTxt = Cli.FsHandle::create(
-          g,
-          SKStore.DirName::create("/gfs/fs_txt/"),
-        );
-        fsBin = Cli.FsBytesHandle::create(
-          g,
-          SKStore.DirName::create("/gfs/fs_bin/"),
-        );
+        fsTxt = Cli.FsHandle::create(g, fsTxtDir);
+        fsTxtFiles = fsTxt.mapText(g, fsTxtDir);
+        fsBin = Cli.FsHandle::create(g, fsBinDir);
+        fsBinFiles = fsBin.mapBytes(g, fsBinDir);
         tPaths = g.input(
           SKStore.UnitID::keyType,
           SKStore.StringFile::type,
@@ -1275,9 +1347,21 @@ untracked fun testGraphServiceAutoRefreshesFsAndFsBytesSources(): void {
           SKStore.StringFile::type,
           summaryDir,
           (r, w, k, vals) ~> {
-            t = fsTxt.read(r, vals.first.value).default("");
+            t = r
+              .maybeGet(
+                fsTxtFiles,
+                SKStore.SID(Cli.FsHandle::normalizePath(vals.first.value)),
+              )
+              .map(f -> f.value)
+              .default("");
             bPath = r.maybeGet(bPaths, k).map(f -> f.value).default("");
-            bLen = fsBin.read(r, bPath).map(a -> a.size()).default(-1);
+            bLen = r
+              .maybeGet(
+                fsBinFiles,
+                SKStore.SID(Cli.FsHandle::normalizePath(bPath)),
+              )
+              .map(a -> a.value.size())
+              .default(-1);
             w.set(k, SKStore.StringFile(`${t}:${bLen}`))
           },
         );
@@ -1334,7 +1418,18 @@ untracked fun testGraphServiceAutoRefreshesFsAndFsBytesSources(): void {
         "Run graph without manual fs.refresh",
         Array[],
         untracked (ctx, _) ~> {
-          res = ctx.graph.run{};
+          res = ctx.graph.run{
+            inputs => Map[
+              "reader" => tx ~> {
+                if (tx.keys(fsTxtH.mtimes).isEmpty()) {
+                  _ = fsTxtH.syncPath(tx, txtFile)
+                };
+                if (tx.keys(fsBinH.mtimes).isEmpty()) {
+                  _ = fsBinH.syncPath(tx, binFile)
+                }
+              },
+            ],
+          };
           out = ctx.graph.read("consumer", c ->
             SKStore.EHandle(
               SKStore.UnitID::keyType,
@@ -1393,6 +1488,203 @@ untracked fun testGraphServiceAutoRefreshesFsAndFsBytesSources(): void {
     }
   } finally {
     _ = System.subprocess(Array["rm", "-rf", tmpDir])
+  }
+}
+
+@test
+untracked fun testGraphServiceStageDiagnosticsAndNestedSubErrors(): void {
+  modeDir = SKStore.DirName::create("/gdiag/mode/");
+  outDir = SKStore.DirName::create("/gdiag/out/");
+  outFeed = SKStore.DirName::create("/gdiag/out_feed/");
+  downMount = SKStore.DirName::create("/gdiag/down_mount/");
+  downOut = SKStore.DirName::create("/gdiag/down_out/");
+
+  svc = Skapi.GraphServiceBuilder::create(
+    "graph_diag",
+    "1.0.0",
+    "multi-stage diagnostics with nested sub-errors",
+  )
+    .stage(
+      "check",
+      (g, _) ~> {
+        m = g.input(
+          SKStore.UnitID::keyType,
+          SKStore.StringFile::type,
+          modeDir,
+          Array[(SKStore.UnitID::singleton, SKStore.StringFile("ok"))],
+        );
+        out = g.map(
+          m,
+          SKStore.UnitID::keyType,
+          SKStore.StringFile::type,
+          outDir,
+          (_, w, k, vals) ~> w.set(k, vals.first),
+        );
+        _ = g.feed(out, Some(outFeed))
+      },
+      Array[],
+      Some(ctx ~> {
+        mode = SKStore.EHandle(
+          SKStore.UnitID::keyType,
+          SKStore.StringFile::type,
+          modeDir,
+        )
+          .unsafeMaybeGet(ctx, SKStore.UnitID::singleton)
+          .map(f -> f.value)
+          .default("ok");
+        mode match {
+        | "warn" ->
+          Array[
+            SKStore.Diagnostic{
+              severity => SKStore.DiagWarning(),
+              code => "W001",
+              message => "unused variable",
+            },
+          ]
+        | "nested_err" ->
+          Array[
+            SKStore.Diagnostic{
+              severity => SKStore.DiagWarning(),
+              code => "E100",
+              message => "type mismatch in call",
+              span => Some(
+                SKStore.DiagnosticSpan{file => "a.sk", startLine => 10},
+              ),
+              related => Array[
+                SKStore.Diagnostic{
+                  severity => SKStore.DiagError(),
+                  message => "expected Int, got String",
+                },
+              ],
+            },
+          ]
+        | _ -> Array[]
+        }
+      }),
+    )
+    .stage(
+      "emit",
+      (g, upstreams) ~> {
+        mounted = g.mountFeed(
+          downMount,
+          upstreams["check"],
+          SKStore.FeedHandle(
+            SKStore.UnitID::keyType,
+            SKStore.StringFile::type,
+            outFeed,
+          ),
+        );
+        _ = g.map(
+          mounted,
+          SKStore.UnitID::keyType,
+          SKStore.StringFile::type,
+          downOut,
+          (_, w, k, vals) ~>
+            w.set(k, SKStore.StringFile(`emitted:${vals.first.value}`))
+          ,
+        )
+      },
+      Array[
+        SKStore.StageFeedMount{
+          upstreamStage => "check",
+          sourceFeed => outFeed,
+          mountName => downMount,
+        },
+      ],
+    )
+    .mutation(
+      "run",
+      "Run pipeline",
+      Array[Skapi.ParamSpec{name => "mode", kind => Skapi.PString()}],
+      untracked (ctx, params) ~> {
+        mode = params.getString("mode");
+        inputs = Map<String, mutable SKStore.TxContext ~> void>[
+          "check" => tx ~>
+            tx.set(
+              SKStore.EHandle(
+                SKStore.UnitID::keyType,
+                SKStore.StringFile::type,
+                modeDir,
+              ),
+              SKStore.UnitID::singleton,
+              SKStore.StringFile(mode),
+            ),
+        ];
+        try {
+          res = ctx.graph.run{inputs};
+          out = ctx.graph.read("emit", c ->
+            SKStore.EHandle(
+              SKStore.UnitID::keyType,
+              SKStore.StringFile::type,
+              downOut,
+            ).unsafeGet(c, SKStore.UnitID::singleton).value
+          );
+          Success(
+            JSON.Object[
+              "status" => JSON.String("ok"),
+              "out" => JSON.String(out),
+              "warnCount" => JSON.IntNumber(
+                res.stage("check").diagnostics.size(),
+              ),
+            ],
+          )
+        } catch {
+        | exn @ SKStore.DiagnosticsException _ ->
+          Success(
+            JSON.Object[
+              "status" => JSON.String("error"),
+              "stage" => JSON.String(exn.stageId),
+              "msg" => JSON.String(exn.getMessage()),
+              "count" => JSON.IntNumber(exn.diagnostics.size()),
+            ],
+          )
+        }
+      },
+    )
+    .build();
+
+  rt = svc.openRuntime{};
+  try {
+    // 1. Warning-only diagnostics do NOT block downstream stage.
+    rWarn = rt
+      .callOperation("run", Skapi.Params(Map["mode" => JSON.String("warn")]))
+      .fromSuccess()
+      .expectObject();
+    T.expectEq(rWarn["status"].expectString(), "ok");
+    T.expectEq(rWarn["out"].expectString(), "emitted:warn");
+    T.expectEq(rWarn["warnCount"].expectInt(), 1);
+
+    // 2. Nested sub-error inside children throws DiagnosticsException and
+    //    short-circuits downstream stage `emit`.
+    rErr = rt
+      .callOperation(
+        "run",
+        Skapi.Params(Map["mode" => JSON.String("nested_err")]),
+      )
+      .fromSuccess()
+      .expectObject();
+    T.expectEq(rErr["status"].expectString(), "error");
+    T.expectEq(rErr["stage"].expectString(), "check");
+    T.expectEq(rErr["count"].expectInt(), 1);
+    T.expectTrue(
+      rErr["msg"]
+        .expectString()
+        .contains("warning[E100]: type mismatch in call"),
+    );
+    T.expectTrue(
+      rErr["msg"].expectString().contains("expected Int, got String"),
+    );
+
+    // 3. Fixing input clears diagnostics and downstream runs cleanly.
+    rOk = rt
+      .callOperation("run", Skapi.Params(Map["mode" => JSON.String("ok")]))
+      .fromSuccess()
+      .expectObject();
+    T.expectEq(rOk["status"].expectString(), "ok");
+    T.expectEq(rOk["out"].expectString(), "emitted:ok");
+    T.expectEq(rOk["warnCount"].expectInt(), 0)
+  } finally {
+    rt.close()
   }
 }
 

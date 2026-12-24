@@ -101,6 +101,7 @@ mutable class GraphServiceBuilder private (
         readonly Map<String, SKStore.Context>,
       ) ~> void,
       Array<SKStore.StageMountDep>,
+      ?(readonly SKStore.Context ~> Array<SKStore.Diagnostic>),
     ),
   > = mutable Vector[],
   private envAllowlistVec: mutable Vector<String> = mutable Vector[],
@@ -143,8 +144,11 @@ mutable class GraphServiceBuilder private (
       readonly Map<String, SKStore.Context>,
     ) ~> void,
     deps: Array<SKStore.StageMountDep> = Array[],
+    diagnostics: ?(readonly SKStore.Context ~> Array<
+      SKStore.Diagnostic,
+    >) = None(),
   ): mutable this {
-    this.stages.push((id, build, deps));
+    this.stages.push((id, build, deps, diagnostics));
     this
   }
 
@@ -241,7 +245,7 @@ mutable class GraphServiceBuilder private (
 
   readonly fun build(): ReactiveGraphService {
     seenStages = mutable UnorderedSet<String>[];
-    for ((stageId, _, _) in this.stages) {
+    for ((stageId, _, _, _) in this.stages) {
       invariant(
         stageId != kGraphEnvStageId,
         `Stage ID '${stageId}' is reserved by GraphService`,
@@ -408,6 +412,7 @@ class ReactiveGraphService{
         readonly Map<String, SKStore.Context>,
       ) ~> void,
       Array<SKStore.StageMountDep>,
+      ?(readonly SKStore.Context ~> Array<SKStore.Diagnostic>),
     ),
   >,
   envAllowlist: Array<String>,
@@ -592,8 +597,13 @@ class ReactiveGraphService{
         },
         deps => Array[],
       };
-      for ((stageId, buildFn, deps) in this.stages) {
-        graph.addStageFun{id => stageId, build => buildFn, deps}
+      for ((stageId, buildFn, deps, diagsOpt) in this.stages) {
+        graph.addStageFun{
+          id => stageId,
+          build => buildFn,
+          deps,
+          diagnostics => diagsOpt,
+        }
       };
       for (sink in this.sinks) {
         graph.addSink(sink)
