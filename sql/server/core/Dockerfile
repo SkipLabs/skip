@@ -1,23 +1,14 @@
-FROM eclipse-temurin:21
+FROM skiplabs/skiplang:0.41.1
 
-# Copy Gradle wrapper and build configs first (changes rarely)
-COPY sql/server/gradlew sql/server/gradle.properties /skdb/sql/server/
-COPY sql/server/gradle/ /skdb/sql/server/gradle/
-COPY sql/server/build.gradle.kts sql/server/settings.gradle.kts /skdb/sql/server/
-COPY sql/server/core/build.gradle.kts /skdb/sql/server/core/
-COPY sql/server/dev/build.gradle.kts /skdb/sql/server/dev/
-COPY sql/server/pg/build.gradle.kts /skdb/sql/server/pg/
+WORKDIR /work
+COPY skiplang/prelude /work/skiplang/prelude
+COPY skiplang/sknet /work/skiplang/sknet
+COPY sql/server-sk /work/sql/server-sk
 
-WORKDIR /skdb/sql/server/core
+WORKDIR /work/sql/server-sk
+RUN skargo build --release --bin skdb-server
 
-# Download dependencies (cached unless build.gradle.kts changes)
-RUN --mount=type=cache,target=/root/.gradle,sharing=locked \
-    ../gradlew dependencies --no-daemon --console plain
+USER ubuntu
 
-# Copy only core Kotlin sources so edits to deploy/, dev/, pg/, test/, or
-# Dockerfiles do not invalidate the Gradle build.
-COPY sql/server/core/src/ /skdb/sql/server/core/src/
-
-# Build
-RUN --mount=type=cache,target=/root/.gradle,sharing=locked \
-    ../gradlew build --no-daemon --console plain
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD test -x /work/sql/server-sk/target/host/release/skdb-server || exit 1

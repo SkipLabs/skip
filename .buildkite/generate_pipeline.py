@@ -990,14 +990,14 @@ def _cache_parts(
     if cache_name == "skdb-server":
         return (
             [
-                '_skdb_srv_key="skdb-server-v1-$(bin/ci_skdb_server_cache.sh key)"'
+                '_skdb_srv_key="skdb-server-v2-$(bin/ci_skdb_server_cache.sh key)"'
             ],
             [
                 'bin/ci_bk_cache.sh restore "$_skdb_srv_key" .',
             ],
             [
                 'bin/ci_bk_cache.sh save "$_skdb_srv_key" '
-                "sql/server/dev/build/libs/dev.jar",
+                "sql/server-sk/target/host/release/skdb-server",
             ],
         )
     if cache_name == "playwright":

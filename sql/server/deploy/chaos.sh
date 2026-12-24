@@ -4,20 +4,30 @@
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 
-
-if [ -d ~/.sdkman ]
-then
-    SDKMAN=$(realpath ~/.sdkman)
+if [ -n "${SKDB_SERVER:-}" ]; then
+    if [ ! -x "$SKDB_SERVER" ]; then
+        echo "SKDB_SERVER is not executable: $SKDB_SERVER" >&2
+        exit 1
+    fi
 else
-    SDKMAN=/root/.sdkman
+    for candidate in \
+        "$SCRIPT_DIR/../../ts/tests/build/skdb-server" \
+        "$SCRIPT_DIR/../../server-sk/target/host/release/skdb-server" \
+        "$SCRIPT_DIR/../../server-sk/target/host/dev/skdb-server"
+    do
+        if [ -x "$candidate" ]; then
+            SKDB_SERVER="$candidate"
+            break
+        fi
+    done
+    if [ -z "${SKDB_SERVER:-}" ]; then
+        SKDB_SERVER=$(command -v skdb-server || true)
+    fi
 fi
-
-# shellcheck disable=SC1091 # Not following sourced file
-if [ -f "$SDKMAN/bin/sdkman-init.sh" ]; then
-    source "$SDKMAN/bin/sdkman-init.sh"
+if [ -z "${SKDB_SERVER:-}" ] || [ ! -x "$SKDB_SERVER" ]; then
+    echo "skdb-server binary not found (run 'make -C sql build-server' or set SKDB_SERVER)" >&2
+    exit 1
 fi
-
-cd "$SCRIPT_DIR/../dev" || exit
 
 ################################################################################
 # start server in background
@@ -28,17 +38,16 @@ PAUSED_PROCS_FILE=/tmp/chaos_paused_pids
 rm -f $PAUSED_PROCS_FILE
 SERVER_LOG=/tmp/server.log
 
-if [ -f ~/.skdb/config.prop ];then
+SERVER_ARGS=(--mode forked)
+if [ -f ~/.skdb/config.prop ]; then
     file=$(realpath ~/.skdb/config.prop)
-    SERVER_ARGS="--args=\"--config $file\""
-else
-    SERVER_ARGS=
+    SERVER_ARGS+=(--config "$file")
 fi
 
 function start_server {
-    gradle --console plain run "$SERVER_ARGS" > $SERVER_LOG 2>&1 &
+    "$SKDB_SERVER" "${SERVER_ARGS[@]}" > "$SERVER_LOG" 2>&1 &
     pid=$!
-    echo $pid > "$SERVER_PID_FILE"
+    echo "$pid" > "$SERVER_PID_FILE"
     echo "started server: $pid"
 }
 

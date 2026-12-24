@@ -11,14 +11,13 @@ SKARGO_ONE_SHOT?=
 skargo_one_shot=$(if $(filter 1,$(SKARGO_ONE_SHOT)),$$(skargo build --help 2>&1 | grep -q -- --one-shot && echo --one-shot))
 skargo_profile_flag=$(if $(filter release,$(SKARGO_PROFILE)),--release)
 
-GRADLE_FLAGS?=--console plain $(if $(CI),--no-daemon)
-
 SCRIPT_DIR=$(shell dirname $(shell realpath $(firstword $(MAKEFILE_LIST))))
 SKDB_CMD=$(SCRIPT_DIR)/target/host/$(SKARGO_PROFILE)/skdb
 SKDB_SRCS=$(wildcard $(SCRIPT_DIR)/src/*) $(shell find $(SCRIPT_DIR)/../skiplang/prelude/src -name '*.sk') $(wildcard $(SCRIPT_DIR)/../skiplang/skdate/src/*) $(wildcard $(SCRIPT_DIR)/../skiplang/skjson/src/*) $(wildcard $(SCRIPT_DIR)/../skiplang/sqlparser/src/*)
 TEST_BUILD_DIR=$(SCRIPT_DIR)/ts/tests/build
 SKDB_DATABASES=$(TEST_BUILD_DIR)/dbs
-SERVER_JAR=$(TEST_BUILD_DIR)/server.jar
+SERVER_BIN=$(TEST_BUILD_DIR)/skdb-server
+SERVER_SRC_BIN=$(SCRIPT_DIR)/server-sk/target/host/$(SKARGO_PROFILE)/skdb-server
 SKDB_CONF=$(TEST_BUILD_DIR)/skdb.conf
 
 .PHONY: check-src
@@ -74,19 +73,13 @@ $(SKDB_CONF):
 
 .PHONY: build-server
 build-server: $(SKDB_CONF)
-	@if [ -n "$$SKIP_NATIVE_BUILDS_IF_PRESENT" ] && [ -f server/dev/build/libs/dev.jar ]; then \
-		echo "server/dev/build/libs/dev.jar present; skipping gradle build (SKIP_NATIVE_BUILDS_IF_PRESENT)"; \
+	@if [ -n "$$SKIP_NATIVE_BUILDS_IF_PRESENT" ] && [ -x "$(SERVER_SRC_BIN)" ]; then \
+		echo "$(SERVER_SRC_BIN) present; skipping skdb-server build (SKIP_NATIVE_BUILDS_IF_PRESENT)"; \
 	else \
-		command -v java >/dev/null 2>&1 || { \
-			echo "error: java (JDK 21+) is required on PATH to build/run the SKDB dev server" >&2; \
-			exit 1; \
-		}; \
-		gradle_cmd=$$(command -v gradle || echo "./gradlew"); \
-		cd server && \
-			("$$gradle_cmd" $(GRADLE_FLAGS) :dev:jar > $(SKDB_DATABASES)/build_server.log 2>&1 || \
-			{ cat $(SKDB_DATABASES)/build_server.log >&2; exit 1; }); \
+		cd $(SCRIPT_DIR)/server-sk && \
+			skargo build $(skargo_one_shot) --jobs $(SKARGO_JOBS) $(skargo_profile_flag) --bin skdb-server; \
 	fi
-	cp server/dev/build/libs/dev.jar $(SERVER_JAR)
+	cp "$(SERVER_SRC_BIN)" "$(SERVER_BIN)"
 
 .PHONY: run-test
 run-test:

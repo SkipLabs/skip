@@ -9,4 +9,4 @@
 # is a cold start
 mkdir -p /var/db || exit 1
 
-java -jar /skdb/build/server.jar "$@"
+exec /skdb/build/skdb-server --enable-dev-endpoints "$@"

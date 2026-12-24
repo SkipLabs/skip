@@ -131,17 +131,21 @@ target "skdb" {
   }
 }
 
-# Standalone Gradle build — not published, local/prod only
+# Standalone pure-Skip server build — not published, local/prod only
 target "server-core" {
   dockerfile = "sql/server/core/Dockerfile"
   tags       = ["skiplabs/server-core:latest"]
+  contexts   = { "skiplabs/skiplang:0.41.1" = "target:skiplang" }
 }
 
-# Multi-stage: copies artifacts from skdb-builder + builds Gradle jar
+# Multi-stage: copies artifacts from skdb-builder + builds pure-Skip skdb-server
 target "skdb-dev-server" {
   dockerfile = "sql/server/dev/Dockerfile"
   tags       = ["skiplabs/skdb-dev-server:latest"]
-  contexts   = { "skiplabs/skdb" = "target:skdb-builder" }
+  contexts = {
+    "skiplabs/skdb:0.10.0"     = "target:skdb-builder"
+    "skiplabs/skiplang:0.41.1" = "target:skiplang"
+  }
 }
 
 # Native shared library for Skip runtime (opt-in, not in any group)
