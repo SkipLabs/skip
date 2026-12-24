@@ -1016,6 +1016,32 @@ if [ "$has_wasm" -eq 1 ]; then
   add_task "wasm: eh" run_wasm_eh
 fi
 
+if [ "${1:-}" = "--list" ]; then
+  for name in "${TASK_NAMES[@]}"; do
+    printf '%s\n' "$name"
+  done
+  exit 0
+fi
+
+if [ "${1:-}" = "--task" ]; then
+  want="${2:-}"
+  for i in "${!TASK_NAMES[@]}"; do
+    if [ "${TASK_NAMES[$i]}" = "$want" ]; then
+      task_dir="$runtime_test_dir/t_single"
+      mkdir -p "$task_dir"
+      if [ -n "${TASK_ARGS[$i]}" ]; then
+        # shellcheck disable=SC2086
+        "${TASK_FUNCS[$i]}" "$task_dir" ${TASK_ARGS[$i]}
+      else
+        "${TASK_FUNCS[$i]}" "$task_dir"
+      fi
+      exit 0
+    fi
+  done
+  echo "run.sh: unknown task '$want'" >&2
+  exit 2
+fi
+
 mkdir -p "$runtime_test_dir/logs"
 active=()
 

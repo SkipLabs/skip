@@ -1,0 +1,289 @@
+module alias T = SKTest;
+module alias H = SkcIntHelpers;
+
+module SkcReactiveCodegenTests;
+
+private fun locateSkcDir(): String {
+  Environ.varOpt("SKC_DIR") match {
+  | Some(p) if (!p.isEmpty()) -> p
+  | _ ->
+    stage1Dir = Path.join(H.compilerDir(), "stage1/target/host/release");
+    if (
+      FileSystem.exists(Path.join(stage1Dir, "skc")) &&
+      FileSystem.exists(Path.join(stage1Dir, "deps"))
+    ) {
+      stage1Dir
+    } else {
+      Path.join(H.compilerDir(), "target/host/release")
+    }
+  }
+}
+
+private fun runCodegenCase(caseName: String): void {
+  script = H.testFixturePath("reactive/codegen/run.sh");
+  _ = FileSystem.readTextFile(script);
+  if (caseName.startsWith("fixture:")) {
+    fx = caseName.stripPrefix("fixture:");
+    skIn = H.testFixturePath(`reactive/codegen/${fx}.sk.in`);
+    if (FileSystem.exists(skIn)) _ = FileSystem.readTextFile(skIn);
+    exp = H.testFixturePath(`reactive/codegen/${fx}.expected`);
+    if (FileSystem.exists(exp)) _ = FileSystem.readTextFile(exp)
+  };
+  H.withTempDir(`codegen-${caseName.replace(":", "-")}`, outDir -> {
+    (ok, out, err) = H.runCmd(
+      Array["bash", script, locateSkcDir(), outDir],
+      Some(H.compilerDir()),
+      Map["REACTIVE_TESTS" => caseName],
+    );
+    T.expectTrue(
+      ok,
+      `codegen ${caseName} failed:\nstdout:\n${out}\nstderr:\n${err}`,
+    )
+  })
+}
+
+private fun locateStdSklib(): String {
+  s1 = Path.join(H.compilerDir(), "stage1/lib/libstd.sklib");
+  if (FileSystem.exists(s1)) s1 else {
+    Path.join(H.compilerDir(), "stage0/lib/libstd.sklib")
+  }
+}
+
+private fun runHotReloadScenario(scenario: String): void {
+  script = H.testFixturePath("reactive/codegen/test-hot-reload.sh");
+  _ = FileSystem.readTextFile(script);
+  (ok, out, err) = H.runCmd(
+    Array["bash", script, "--scenario", scenario],
+    Some(H.compilerDir()),
+    Map["SKC" => H.locateSkcBin(), "STD_SKLIB" => locateStdSklib()],
+  );
+  T.expectTrue(
+    ok,
+    `test-hot-reload ${scenario} failed:\nstdout:\n${out}\nstderr:\n${err}`,
+  )
+}
+
+@test
+fun test_codegen_fixture_arith(): void {
+  runCodegenCase("fixture:arith")
+}
+
+@test
+fun test_codegen_fixture_cse(): void {
+  runCodegenCase("fixture:cse")
+}
+
+@test
+fun test_codegen_fixture_debug_generator(): void {
+  runCodegenCase("fixture:debug_generator")
+}
+
+@test
+fun test_codegen_fixture_debug_locals(): void {
+  runCodegenCase("fixture:debug_locals")
+}
+
+@test
+fun test_codegen_fixture_debug_params(): void {
+  runCodegenCase("fixture:debug_params")
+}
+
+@test
+fun test_codegen_fixture_debug_scopes(): void {
+  runCodegenCase("fixture:debug_scopes")
+}
+
+@test
+fun test_codegen_fixture_devirt(): void {
+  runCodegenCase("fixture:devirt")
+}
+
+@test
+fun test_codegen_fixture_effects(): void {
+  runCodegenCase("fixture:effects")
+}
+
+@test
+fun test_codegen_fixture_escape(): void {
+  runCodegenCase("fixture:escape")
+}
+
+@test
+fun test_codegen_fixture_eta_reduction(): void {
+  runCodegenCase("fixture:eta_reduction")
+}
+
+@test
+fun test_codegen_fixture_features(): void {
+  runCodegenCase("fixture:features")
+}
+
+@test
+fun test_codegen_fixture_gc(): void {
+  runCodegenCase("fixture:gc")
+}
+
+@test
+fun test_codegen_fixture_generators(): void {
+  runCodegenCase("fixture:generators")
+}
+
+@test
+fun test_codegen_fixture_identity(): void {
+  runCodegenCase("fixture:identity")
+}
+
+@test
+fun test_codegen_fixture_inline(): void {
+  runCodegenCase("fixture:inline")
+}
+
+@test
+fun test_codegen_fixture_inspect(): void {
+  runCodegenCase("fixture:inspect")
+}
+
+@test
+fun test_codegen_fixture_int128(): void {
+  runCodegenCase("fixture:int128")
+}
+
+@test
+fun test_codegen_fixture_intrinsics(): void {
+  runCodegenCase("fixture:intrinsics")
+}
+
+@test
+fun test_codegen_fixture_min(): void {
+  runCodegenCase("fixture:min")
+}
+
+@test
+fun test_codegen_fixture_review_regressions(): void {
+  runCodegenCase("fixture:review_regressions")
+}
+
+@test
+fun test_codegen_fixture_tailcall(): void {
+  runCodegenCase("fixture:tailcall")
+}
+
+@test
+fun test_codegen_fixture_vtable_finals(): void {
+  runCodegenCase("fixture:vtable_finals")
+}
+
+@test
+fun test_codegen_cli_debug_info(): void {
+  runCodegenCase("cli:debug-info")
+}
+
+@test
+fun test_codegen_cli_no_link(): void {
+  runCodegenCase("cli:no-link")
+}
+
+@test
+fun test_codegen_cli_emit_sklib(): void {
+  runCodegenCase("cli:emit-sklib")
+}
+
+@test
+fun test_codegen_cli_emit_cdylib(): void {
+  runCodegenCase("cli:emit-cdylib")
+}
+
+@test
+fun test_codegen_cli_frontend_error(): void {
+  runCodegenCase("cli:frontend-error")
+}
+
+@test
+fun test_codegen_cli_batch(): void {
+  runCodegenCase("cli:batch")
+}
+
+@test
+fun test_codegen_cli_emit_llvm_ir(): void {
+  runCodegenCase("cli:emit-llvm-ir")
+}
+
+@test
+fun test_codegen_cli_disasm_function(): void {
+  runCodegenCase("cli:disasm-function")
+}
+
+@test
+fun test_codegen_cli_asan_rejected(): void {
+  runCodegenCase("cli:asan-rejected")
+}
+
+@test
+fun test_codegen_cli_incremental_closure_capture(): void {
+  runCodegenCase("cli:incremental-closure-capture")
+}
+
+@test
+fun test_codegen_cli_debug_special_path(): void {
+  runCodegenCase("cli:debug-special-path")
+}
+
+@test
+fun test_codegen_cli_verify(): void {
+  runCodegenCase("cli:verify")
+}
+
+@test
+fun test_codegen_cli_disasm_all_generic(): void {
+  runCodegenCase("cli:disasm-all-generic")
+}
+
+@test
+fun test_codegen_cli_stop_after_specialization(): void {
+  runCodegenCase("cli:stop-after-specialization")
+}
+
+@test
+fun test_codegen_cli_gc_region_scope(): void {
+  runCodegenCase("cli:gc-region-scope")
+}
+
+@test
+fun test_hot_reload_core(): void {
+  runHotReloadScenario("core")
+}
+
+@test
+fun test_hot_reload_adv_o0(): void {
+  runHotReloadScenario("adv-o0")
+}
+
+@test
+fun test_hot_reload_adv_o2(): void {
+  runHotReloadScenario("adv-o2")
+}
+
+@test
+fun test_codegen_wasm(): void {
+  wasmSysroot = Path.join(
+    Path.dirname(H.compilerDir()),
+    "prelude/target/wasm32-unknown-unknown/dev/deps",
+  );
+  if (!FileSystem.exists(wasmSysroot)) return void;
+  script = H.testFixturePath("reactive/codegen/run-wasm.sh");
+  _ = FileSystem.readTextFile(script);
+  H.withTempDir("codegen-wasm", outDir -> {
+    (ok, out, err) = H.runCmd(
+      Array["bash", script],
+      Some(H.compilerDir()),
+      Map[
+        "SKC" => H.locateSkcBin(),
+        "WASM_SYSROOT" => wasmSysroot,
+        "OUT_DIR" => outDir,
+      ],
+    );
+    T.expectTrue(ok, `run-wasm.sh failed:\nstdout:\n${out}\nstderr:\n${err}`)
+  })
+}
+
+module end;

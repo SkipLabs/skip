@@ -1,0 +1,212 @@
+module alias T = SKTest;
+module alias H = SkcIntHelpers;
+
+module SkcDwarfTests;
+
+private fun runDwarfCase(
+  caseName: String,
+  optLevel: Int,
+  vars: Array<String>,
+  expectGdbOk: Bool = true,
+): void {
+  llvmDir = H.locateLlvmBinDir();
+  llc = Path.join(llvmDir, "llc");
+  dwarfdump = Path.join(llvmDir, "llvm-dwarfdump");
+  clang = Path.join(llvmDir, "clang");
+  if (
+    !FileSystem.exists(llc) ||
+    !FileSystem.exists(dwarfdump) ||
+    !FileSystem.exists(clang)
+  ) {
+    return void
+  };
+
+  dwarfDir = H.testFixturePath("reactive/dwarf");
+  llPath = Path.join(dwarfDir, `${caseName}.ll`);
+  harnessPath = Path.join(dwarfDir, "harness.c");
+  // Read fixture inputs explicitly so dynamic file-dep tracking records them.
+  _ = FileSystem.readTextFile(llPath);
+  _ = FileSystem.readTextFile(harnessPath);
+
+  H.withTempDir(`dwarf-${caseName}-O${optLevel}`, outDir -> {
+    FileSystem.writeTextFile(Path.join(outDir, "t.sk"), "");
+    harnessObj = Path.join(outDir, "harness.o");
+    (okH, _, errH) = H.runCmd(
+      Array[clang, "-g", "-O0", "-c", harnessPath, "-o", harnessObj],
+      Some(outDir),
+    );
+    T.expectTrue(okH, `clang harness failed: ${errH}`);
+
+    (okT, tripleOut, errT) = H.runCmd(Array[clang, "-dumpmachine"]);
+    T.expectTrue(okT, `clang -dumpmachine failed: ${errT}`);
+    triple = tripleOut.trim();
+
+    objPath = Path.join(outDir, `${caseName}_O${optLevel}.o`);
+    binPath = Path.join(outDir, `${caseName}_O${optLevel}`);
+    (okL, _, errL) = H.runCmd(
+      Array[
+        llc,
+        `-mtriple=${triple}`,
+        `-O${optLevel}`,
+        "-filetype=obj",
+        llPath,
+        "-o",
+        objPath,
+      ],
+      Some(outDir),
+    );
+    T.expectTrue(okL, `llc failed for ${caseName} -O${optLevel}: ${errL}`);
+
+    (okV, outV, errV) = H.runCmd(
+      Array[dwarfdump, "--verify", objPath],
+      Some(outDir),
+    );
+    T.expectTrue(
+      okV,
+      `llvm-dwarfdump --verify failed for ${caseName} -O${optLevel}:\n${outV}\n${errV}`,
+    );
+
+    (okLink, _, errLink) = H.runCmd(
+      Array[clang, harnessObj, objPath, "-o", binPath],
+      Some(outDir),
+    );
+    T.expectTrue(
+      okLink,
+      `clang link failed for ${caseName} -O${optLevel}: ${errLink}`,
+    );
+
+    // If gdb is installed and this is a valid (non-forbidden) prototype,
+    // verify gdb evaluates the variables cleanly.
+    if (expectGdbOk && system("command -v gdb >/dev/null 2>&1") == 0) {
+      gdbArgs = mutable Vector<String>[
+        "gdb",
+        "-batch",
+        "-ex",
+        "b f",
+        "-ex",
+        "run",
+      ];
+      for (v in vars) {
+        gdbArgs.push("-ex");
+        gdbArgs.push(`p ${v}`)
+      };
+      gdbArgs.push(binPath);
+      (okG, outG, errG) = H.runCmd(gdbArgs.toArray(), Some(outDir));
+      T.expectTrue(
+        okG,
+        `gdb failed for ${caseName} -O${optLevel}:\n${outG}\n${errG}`,
+      )
+    }
+  })
+}
+
+@test
+fun test_dwarf_valid_array_object_O0(): void {
+  runDwarfCase(
+    "valid_array_object",
+    0,
+    Array["*arr", "arrh->length", "*obj", "obj->x+1"],
+  )
+}
+
+@test
+fun test_dwarf_valid_array_object_O2(): void {
+  // Without fake_use, -O2 optimizes out arrh/obj; valid_array_object_fake_use_O2
+  // exercises full gdb inspection at -O2.
+  runDwarfCase(
+    "valid_array_object",
+    2,
+    Array["*arr", "arrh->length", "*obj", "obj->x+1"],
+    false,
+  )
+}
+
+@test
+fun test_dwarf_valid_array_object_fake_use_O0(): void {
+  runDwarfCase(
+    "valid_array_object_fake_use",
+    0,
+    Array["*arr", "arrh->length", "*obj", "obj->x+1"],
+  )
+}
+
+@test
+fun test_dwarf_valid_array_object_fake_use_O2(): void {
+  runDwarfCase(
+    "valid_array_object_fake_use",
+    2,
+    Array["*arr", "arrh->length", "*obj", "obj->x+1"],
+  )
+}
+
+@test
+fun test_dwarf_valid_fragments_only_O0(): void {
+  runDwarfCase("valid_fragments_only", 0, Array["p"])
+}
+
+@test
+fun test_dwarf_valid_fragments_only_O2(): void {
+  runDwarfCase("valid_fragments_only", 2, Array["p"])
+}
+
+@test
+fun test_dwarf_valid_fragments_string_object_O0(): void {
+  runDwarfCase("valid_fragments_string_object", 0, Array["p", "s", "*obj"])
+}
+
+@test
+fun test_dwarf_valid_fragments_string_object_O2(): void {
+  runDwarfCase("valid_fragments_string_object", 2, Array["p", "s", "*obj"])
+}
+
+@test
+fun test_dwarf_forbidden_dynamic_count_in_memory_O0(): void {
+  runDwarfCase("forbidden_dynamic_count_in_memory", 0, Array["arr", "s"], false)
+}
+
+@test
+fun test_dwarf_forbidden_dynamic_count_in_memory_O2(): void {
+  runDwarfCase("forbidden_dynamic_count_in_memory", 2, Array["arr", "s"], false)
+}
+
+@test
+fun test_dwarf_forbidden_dynamic_count_in_register_O0(): void {
+  runDwarfCase(
+    "forbidden_dynamic_count_in_register",
+    0,
+    Array["arr", "p", "s", "*obj"],
+    false,
+  )
+}
+
+@test
+fun test_dwarf_forbidden_dynamic_count_in_register_O2(): void {
+  runDwarfCase(
+    "forbidden_dynamic_count_in_register",
+    2,
+    Array["arr", "p", "s", "*obj"],
+    false,
+  )
+}
+
+@test
+fun test_dwarf_forbidden_string_type_and_dynamic_count_O0(): void {
+  runDwarfCase(
+    "forbidden_string_type_and_dynamic_count",
+    0,
+    Array["arr", "p", "s", "*obj"],
+    false,
+  )
+}
+
+@test
+fun test_dwarf_forbidden_string_type_and_dynamic_count_O2(): void {
+  runDwarfCase(
+    "forbidden_string_type_and_dynamic_count",
+    2,
+    Array["arr", "p", "s", "*obj"],
+    false,
+  )
+}
+
+module end;
