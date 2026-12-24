@@ -314,6 +314,64 @@ fun parseSkpmToml(content: String): Result<WorkspaceConfig, String> {
     | Success _ -> void
     };
 
+    foreignDeps = mutable Vector<ForeignDepRule>[];
+    tbl.rawMap().maybeGet("foreign-deps") match {
+    | None() -> void
+    | Some(TOML.Array(arr)) ->
+      for (v in arr) {
+        rt = v match {
+        | t @ TOML.Table _ -> t
+        | _ -> return Failure("[[foreign-deps]] entries must be TOML tables")
+        };
+        targetStr = rt.rawMap().maybeGet("target") match {
+        | Some(TOML.String(s)) -> s
+        | _ -> return Failure("[[foreign-deps]] entry missing string 'target'")
+        };
+        (tEco, tName) = parseForeignTarget(targetStr)?;
+        scopeGlob = rt.rawMap().maybeGet("scope") match {
+        | None() -> "**"
+        | Some(TOML.String(s)) -> s
+        | _ -> return Failure("[[foreign-deps]] 'scope' must be a string")
+        };
+        artifactKind = rt.rawMap().maybeGet("artifact") match {
+        | None() -> "cdylib"
+        | Some(TOML.String(s)) -> s
+        | _ -> return Failure("[[foreign-deps]] 'artifact' must be a string")
+        };
+        linkAs = rt.rawMap().maybeGet("link-as") match {
+        | None() -> ""
+        | Some(TOML.String(s)) -> s
+        | _ -> return Failure("[[foreign-deps]] 'link-as' must be a string")
+        };
+        envMap = mutable Map<String, String>[];
+        rt.rawMap().maybeGet("inject-env") match {
+        | None() -> void
+        | Some(et @ TOML.Table _) ->
+          for (ek => ev in et.rawMap()) {
+            ev match {
+            | TOML.String(s) -> envMap.set(ek, s)
+            | _ ->
+              return Failure(
+                `[[foreign-deps]] inject-env.${ek} must be a string`,
+              )
+            }
+          }
+        | _ -> return Failure("[[foreign-deps]] 'inject-env' must be a table")
+        };
+        foreignDeps.push(
+          ForeignDepRule{
+            scopeGlob,
+            targetEcosystem => tEco,
+            targetName => tName,
+            artifactKind,
+            linkAs,
+            injectEnv => envMap.chill(),
+          },
+        )
+      }
+    | _ -> return Failure("'foreign-deps' must be an array of tables")
+    };
+
     Success(
       WorkspaceConfig{
         members => finalMembers,
@@ -328,6 +386,7 @@ fun parseSkpmToml(content: String): Result<WorkspaceConfig, String> {
           denyPostinstallByDefault,
           allowPostinstall => allowPostinstall.toArray().sorted(),
           workspaceOverrideGlobs => finalWsOvGlobs,
+          foreignDeps => foreignDeps.toArray(),
         },
       },
     )
