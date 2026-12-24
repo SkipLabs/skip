@@ -7,14 +7,43 @@ private fun locateSkcDir(): String {
   Environ.varOpt("SKC_DIR") match {
   | Some(p) if (!p.isEmpty()) -> p
   | _ ->
-    stage1Dir = Path.join(H.compilerDir(), "stage1/target/host/release");
+    stage1TargetDir = Path.join(H.compilerDir(), "stage1/target/host/release");
     if (
-      FileSystem.exists(Path.join(stage1Dir, "skc")) &&
-      FileSystem.exists(Path.join(stage1Dir, "deps"))
+      FileSystem.exists(Path.join(stage1TargetDir, "skc")) &&
+      FileSystem.exists(Path.join(stage1TargetDir, "deps"))
     ) {
-      stage1Dir
+      stage1TargetDir
     } else {
-      Path.join(H.compilerDir(), "target/host/release")
+      targetDir = Path.join(H.compilerDir(), "target/host/release");
+      if (
+        FileSystem.exists(Path.join(targetDir, "skc")) &&
+        FileSystem.exists(Path.join(targetDir, "deps"))
+      ) {
+        targetDir
+      } else {
+        stage1Prefix = Path.join(H.compilerDir(), "stage1");
+        if (
+          FileSystem.exists(Path.join(stage1Prefix, "bin/skc")) &&
+          FileSystem.exists(Path.join(stage1Prefix, "lib"))
+        ) {
+          stage1Prefix
+        } else {
+          skcBin = H.locateSkcBin();
+          if (Path.isAbsolute(skcBin)) {
+            Path.dirname(Path.dirname(skcBin))
+          } else {
+            (ok, out, _) = H.runCmd(
+              Array["bash", "-c", "command -v skc || true"],
+            );
+            resolved = out.trim();
+            if (ok && !resolved.isEmpty()) {
+              Path.dirname(Path.dirname(resolved))
+            } else {
+              targetDir
+            }
+          }
+        }
+      }
     }
   }
 }
