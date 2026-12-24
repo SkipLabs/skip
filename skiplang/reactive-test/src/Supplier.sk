@@ -1,0 +1,349 @@
+// Polyglot `TestSupplier` interface and NDJSON subprocess adapter.
+//
+// Any external language or test runner (TypeScript/Node/Bun, Python, Rust, C)
+// can plug into `ReactiveTestStage` by implementing three JSON/NDJSON
+// subcommands:
+//   - `<cmd> discover` -> NDJSON lines:
+//       {"name":"...","hash":123,"pure":false,"sharded":false,"deps":["F\t..."]}
+//   - `<cmd> run --deps-out <path> --exact <t1> --exact <t2> ...` -> NDJSON lines:
+//       {"name":"...","passed":true}
+
+module ReactiveTestStage;
+
+class SuppliedTestSpec(
+  name: String,
+  baseHash: Int,
+  isPure: Bool = false,
+  sharded: Bool = false,
+  staticDepKeys: Array<String> = Array[],
+)
+
+class TestRunOutcome(
+  name: String,
+  passed: Bool,
+  observedDepKeys: Array<String> = Array[],
+)
+
+class StageTickSummary(
+  unitName: String,
+  total: Int,
+  dirtyCount: Int,
+  blocked: Bool,
+  passed: Bool,
+  failedIds: Array<String>,
+)
+
+base class TestSupplier {
+  fun discover(): Array<SuppliedTestSpec>;
+  fun run(
+    dirtyTestIds: Array<String>,
+    depsOutPath: String,
+  ): Array<TestRunOutcome>;
+  overridable fun stamp(depKey: String): String {
+    computeDepStamp(depKey)
+  }
+}
+
+class SubprocessTestSupplier(
+  command: Array<String>,
+  cwd: ?String = None(),
+  env: Map<String, String> = Map[],
+) extends TestSupplier {
+  fun discover(): Array<SuppliedTestSpec> {
+    cp = System.popen{
+      args => this.command.concat(Array["discover"]),
+      env => this.env,
+      cwd => this.cwd,
+    } match {
+    | Success(res) -> res
+    | Failure(err) ->
+      invariant_violation(`TestSupplier discover spawn failed: ${err}`)
+    };
+    invariant(
+      cp.success(),
+      `TestSupplier discover failed:\nstdout:\n${cp.stdout}\nstderr:\n${
+        cp.stderr
+      }`,
+    );
+    out = cp.stdout;
+    specs = mutable Vector<SuppliedTestSpec>[];
+    for (rawLine in out.split("\n")) {
+      line = rawLine.trim();
+      if (line.isEmpty()) continue;
+      obj = JSON.decode(line).expectMap();
+      name = obj["name"].expectString();
+      baseHash = obj["hash"].expectInt();
+      isPure = obj.maybeGet("pure").map(v -> v.expectBool()).default(false);
+      sharded = obj.maybeGet("sharded").map(v -> v.expectBool()).default(false);
+      deps = obj.maybeGet("deps") match {
+      | Some(v) -> v.expectVector().toArray().map(x -> x.expectString())
+      | None() -> Array<String>[]
+      };
+      specs.push(SuppliedTestSpec(name, baseHash, isPure, sharded, deps))
+    };
+    specs.toArray()
+  }
+
+  fun run(
+    dirtyTestIds: Array<String>,
+    depsOutPath: String,
+  ): Array<TestRunOutcome> {
+    args = mutable Vector<String>[];
+    for (a in this.command) args.push(a);
+    args.push("run");
+    args.push("--deps-out");
+    args.push(depsOutPath);
+    for (tid in dirtyTestIds) {
+      args.push("--exact");
+      args.push(tid)
+    };
+    (procOk, out) = System.popen{
+      args => args.toArray(),
+      env => this.env,
+      cwd => this.cwd,
+    } match {
+    | Success(cp) -> (cp.success(), cp.stdout)
+    | Failure _ -> (false, "")
+    };
+    hasDepsFile = FileSystem.exists(depsOutPath);
+    observedMap = try {
+      if (hasDepsFile) parseTestDepsFile(depsOutPath) else Map[]
+    } finally {
+      if (FileSystem.exists(depsOutPath)) _ = FileSystem.removeFile(depsOutPath)
+    };
+    if (!procOk || !hasDepsFile) {
+      return dirtyTestIds.map(tid -> TestRunOutcome(tid, false, Array[]))
+    };
+    outcomes = mutable Vector<TestRunOutcome>[];
+    for (rawLine in out.split("\n")) {
+      line = rawLine.trim();
+      if (line.isEmpty() || !line.startsWith("{")) continue;
+      try {
+        obj = JSON.decode(line).expectMap();
+        name = obj["name"].expectString();
+        passed = obj["passed"].expectBool();
+        obs = observedMap.maybeGet(name).default(Array[]);
+        outcomes.push(TestRunOutcome(name, passed, obs))
+      } catch {
+      | _ -> void
+      }
+    };
+    outcomes.toArray()
+  }
+}
+
+// Drives one full reactive tick for a `TestSupplier` inside `ctx`:
+// 1. Syncs discovered specs & static deps into SKStore.
+// 2. Refreshes all tracked dep stamps.
+// 3. Respects the inter-package barrier (`!blocked`); runs only `dirty` tests.
+// 4. Persists passing results + observed deps and publishes `stage_status`.
+fun runStageTick(
+  ctx: mutable SKStore.Context,
+  unitName: String,
+  supplier: TestSupplier,
+  cfg: TestStageConfigFile = TestStageConfigFile(),
+  upstreamStatusMountDirs: Array<SKStore.DirName> = Array[],
+): StageTickSummary {
+  h = ensureStage(ctx, unitName, upstreamStatusMountDirs);
+  h.configDir.writeArray(ctx, SKStore.IID(0), Array[cfg]);
+
+  specs = supplier.discover();
+  activeNames = mutable UnorderedSet<String>[];
+  staticDepsByName = mutable Map<String, Array<String>>[];
+  for (sp in specs) {
+    activeNames.insert(sp.name);
+    staticDepsByName.set(sp.name, sp.staticDepKeys);
+    h.specsDir.writeArray(
+      ctx,
+      SKStore.SID(sp.name),
+      Array[
+        TestSpecFile(
+          sp.name,
+          sp.sharded,
+          sp.baseHash,
+          sp.isPure,
+          !sp.isPure,
+          Array[],
+        ),
+      ],
+    );
+    if (!sp.staticDepKeys.isEmpty()) {
+      existing = h.depPathsDir
+        .unsafeMaybeGet(ctx, SKStore.SID(sp.name))
+        .map(f -> f.depKeys)
+        .default(Array[]);
+      mergedSet = mutable UnorderedSet<String>[];
+      for (k in existing) mergedSet.insert(k);
+      changed = existing.isEmpty();
+      for (dk in sp.staticDepKeys) {
+        if (!mergedSet.contains(dk)) {
+          mergedSet.insert(dk);
+          !changed = true
+        };
+        if (h.depStampsDir.unsafeMaybeGet(ctx, SKStore.SID(dk)).isNone()) {
+          h.depStampsDir.writeArray(
+            ctx,
+            SKStore.SID(dk),
+            Array[SKStore.StringFile(supplier.stamp(dk))],
+          )
+        }
+      };
+      if (changed) {
+        h.depPathsDir.writeArray(
+          ctx,
+          SKStore.SID(sp.name),
+          Array[TestDepPathsFile(mergedSet.toArray().sorted())],
+        )
+      }
+    }
+  };
+  // Prune removed tests from specsDir.
+  stale = mutable Vector<String>[];
+  ctx.unsafeMaybeGetEagerDir(kSpecsDirName).each(sd -> {
+    for ((k, _) in sd.unsafeGetFileIter()) {
+      nm = SKStore.SID::keyType(k).value;
+      if (!activeNames.contains(nm)) stale.push(nm)
+    }
+  });
+  for (nm in stale) {
+    h.specsDir.writeArray(ctx, SKStore.SID(nm), Array[])
+  };
+
+  refreshDepStamps(ctx);
+  ctx.update();
+
+  blk = h.blockedDir
+    .unsafeMaybeGet(ctx, SKStore.IID(0))
+    .default(UpstreamBlockFile(false, Array[]));
+  if (blk.blocked) {
+    h.statusDir.writeArray(
+      ctx,
+      SKStore.IID(0),
+      Array[
+        StageTestStatusFile(unitName, false, true, specs.size(), 0, Array[]),
+      ],
+    );
+    ctx.update();
+    return StageTickSummary(unitName, specs.size(), 0, true, false, Array[])
+  };
+
+  dirtySpecs = mutable Vector<EffectiveTestSpecFile>[];
+  ctx.unsafeMaybeGetEagerDir(kDirtyDirName).each(dd -> {
+    for ((_, files) in dd.unsafeGetFileIter()) {
+      for (f in files) dirtySpecs.push(EffectiveTestSpecFile::type(f))
+    }
+  });
+  collectAllFailed = () -> {
+    allFailed = mutable Vector<String>[];
+    for (sp in specs) {
+      h.resultsDir.maybeGet(ctx, SKStore.SID(sp.name)) match {
+      | Some(res) if (!res.passed) -> allFailed.push(sp.name)
+      | _ -> void
+      }
+    };
+    allFailed.toArray().sorted()
+  };
+
+  sortedDirty = dirtySpecs.toArray().sortedBy(s ~> s.name);
+  if (sortedDirty.isEmpty()) {
+    allFailed = collectAllFailed();
+    allPassed = allFailed.isEmpty();
+    h.statusDir.writeArray(
+      ctx,
+      SKStore.IID(0),
+      Array[
+        StageTestStatusFile(
+          unitName,
+          allPassed,
+          false,
+          specs.size(),
+          0,
+          allFailed,
+        ),
+      ],
+    );
+    ctx.update();
+    return StageTickSummary(
+      unitName,
+      specs.size(),
+      0,
+      false,
+      allPassed,
+      allFailed,
+    )
+  };
+
+  depsPath = `/tmp/sk-rtest-supplier-${Ksuid::create()}.deps`;
+  outcomes = supplier.run(sortedDirty.map(s -> s.name), depsPath);
+  outcomeByName = mutable Map<String, TestRunOutcome>[];
+  for (o in outcomes) outcomeByName.set(o.name, o);
+
+  failedIds = mutable Vector<String>[];
+  for (sp in sortedDirty) {
+    outcomeByName.maybeGet(sp.name) match {
+    | Some(o) if (o.passed) ->
+      depSet = mutable UnorderedSet<String>[];
+      staticDepsByName.maybeGet(sp.name).default(Array[]).each(k ->
+        depSet.insert(k)
+      );
+      o.observedDepKeys.each(k -> depSet.insert(k));
+      allDeps = depSet.toArray().sorted();
+      stamps = mutable Map<String, String>[];
+      for (k in allDeps) {
+        st = supplier.stamp(k);
+        stamps.set(k, st);
+        h.depStampsDir.writeArray(
+          ctx,
+          SKStore.SID(k),
+          Array[SKStore.StringFile(st)],
+        )
+      };
+      h.depPathsDir.writeArray(
+        ctx,
+        SKStore.SID(sp.name),
+        Array[TestDepPathsFile(allDeps)],
+      );
+      effHash = combineEffectiveHash(sp.baseHash, allDeps, k -> stamps[k]);
+      h.resultsDir.writeArray(
+        ctx,
+        SKStore.SID(sp.name),
+        Array[TestCacheEntryFile(effHash, true)],
+      )
+    | _ ->
+      failedIds.push(sp.name);
+      h.resultsDir.writeArray(
+        ctx,
+        SKStore.SID(sp.name),
+        Array[TestCacheEntryFile(sp.effectiveHash, false)],
+      )
+    }
+  };
+
+  allFailed = collectAllFailed();
+  allPassed = failedIds.isEmpty() && allFailed.isEmpty();
+  h.statusDir.writeArray(
+    ctx,
+    SKStore.IID(0),
+    Array[
+      StageTestStatusFile(
+        unitName,
+        allPassed,
+        false,
+        specs.size(),
+        sortedDirty.size(),
+        allFailed,
+      ),
+    ],
+  );
+  ctx.update();
+  StageTickSummary(
+    unitName,
+    specs.size(),
+    sortedDirty.size(),
+    false,
+    allPassed,
+    allFailed,
+  )
+}
+
+module end;

@@ -1,0 +1,692 @@
+// Context-based reactive test stage and polyglot `TestSupplier` contract.
+//
+// Each test unit (Skip crate, TS/Node suite, Python suite, C/C++ suite) owns
+// one `SKStore.ContextGraph` stage speaking this uniform `FeedDir` schema:
+//   - `/rtest/specs/`      : SID(testId) -> TestSpecFile (intrinsic test spec)
+//   - `/rtest/ext_digest/` : IID(0)      -> SKStore.IntFile (optional shared artifact digest)
+//   - `/rtest/dep_paths/`  : SID(testId) -> TestDepPathsFile (observed/static depKeys)
+//   - `/rtest/dep_stamps/` : SID(depKey) -> SKStore.StringFile (content/listing/AST stamp)
+//   - `/rtest/results/`    : SID(testId) -> TestCacheEntryFile (passing cache; failures never cached)
+//   - `/rtest/effective/`  : SID(testId) -> EffectiveTestSpecFile
+//   - `/rtest/dirty/`      : SID(testId) -> EffectiveTestSpecFile (empty when blocked upstream)
+//   - Feed `stage_status`  : IID(0)      -> StageTestStatusFile (mounted by downstream packages)
+
+module ReactiveTestStage;
+
+const kConfigDirName: SKStore.DirName = SKStore.DirName::create(
+  "/rtest/config/",
+);
+const kSpecsDirName: SKStore.DirName = SKStore.DirName::create("/rtest/specs/");
+const kExtDigestDirName: SKStore.DirName = SKStore.DirName::create(
+  "/rtest/ext_digest/",
+);
+const kResultsDirName: SKStore.DirName = SKStore.DirName::create(
+  "/rtest/results/",
+);
+const kDepPathsDirName: SKStore.DirName = SKStore.DirName::create(
+  "/rtest/dep_paths/",
+);
+const kDepStampsDirName: SKStore.DirName = SKStore.DirName::create(
+  "/rtest/dep_stamps/",
+);
+const kEffectiveSpecsDirName: SKStore.DirName = SKStore.DirName::create(
+  "/rtest/effective/",
+);
+const kDirtyDirName: SKStore.DirName = SKStore.DirName::create("/rtest/dirty/");
+const kBlockedDirName: SKStore.DirName = SKStore.DirName::create(
+  "/rtest/blocked/",
+);
+const kStatusDirName: SKStore.DirName = SKStore.DirName::create(
+  "/rtest/status/",
+);
+const kStageStatusFeedName: SKStore.DirName = SKStore.DirName::create(
+  "/rtest/feed/stage_status/",
+);
+
+class TestStageConfigFile(
+  filter: ?String = None(),
+  testAll: Bool = false,
+) extends SKStore.File
+
+class TestSpecFile(
+  name: String,
+  sharded: Bool,
+  closureHash: Int,
+  isPure: Bool,
+  hasUntracked: Bool,
+  externSyms: Array<String>,
+) extends SKStore.File
+
+class EffectiveTestSpecFile(
+  name: String,
+  sharded: Bool,
+  baseHash: Int,
+  effectiveHash: Int,
+  isPure: Bool,
+  hasUntracked: Bool,
+  externSyms: Array<String>,
+) extends SKStore.File
+
+class TestCacheEntryFile(effectiveHash: Int, passed: Bool) extends SKStore.File
+
+class TestDepPathsFile(depKeys: Array<String>) extends SKStore.File
+
+class UpstreamBlockFile(
+  blocked: Bool,
+  failedUpstreams: Array<String>,
+) extends SKStore.File
+
+class StageTestStatusFile(
+  unitName: String,
+  passed: Bool,
+  blocked: Bool,
+  total: Int,
+  dirty: Int,
+  failedIds: Array<String>,
+) extends SKStore.File
+
+class StageHandles(
+  configDir: SKStore.EHandle<SKStore.IID, TestStageConfigFile>,
+  specsDir: SKStore.EHandle<SKStore.SID, TestSpecFile>,
+  extDigestDir: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
+  resultsDir: SKStore.EHandle<SKStore.SID, TestCacheEntryFile>,
+  depPathsDir: SKStore.EHandle<SKStore.SID, TestDepPathsFile>,
+  depStampsDir: SKStore.EHandle<SKStore.SID, SKStore.StringFile>,
+  effectiveDir: SKStore.EHandle<SKStore.SID, EffectiveTestSpecFile>,
+  dirtyDir: SKStore.EHandle<SKStore.SID, EffectiveTestSpecFile>,
+  blockedDir: SKStore.EHandle<SKStore.IID, UpstreamBlockFile>,
+  statusDir: SKStore.EHandle<SKStore.IID, StageTestStatusFile>,
+)
+
+// Extracts the source slice of a single named function (`def <name>(...):` in
+// Python or `function <name>(...) { ... }` in JS/TS) for function-level
+// invalidation without spawning an external parser.
+private fun stripPythonLineComment(line: String): String {
+  inSingle = false;
+  inDouble = false;
+  escaped = false;
+  out = mutable Vector<Char>[];
+  for (c in line.chars()) {
+    if (escaped) {
+      out.push(c);
+      !escaped = false
+    } else if (c == '\\' && (inSingle || inDouble)) {
+      out.push(c);
+      !escaped = true
+    } else if (c == '\'' && !inDouble) {
+      !inSingle = !inSingle;
+      out.push(c)
+    } else if (c == '"' && !inSingle) {
+      !inDouble = !inDouble;
+      out.push(c)
+    } else if (c == '#' && !inSingle && !inDouble) {
+      break void
+    } else {
+      out.push(c)
+    }
+  };
+  String::fromChars(out.toArray())
+}
+
+// Advance past a single- or multi-line Python `def` / `async def` signature
+// (handling balanced parens/brackets and one-line `def f(): return 1`) and
+// return the index of the first body line after the header.
+private fun advancePastPythonDefHeader(
+  lines: readonly Array<String>,
+  startIdx: Int,
+): Int {
+  n = lines.size();
+  depth = 0;
+  idx = startIdx;
+  while (idx < n) {
+    code = stripPythonLineComment(lines[idx]);
+    inSingle = false;
+    inDouble = false;
+    escaped = false;
+    foundColon = false;
+    for (c in code.chars()) {
+      if (escaped) {
+        !escaped = false
+      } else if (c == '\\' && (inSingle || inDouble)) {
+        !escaped = true
+      } else if (c == '\'' && !inDouble) {
+        !inSingle = !inSingle
+      } else if (c == '"' && !inSingle) {
+        !inDouble = !inDouble
+      } else if (!inSingle && !inDouble) {
+        if (c == '(' || c == '[' || c == '{') {
+          !depth = depth + 1
+        } else if (c == ')' || c == ']' || c == '}') {
+          !depth = depth - 1
+        } else if (c == ':' && depth <= 0) {
+          !foundColon = true;
+          break void
+        }
+      }
+    };
+    !idx = idx + 1;
+    if (foundColon) {
+      return idx
+    }
+  };
+  idx
+}
+
+private fun extractFunctionSlice(content: String, fnName: String): ?String {
+  lines = content.split("\n").collect(Array);
+  n = lines.size();
+  // 1. Python indentation-scoped `def <fnName>(` or `async def <fnName>(`.
+  pyMarker1 = `def ${fnName}(`;
+  pyMarker2 = `async def ${fnName}(`;
+  for (i in Range(0, n)) {
+    line = lines[i];
+    trimmed = line.trimLeft();
+    if (trimmed.startsWith(pyMarker1) || trimmed.startsWith(pyMarker2)) {
+      baseIndent = line.length() - trimmed.length();
+      bodyStart = advancePastPythonDefHeader(lines, i);
+      out = mutable Vector<String>[];
+      for (k in Range(i, bodyStart)) {
+        out.push(lines[k])
+      };
+      j = bodyStart;
+      while (j < n) {
+        nxt = lines[j];
+        nxtTrim = nxt.trimLeft();
+        if (nxtTrim.isEmpty() || nxtTrim.startsWith("#")) {
+          out.push(nxt);
+          !j = j + 1
+        } else {
+          nxtIndent = nxt.length() - nxtTrim.length();
+          if (nxtIndent > baseIndent) {
+            out.push(nxt);
+            !j = j + 1
+          } else {
+            break void
+          }
+        }
+      };
+      return Some(out.toArray().join("\n"))
+    }
+  };
+  // 2. JS/TS brace-delimited `function <fnName>(` or arrow/const `<fnName> =`.
+  jsMarker = `function ${fnName}(`;
+  arrowMarkers = Array[
+    `const ${fnName} =`,
+    `let ${fnName} =`,
+    `var ${fnName} =`,
+    `const ${fnName}=`,
+    `let ${fnName}=`,
+    `var ${fnName}=`,
+  ];
+  for (i in Range(0, n)) {
+    line = lines[i];
+    matchedJs =
+      line.contains(jsMarker) ||
+      arrowMarkers.any(m -> line.contains(m));
+    if (matchedJs) {
+      out = mutable Vector<String>[];
+      depth = 0;
+      sawOpen = false;
+      j = i;
+      while (j < n) {
+        l = lines[j];
+        out.push(l);
+        for (c in l.chars()) {
+          if (c == '{') {
+            !depth = depth + 1;
+            !sawOpen = true
+          } else if (c == '}') {
+            !depth = depth - 1
+          }
+        };
+        if (sawOpen && depth <= 0) {
+          return Some(out.toArray().join("\n"))
+        };
+        // Single-line expression arrow function (no braces).
+        if (!sawOpen && j == i && l.contains("=>")) {
+          return Some(l)
+        };
+        !j = j + 1
+      };
+      return Some(out.toArray().join("\n"))
+    }
+  };
+  None()
+}
+
+// Extracts module-level code outside top-level `def`/`async def`/`function`
+// bodies so edits to imports, constants, or decorators still invalidate tests
+// while edits to an unrelated function body keep per-function cutoff intact.
+fun extractModuleLevelSlice(content: String): String {
+  lines = content.split("\n").collect(Array);
+  n = lines.size();
+  out = mutable Vector<String>[];
+  i = 0;
+  while (i < n) {
+    line = lines[i];
+    trimmed = line.trimLeft();
+    if (trimmed.startsWith("def ") || trimmed.startsWith("async def ")) {
+      baseIndent = line.length() - trimmed.length();
+      !i = advancePastPythonDefHeader(lines, i);
+      while (i < n) {
+        nxt = lines[i];
+        nxtTrim = nxt.trimLeft();
+        if (
+          nxtTrim.isEmpty() ||
+          nxtTrim.startsWith("#") ||
+          nxt.length() - nxtTrim.length() > baseIndent
+        ) {
+          !i = i + 1
+        } else {
+          break void
+        }
+      }
+    } else if (
+      trimmed.startsWith("function ") ||
+      trimmed.startsWith("export function ") ||
+      trimmed.startsWith("async function ") ||
+      trimmed.startsWith("export async function ")
+    ) {
+      depth = 0;
+      sawOpen = false;
+      while (i < n) {
+        l = lines[i];
+        for (c in l.chars()) {
+          if (c == '{') {
+            !depth = depth + 1;
+            !sawOpen = true
+          } else if (c == '}') {
+            !depth = depth - 1
+          }
+        };
+        !i = i + 1;
+        if (sawOpen && depth <= 0) break void
+      }
+    } else {
+      out.push(line);
+      !i = i + 1
+    }
+  };
+  out.toArray().join("\n")
+}
+
+// Computes a deterministic content/listing stamp for a typed dependency key:
+// - `F\t<absPath>`:            BLAKE3-128 content hash of raw file bytes
+// - `D\t<absDir>`:             sorted directory listing hash
+// - `FN\t<absPath>\t<fnName>`:  BLAKE3-128 hash of a single function body (falls back to full file)
+// - `MOD\t<absPath>`:          BLAKE3-128 hash of module-level lines outside function bodies
+// - `ART\t<val>` / `AST\t<val>`: caller-provided stamp (returned as-is if already stamped)
+@allow_tracked_call
+untracked fun computeDepStamp(depKey: String): String {
+  if (depKey.startsWith("FN\t")) {
+    rest = depKey.stripPrefix("FN\t");
+    (filePath, fnName) = rest.splitFirst("\t");
+    if (FileSystem.exists(filePath) && !fnName.isEmpty()) {
+      FileSystem.tryReadTextFile(filePath) match {
+      | Success(content) ->
+        extractFunctionSlice(content, fnName) match {
+        | Some(slice) -> Blake3.hash128String(slice).toString()
+        | None() ->
+          // Fall back to full-file hash rather than a constant sentinel so
+          // edits to unmatched syntax (e.g. class methods) still invalidate.
+          Blake3.hash128String(content).toString()
+        }
+      | Failure(err) -> `<err:${err.code}>`
+      }
+    } else {
+      "<missing>"
+    }
+  } else if (depKey.startsWith("MOD\t")) {
+    filePath = depKey.stripPrefix("MOD\t");
+    if (FileSystem.exists(filePath)) {
+      FileSystem.tryReadTextFile(filePath) match {
+      | Success(content) ->
+        Blake3.hash128String(extractModuleLevelSlice(content)).toString()
+      | Failure(err) -> `<err:${err.code}>`
+      }
+    } else {
+      "<missing>"
+    }
+  } else if (depKey.startsWith("D\t")) {
+    dirPath = depKey.stripPrefix("D\t");
+    if (FileSystem.exists(dirPath)) {
+      FileSystem.tryReadDirectory(dirPath) match {
+      | Success(ents) ->
+        Blake3.hash128String(ents.sorted().join("\n")).toString()
+      | Failure(err) -> `<err:${err.code}>`
+      }
+    } else {
+      "<missing>"
+    }
+  } else if (depKey.startsWith("F\t")) {
+    filePath = depKey.stripPrefix("F\t");
+    if (FileSystem.exists(filePath)) {
+      FileSystem.tryReadBinaryFile(filePath) match {
+      | Success(bytes) ->
+        Blake3.hash128String(Base64.encodeBytes(bytes)).toString()
+      | Failure(err) -> `<err:${err.code}>`
+      }
+    } else {
+      "<missing>"
+    }
+  } else {
+    depKey
+  }
+}
+
+fun combineEffectiveHash(
+  baseHash: Int,
+  depKeys: Array<String>,
+  lookupStamp: String -> String,
+): Int {
+  h = baseHash;
+  for (k in depKeys) {
+    !h = (h, k, lookupStamp(k)).hash()
+  };
+  h
+}
+
+fun parseTestDepsFile(path: String): Map<String, Array<String>> {
+  if (!FileSystem.exists(path)) return Map[];
+  text = FileSystem.readTextFile(path);
+  perTest = mutable Map<String, mutable UnorderedSet<String>>[];
+  curTest: ?String = None();
+  for (line in text.split("\n")) {
+    if (line.startsWith("T\t")) {
+      tname = line.stripPrefix("T\t").trim();
+      if (!tname.isEmpty()) {
+        !curTest = Some(tname);
+        if (!perTest.containsKey(tname)) {
+          perTest.set(tname, mutable UnorderedSet[])
+        }
+      }
+    } else if (
+      line.startsWith("F\t") ||
+      line.startsWith("D\t") ||
+      line.startsWith("FN\t") ||
+      line.startsWith("MOD\t") ||
+      line.startsWith("AST\t") ||
+      line.startsWith("ART\t")
+    ) {
+      curTest.each(tname -> perTest[tname].insert(line))
+    }
+  };
+  out = mutable Map<String, Array<String>>[];
+  for (tname => set in perTest) {
+    out.set(tname, set.toArray().sorted())
+  };
+  out.chill()
+}
+
+// Ensures the reactive test stage directories and `stage_status` FeedDir exist.
+// `upstreamStatusMountDirs` lists the mount paths of upstream `stage_status`
+// feeds: if ANY upstream stage reports `passed == false` (or `blocked == true`),
+// this stage short-circuits its `dirty` set to empty and reports `blocked = true`.
+fun ensureStage(
+  context: mutable SKStore.Context,
+  unitName: String,
+  upstreamStatusMountDirs: Array<SKStore.DirName> = Array[],
+  specsDirName: SKStore.DirName = kSpecsDirName,
+  extDigestDirName: SKStore.DirName = kExtDigestDirName,
+): StageHandles {
+  if (context.unsafeMaybeGetEagerDir(kConfigDirName).isSome()) {
+    return StageHandles(
+      SKStore.EHandle(
+        SKStore.IID::keyType,
+        TestStageConfigFile::type,
+        kConfigDirName,
+      ),
+      SKStore.EHandle(SKStore.SID::keyType, TestSpecFile::type, specsDirName),
+      SKStore.EHandle(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        extDigestDirName,
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        TestCacheEntryFile::type,
+        kResultsDirName,
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        TestDepPathsFile::type,
+        kDepPathsDirName,
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        kDepStampsDirName,
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        EffectiveTestSpecFile::type,
+        kEffectiveSpecsDirName,
+      ),
+      SKStore.EHandle(
+        SKStore.SID::keyType,
+        EffectiveTestSpecFile::type,
+        kDirtyDirName,
+      ),
+      SKStore.EHandle(
+        SKStore.IID::keyType,
+        UpstreamBlockFile::type,
+        kBlockedDirName,
+      ),
+      SKStore.EHandle(
+        SKStore.IID::keyType,
+        StageTestStatusFile::type,
+        kStatusDirName,
+      ),
+    )
+  };
+
+  cfgDir = context.mkdir(
+    SKStore.IID::keyType,
+    TestStageConfigFile::type,
+    kConfigDirName,
+    Array[(SKStore.IID(0), TestStageConfigFile())],
+  );
+  specsDir = if (context.unsafeMaybeGetEagerDir(specsDirName).isSome()) {
+    SKStore.EHandle(SKStore.SID::keyType, TestSpecFile::type, specsDirName)
+  } else {
+    context.mkdir(
+      SKStore.SID::keyType,
+      TestSpecFile::type,
+      specsDirName,
+      Array[],
+    )
+  };
+  extDigestDir = if (
+    context.unsafeMaybeGetEagerDir(extDigestDirName).isSome()
+  ) {
+    SKStore.EHandle(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      extDigestDirName,
+    )
+  } else {
+    context.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      extDigestDirName,
+      Array[],
+    )
+  };
+  resultsDir = context.mkdir(
+    SKStore.SID::keyType,
+    TestCacheEntryFile::type,
+    kResultsDirName,
+    Array[],
+  );
+  depPathsDir = context.mkdir(
+    SKStore.SID::keyType,
+    TestDepPathsFile::type,
+    kDepPathsDirName,
+    Array[],
+  );
+  depStampsDir = context.mkdir(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    kDepStampsDirName,
+    Array[],
+  );
+
+  // Inter-package reactive barrier: evaluates to `blocked = true` whenever any
+  // mounted upstream `stage_status` feed is failing or itself blocked.
+  blockedDir = cfgDir.map(
+    SKStore.IID::keyType,
+    UpstreamBlockFile::type,
+    context,
+    kBlockedDirName,
+    (ctx, writer, key, _values) ~> {
+      failed = mutable Vector<String>[];
+      for (mountDir in upstreamStatusMountDirs) {
+        h = SKStore.EHandle(
+          SKStore.IID::keyType,
+          StageTestStatusFile::type,
+          mountDir,
+        );
+        h.maybeGet(ctx, SKStore.IID(0)).each(st -> {
+          if (!st.passed || st.blocked) failed.push(st.unitName)
+        })
+      };
+      writer.set(key, UpstreamBlockFile(!failed.isEmpty(), failed.toArray()))
+    },
+  );
+
+  effectiveDir = specsDir.map(
+    SKStore.SID::keyType,
+    EffectiveTestSpecFile::type,
+    context,
+    kEffectiveSpecsDirName,
+    (ctx, writer, key, values) ~> {
+      spec = values.first;
+      baseHash = if (spec.externSyms.isEmpty()) {
+        spec.closureHash
+      } else {
+        extD = extDigestDir
+          .maybeGet(ctx, SKStore.IID(0))
+          .map(f -> f.value)
+          .default(0);
+        (spec.closureHash, extD).hash()
+      };
+      depKeys = depPathsDir
+        .maybeGet(ctx, key)
+        .map(f -> f.depKeys)
+        .default(Array[]);
+      effHash = combineEffectiveHash(baseHash, depKeys, k ->
+        depStampsDir
+          .maybeGet(ctx, SKStore.SID(k))
+          .map(f -> f.value)
+          .default("<missing>")
+      );
+      writer.set(
+        key,
+        EffectiveTestSpecFile(
+          spec.name,
+          spec.sharded,
+          baseHash,
+          effHash,
+          spec.isPure,
+          spec.hasUntracked,
+          spec.externSyms,
+        ),
+      )
+    },
+  );
+
+  dirtyDir = effectiveDir.map(
+    SKStore.SID::keyType,
+    EffectiveTestSpecFile::type,
+    context,
+    kDirtyDirName,
+    (ctx, writer, key, values) ~> {
+      blk = blockedDir
+        .maybeGet(ctx, SKStore.IID(0))
+        .default(UpstreamBlockFile(false, Array[]));
+      if (blk.blocked) return void;
+      spec = values.first;
+      cfg = cfgDir.maybeGet(ctx, SKStore.IID(0)).default(TestStageConfigFile());
+      matchesFilter = cfg.filter match {
+      | None() -> true
+      | Some(flt) ->
+        spec.name.contains(flt) || spec.name.replace(".", " ").contains(flt)
+      };
+      if (!matchesFilter) return void;
+      isCachedPass =
+        !cfg.testAll &&
+        (resultsDir.maybeGet(ctx, key) match {
+        | Some(entry) ->
+          entry.passed && entry.effectiveHash == spec.effectiveHash
+        | None() -> false
+        });
+      if (!isCachedPass) writer.set(key, spec)
+    },
+  );
+
+  statusDir = context.mkdir(
+    SKStore.IID::keyType,
+    StageTestStatusFile::type,
+    kStatusDirName,
+    Array[
+      (
+        SKStore.IID(0),
+        StageTestStatusFile(unitName, true, false, 0, 0, Array[]),
+      ),
+    ],
+  );
+  _ = SKStore.FeedHandle::create(context, kStageStatusFeedName, statusDir);
+
+  StageHandles(
+    cfgDir,
+    specsDir,
+    extDigestDir,
+    resultsDir,
+    depPathsDir,
+    depStampsDir,
+    effectiveDir,
+    dirtyDir,
+    blockedDir,
+    statusDir,
+  )
+}
+
+// Refreshes all tracked file/directory stamps in place; unchanged stamps cut
+// off inside SKStore so unaffected tests never become dirty.
+fun refreshDepStamps(ctx: mutable SKStore.Context): void {
+  ctx.unsafeMaybeGetEagerDir(kDepStampsDirName).each(sd -> {
+    updates = mutable Vector<(String, String)>[];
+    for ((k, files) in sd.unsafeGetFileIter()) {
+      depKey = SKStore.SID::keyType(k).value;
+      if (
+        depKey.startsWith("F\t") ||
+        depKey.startsWith("D\t") ||
+        depKey.startsWith("FN\t") ||
+        depKey.startsWith("MOD\t")
+      ) {
+        oldStamp = files.next() match {
+        | Some(f) -> SKStore.StringFile::type(f).value
+        | None() -> ""
+        };
+        newStamp = computeDepStamp(depKey);
+        if (newStamp != oldStamp) updates.push((depKey, newStamp))
+      }
+    };
+    if (!updates.isEmpty()) {
+      stampsDir = SKStore.EHandle(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        kDepStampsDirName,
+      );
+      for ((depKey, newStamp) in updates) {
+        stampsDir.writeArray(
+          ctx,
+          SKStore.SID(depKey),
+          Array[SKStore.StringFile(newStamp)],
+        )
+      }
+    }
+  })
+}
+
+module end;

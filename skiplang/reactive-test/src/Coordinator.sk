@@ -1,0 +1,270 @@
+// Distributed coordinator primitives over `ReactiveTestStage` (`claimBatch`,
+// `completeTask`, `reclaimExpiredLeases`) for multi-machine / heterogeneous
+// worker pools.
+//
+// - Workers advertise capabilities (e.g. `["linux-x86_64"]`, `["playwright"]`,
+//   `["macos"]`) and dynamically pull batches from the reactive `dirty` set.
+// - Each claimed test holds a time-bounded lease in `/rtest/leases/`; if a
+//   worker crashes or is preempted, another worker reclaims it after expiry.
+// - Passing completions write back observed `dep_paths` + `dep_stamps` +
+//   `results` so SKStore cuts off unchanged tests on subsequent ticks.
+
+module ReactiveTestStage;
+
+const kLeasesDirName: SKStore.DirName = SKStore.DirName::create(
+  "/rtest/leases/",
+);
+
+class WorkLeaseFile(
+  unitId: String,
+  testId: String,
+  effectiveHash: Int,
+  workerId: String,
+  expiresAtMs: Int,
+) extends SKStore.File
+
+class ClaimedTask(
+  unitId: String,
+  testId: String,
+  effectiveHash: Int,
+  baseHash: Int = 0,
+  workerId: String = "",
+) uses Equality, Show {
+  fun toString(): String {
+    `${this.unitId}:${this.testId}`
+  }
+}
+
+fun ensureLeasesDir(
+  context: mutable SKStore.Context,
+): SKStore.EHandle<SKStore.SID, WorkLeaseFile> {
+  if (context.unsafeMaybeGetEagerDir(kLeasesDirName).isSome()) {
+    return SKStore.EHandle(
+      SKStore.SID::keyType,
+      WorkLeaseFile::type,
+      kLeasesDirName,
+    )
+  };
+  context.mkdir(
+    SKStore.SID::keyType,
+    WorkLeaseFile::type,
+    kLeasesDirName,
+    Array[],
+  )
+}
+
+fun unitMatchesCapabilities(
+  requiredTags: Array<String>,
+  workerCaps: Array<String>,
+): Bool {
+  requiredTags.all(tag -> workerCaps.contains(tag))
+}
+
+// Reclaims any lease whose `expiresAtMs <= nowMs` (e.g. crashed/preempted worker).
+// Returns the number of reclaimed leases.
+fun reclaimExpiredLeases(ctx: mutable SKStore.Context, nowMs: Int): Int {
+  leasesDir = ensureLeasesDir(ctx);
+  expired = mutable Vector<String>[];
+  ctx.unsafeMaybeGetEagerDir(kLeasesDirName).each(ld -> {
+    for ((k, files) in ld.unsafeGetFileIter()) {
+      for (f in files) {
+        lease = WorkLeaseFile::type(f);
+        if (lease.expiresAtMs <= nowMs) {
+          expired.push(SKStore.SID::keyType(k).value)
+        }
+      }
+    }
+  });
+  for (key in expired) {
+    leasesDir.writeArray(ctx, SKStore.SID(key), Array[])
+  };
+  expired.size()
+}
+
+// Claims up to `maxBatch` unleased dirty tests from `ctx` for `workerId`,
+// honoring both the upstream barrier (`!blocked`) and `requiredTags`.
+fun claimBatch(
+  ctx: mutable SKStore.Context,
+  unitId: String,
+  requiredTags: Array<String>,
+  workerId: String,
+  workerCaps: Array<String>,
+  maxBatch: Int,
+  nowMs: Int,
+  leaseTtlMs: Int,
+): Array<ClaimedTask> {
+  if (maxBatch <= 0 || !unitMatchesCapabilities(requiredTags, workerCaps)) {
+    return Array[]
+  };
+  blk = ctx
+    .unsafeMaybeGetEagerDir(kBlockedDirName)
+    .flatMap(_bd -> {
+      SKStore.EHandle(
+        SKStore.IID::keyType,
+        UpstreamBlockFile::type,
+        kBlockedDirName,
+      ).unsafeMaybeGet(ctx, SKStore.IID(0))
+    })
+    .default(UpstreamBlockFile(false, Array[]));
+  if (blk.blocked) return Array[];
+
+  _ = reclaimExpiredLeases(ctx, nowMs);
+  leasesDir = ensureLeasesDir(ctx);
+
+  dirtyList = mutable Vector<EffectiveTestSpecFile>[];
+  ctx.unsafeMaybeGetEagerDir(kDirtyDirName).each(dd -> {
+    for ((_, files) in dd.unsafeGetFileIter()) {
+      for (f in files) dirtyList.push(EffectiveTestSpecFile::type(f))
+    }
+  });
+  sortedDirty = dirtyList.toArray().sortedBy(s ~> s.name);
+
+  claimed = mutable Vector<ClaimedTask>[];
+  for (sp in sortedDirty) {
+    if (claimed.size() >= maxBatch) break void;
+    leaseKey = SKStore.SID(sp.name);
+    active = leasesDir.unsafeMaybeGet(ctx, leaseKey) match {
+    | Some(l) -> l.expiresAtMs > nowMs
+    | None() -> false
+    };
+    if (!active) {
+      leasesDir.writeArray(
+        ctx,
+        leaseKey,
+        Array[
+          WorkLeaseFile(
+            unitId,
+            sp.name,
+            sp.effectiveHash,
+            workerId,
+            nowMs + leaseTtlMs,
+          ),
+        ],
+      );
+      claimed.push(
+        ClaimedTask(unitId, sp.name, sp.effectiveHash, sp.baseHash, workerId),
+      )
+    }
+  };
+  claimed.toArray()
+}
+
+// Records a completed test result from a worker, releases its lease, and when
+// `passed == true` persists observed file/dir dependencies + passing cache hash.
+// When `workerId` is provided, rejects stale completions if another worker owns
+// an unexpired lease for `testId`.
+fun completeTask(
+  ctx: mutable SKStore.Context,
+  unitName: String,
+  testId: String,
+  baseHash: Int,
+  passed: Bool,
+  observedDepKeys: Array<String>,
+  workerId: ?String = None(),
+  nowMs: Int = 0,
+): void {
+  leasesDir = ensureLeasesDir(ctx);
+  leaseKey = SKStore.SID(testId);
+  staleOwner = workerId match {
+  | Some(wid) ->
+    leasesDir.unsafeMaybeGet(ctx, leaseKey) match {
+    | Some(
+      curLease,
+    ) if (
+      curLease.workerId == wid &&
+      (nowMs == 0 || curLease.expiresAtMs > nowMs)
+    ) ->
+      false
+    | _ -> true
+    }
+  | None() -> false
+  };
+  if (staleOwner) return void;
+  leasesDir.writeArray(ctx, leaseKey, Array[]);
+
+  h = ensureStage(ctx, unitName);
+  if (passed) {
+    depSet = mutable UnorderedSet<String>[];
+    h.depPathsDir.maybeGet(ctx, SKStore.SID(testId)).each(prev ->
+      prev.depKeys.each(k -> depSet.insert(k))
+    );
+    observedDepKeys.each(k -> depSet.insert(k));
+    sortedDeps = depSet.toArray().sorted();
+    stamps = mutable Map<String, String>[];
+    for (k in sortedDeps) {
+      s = computeDepStamp(k);
+      stamps.set(k, s);
+      h.depStampsDir.writeArray(
+        ctx,
+        SKStore.SID(k),
+        Array[SKStore.StringFile(s)],
+      )
+    };
+    h.depPathsDir.writeArray(
+      ctx,
+      SKStore.SID(testId),
+      Array[TestDepPathsFile(sortedDeps)],
+    );
+    effHash = combineEffectiveHash(baseHash, sortedDeps, k -> stamps[k]);
+    h.resultsDir.writeArray(
+      ctx,
+      SKStore.SID(testId),
+      Array[TestCacheEntryFile(effHash, true)],
+    )
+  } else {
+    h.resultsDir.writeArray(
+      ctx,
+      SKStore.SID(testId),
+      Array[TestCacheEntryFile(baseHash, false)],
+    )
+  };
+  ctx.update();
+
+  // Recompute `statusDir` across all active specs, remaining dirty tests, and
+  // upstream barrier state so downstream `blockedDir` never unblocks while
+  // tests are still pending or failed.
+  totalCount = 0;
+  failedIds = mutable Vector<String>[];
+  ctx.unsafeMaybeGetEagerDir(kSpecsDirName).each(sd -> {
+    for ((k, files) in sd.unsafeGetFileIter()) {
+      if (files.next().isSome()) {
+        !totalCount = totalCount + 1;
+        sid = SKStore.SID::keyType(k);
+        h.resultsDir.maybeGet(ctx, sid) match {
+        | Some(res) if (!res.passed) -> failedIds.push(sid.value)
+        | _ -> void
+        }
+      }
+    }
+  });
+  dirtyCount = 0;
+  ctx.unsafeMaybeGetEagerDir(kDirtyDirName).each(dd -> {
+    for ((_, files) in dd.unsafeGetFileIter()) {
+      if (files.next().isSome()) {
+        !dirtyCount = dirtyCount + 1
+      }
+    }
+  });
+  blocked = h.blockedDir
+    .unsafeMaybeGet(ctx, SKStore.IID(0))
+    .map(b -> b.blocked)
+    .default(false);
+  failedArr = failedIds.toArray().sorted();
+  h.statusDir.writeArray(
+    ctx,
+    SKStore.IID(0),
+    Array[
+      StageTestStatusFile(
+        unitName,
+        !blocked && failedArr.isEmpty() && dirtyCount == 0,
+        blocked,
+        totalCount,
+        dirtyCount,
+        failedArr,
+      ),
+    ],
+  );
+  ctx.update()
+}
+
+module end;
