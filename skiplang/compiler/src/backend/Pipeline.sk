@@ -394,13 +394,15 @@ class StaticLibsFile(
 
 // Creates the input directories the front end expects.
 fun createFrontendInputs(context: mutable SKStore.Context): void {
-  _ = context.mkdir(
-    FileCache.InputSource::keyType,
-    SKStore.StringFile::type,
-    FileCache.fileDirName,
-    Array[],
-    true,
-  );
+  if (context.maybeGetDir(FileCache.fileDirName).isNone()) {
+    _ = context.mkdir(
+      FileCache.InputSource::keyType,
+      SKStore.StringFile::type,
+      FileCache.fileDirName,
+      Array[],
+      true,
+    )
+  };
   _ = context.mkdir(
     FileCache.InputPackageName::keyType,
     FileCache.InputPackageFiles::type,
@@ -462,7 +464,12 @@ fun writeSourceInputs(
     protectedMods,
   );
   if (context.isOverlay()) {
-    _ = FileCache.fileDir.reabsorbOverlayOverrides(context);
+    if (context.maybeGetDir(FileCache.diskPathDirName).isSome()) {
+      _ = FileCache.diskPathDir.reabsorbOverlayOverrides(context);
+      _ = FileCache.embeddedDir.reabsorbOverlayOverrides(context)
+    } else {
+      _ = FileCache.fileDir.reabsorbOverlayOverrides(context)
+    };
     _ = FileCache.packageDir.reabsorbOverlayOverrides(context);
     if (
       context

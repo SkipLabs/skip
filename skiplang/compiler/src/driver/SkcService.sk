@@ -390,11 +390,7 @@ private class SkcRunner() {
     batchManifest = params.maybeGetString("batch");
     useContextGraph =
       stateDbOpt.isSome() ||
-      (Environ.varOpt("SKC_CONTEXT_GRAPH").isSome() &&
-        !oneShotFlag &&
-        !isInit &&
-        !isData &&
-        batchManifest.isNone());
+      (batchManifest.isNone() && !isInit && !isData);
     cacheMetadata =
       !useContextGraph &&
       Environ.varOpt("SKC_ARCHIVE_METADATA_CACHE").isSome() &&

@@ -57,8 +57,32 @@ private const kLinkObjBytesDirName: SKStore.DirName = SKStore.DirName::create(
 private const kLinkArBytesDirName: SKStore.DirName = SKStore.DirName::create(
   "/cg/link/ar_bytes/",
 );
+private const kLinkFsBytesDirName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/link/fs_bytes/",
+);
 private const kLinkFilinConfigDirName: SKStore.DirName = SKStore.DirName::create(
   "/cg/link/filin_config/",
+);
+private const kLinkFilinHandleDirName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/link/filin_handle/",
+);
+private const kLinkOutputStampDirName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/link/output_stamp/",
+);
+private const kLinkPlanFeedDirName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/link/plan_feed/",
+);
+private const kLinkObjBytesFeedDirName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/link/obj_bytes_feed/",
+);
+private const kLinkArBytesFeedDirName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/link/ar_bytes_feed/",
+);
+private const kLinkExtSpecFeedDirName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/link/ext_spec_feed/",
+);
+private const kLinkBeObjPathsFeedDirName: SKStore.DirName = SKStore.DirName::create(
+  "/cg/link/be_obj_paths_feed/",
 );
 private const kLinkMountBackendObjectsDir: SKStore.DirName = SKStore.DirName::create(
   "/cg/mount/backendObjects/",
@@ -104,8 +128,6 @@ private const kResMountLlvmDir: SKStore.DirName = SKStore.DirName::create(
 );
 private const kReactiveObjectsPlaceholder: String = "__SKC_REACTIVE_OBJECTS__";
 private const kDeclReactiveObjectsPlaceholder: String = "__SKC_DECL_REACTIVE_OBJECTS__";
-private const kFilinHandlePersistentKey: String = "SKC_CG_FILIN_LINKER";
-private const kLinkOutputStampPersistentKey: String = "SKC_CG_LINK_OUTPUT_STAMP";
 
 private class BackendMetaFile(
   exports: Array<String>,
@@ -172,58 +194,6 @@ private class ExtArchiveEntryFile(
   wholeArchive: Bool,
   diskHash: String,
 ) extends SKStore.File
-
-private base class FilinLinkerHandle extends SKStore.File {
-  children =
-  | FilinElfHandle(linker: Filin.ElfLinker)
-  | FilinWasmHandle(linker: Filin.WasmLinker)
-  | FilinMachOHandle(linker: Filin.MachOLinker)
-
-  static fun castFile(f: SKStore.File): FilinLinkerHandle {
-    f match {
-    | x @ FilinLinkerHandle _ -> x
-    | _ -> invariant_violation("Expected FilinLinkerHandle")
-    }
-  }
-
-  fun formatName(): String {
-    this match {
-    | FilinElfHandle _ -> "elf64"
-    | FilinWasmHandle _ -> "wasm32"
-    | FilinMachOHandle _ -> "macho"
-    }
-  }
-
-  fun status(ctx: mutable SKStore.Context): Filin.FilinGraphStatus {
-    this match {
-    | FilinElfHandle(l) -> l.status(ctx)
-    | FilinWasmHandle(l) -> l.status(ctx)
-    | FilinMachOHandle(l) -> l.status(ctx)
-    }
-  }
-
-  fun flushToFile(ctx: mutable SKStore.Context, outPath: String): Bool {
-    this match {
-    | FilinElfHandle(l) ->
-      l.flushToFile(ctx, outPath);
-      l.lastLinkWasIncremental(ctx)
-    | FilinWasmHandle(l) ->
-      l.flushToFile(ctx, outPath);
-      l.lastLinkWasIncremental(ctx)
-    | FilinMachOHandle(l) ->
-      l.flushToFile(ctx, outPath);
-      l.lastLinkWasIncremental(ctx)
-    }
-  }
-
-  fun clearDiskSync(ctx: mutable SKStore.Context): void {
-    this match {
-    | FilinElfHandle(l) -> l.clearDiskSync(ctx)
-    | FilinWasmHandle(l) -> l.clearDiskSync(ctx)
-    | FilinMachOHandle(l) -> l.clearDiskSync(ctx)
-    }
-  }
-}
 
 private class DeclPlanContext(
   plan: BuildPlan.Plan,
@@ -741,70 +711,74 @@ private fun spliceInputOrder(
   out.toArray()
 }
 
-private fun ensureLinkGraph(
-  context: mutable SKStore.Context,
+private fun readMountedValues<V: SKStore.File>(
+  r: mutable SKStore.ReadContext,
+  handleOpt: ?SKStore.EHandle<SKStore.SID, V>,
+): Array<V> {
+  handleOpt match {
+  | None() -> Array[]
+  | Some(h) ->
+    out = mutable Vector<V>[];
+    for ((_, files) in r.items(h)) {
+      for (f in files) out.push(f)
+    };
+    out.toArray()
+  }
+}
+
+private fun buildLinkGraph(
+  g: mutable SKStore.GraphContext,
   target: String,
-): SKStore.EHandle<SKStore.IID, LinkInputFile> {
-  if (context.unsafeMaybeGetEagerDir(kLinkConfigDirName).isSome()) {
-    return SKStore.EHandle(
-      SKStore.IID::keyType,
-      LinkInputFile::type,
-      kLinkConfigDirName,
-    )
-  };
+  beObjectsMount: SKStore.EHandle<SKStore.SID, ReactiveLink.ObjectFile>,
+  beMetaMount: SKStore.EHandle<SKStore.IID, BackendMetaFile>,
+  externMountOpt: ?SKStore.EHandle<SKStore.SID, BuildRunner.ExternOutputFile>,
+  cMountOpt: ?SKStore.EHandle<SKStore.SID, BuildRunner.CompiledObjFile>,
+  llvmMountOpt: ?SKStore.EHandle<SKStore.SID, BuildRunner.CompiledLlvmObjFile>,
+  resMountOpt: ?SKStore.EHandle<SKStore.SID, BuildRunner.CompiledResourceFile>,
+): void {
   fmt = targetFormatFor(target);
-  linkCfg = context.mkdir(
+  linkCfg = g.input(
     SKStore.IID::keyType,
     LinkInputFile::type,
     kLinkConfigDirName,
-  );
-  beObjectsMount = SKStore.EHandle(
-    SKStore.SID::keyType,
-    ReactiveLink.ObjectFile::type,
-    kLinkMountBackendObjectsDir,
-  );
-  beMetaMount = SKStore.EHandle(
-    SKStore.IID::keyType,
-    BackendMetaFile::type,
-    kLinkMountBackendMetaDir,
   );
 
   // Project each backend `ObjectFile` to its stable `.o` path so function-body
   // edits (same path, bumped revision/stamp) cut off `linkPlanDir`,
   // `extSpecDir`, and `filinConfigDir` in O(1)!
-  beObjPaths = beObjectsMount.map(
+  beObjPaths = g.map(
+    beObjectsMount,
     SKStore.SID::keyType,
     SKStore.StringFile::type,
-    context,
     kLinkBeObjPathsDirName,
-    (_ctx, writer, key, values) ~> {
+    (_r, writer, key, values) ~> {
       out = mutable Vector<SKStore.StringFile>[];
       for (v in values) out.push(SKStore.StringFile(v.path));
       writer.setArray(key, out.toArray())
     },
-  );
-  _ = beObjectsMount.map(
+  ){};
+  _ = g.map(
+    beObjectsMount,
     SKStore.SID::keyType,
     BackendNotesFile::type,
-    context,
     kLinkBeNotesDirName,
-    (_ctx, writer, key, values) ~> {
+    (_r, writer, key, values) ~> {
       out = mutable Vector<BackendNotesFile>[];
       for (v in values) {
         if (!v.notes.isEmpty()) out.push(BackendNotesFile(v.notes))
       };
       if (!out.isEmpty()) writer.setArray(key, out.toArray())
     },
-  );
+  ){};
 
-  filinActive = linkCfg.map(
+  filinActive = g.map(
+    linkCfg,
     SKStore.IID::keyType,
     SKStore.BoolFile::type,
-    context,
     kLinkFilinActiveDirName,
-    (ctx, writer, key, values) ~> {
+    (r, writer, key, values) ~> {
       inp = values.first;
-      active = beMetaMount.maybeGet(ctx, SKStore.IID(0)) match {
+      active = r.maybeGet(beMetaMount, SKStore.IID(0)) match {
       | Some(meta) ->
         !meta.stopAfterSpecialization &&
           meta.emit != "llvm-ir" &&
@@ -816,17 +790,17 @@ private fun ensureLinkGraph(
       };
       writer.set(key, SKStore.BoolFile(active))
     },
-  );
+  ){};
 
-  linkPlan = linkCfg.map(
+  linkPlan = g.map(
+    linkCfg,
     SKStore.IID::keyType,
     LinkPlanFile::type,
-    context,
     kLinkPlanDirName,
-    (ctx, writer, key, values) ~> {
+    (r, writer, key, values) ~> {
       inp = values.first;
       conf = inp.config;
-      meta = beMetaMount.maybeGet(ctx, SKStore.IID(0)) match {
+      meta = r.maybeGet(beMetaMount, SKStore.IID(0)) match {
       | Some(m) -> m
       | None() -> return void
       };
@@ -857,29 +831,13 @@ private fun ensureLinkGraph(
       // Collect stable backend `.o` paths (via `beObjPaths` for O(1) cut-off on
       // body edits) and any mounted declbuild feeds.
       backendObjPaths = mutable Vector<String>[];
-      for ((_, vals) in beObjPaths.items(ctx)) {
+      for ((_, vals) in r.items(beObjPaths)) {
         for (p in vals) backendObjPaths.push(p.value)
       };
-      externOuts = readEagerValuesTracked(
-        ctx,
-        kLinkMountExternDir,
-        BuildRunner.ExternOutputFile::type,
-      );
-      cObjs = readEagerValuesTracked(
-        ctx,
-        kLinkMountCDir,
-        BuildRunner.CompiledObjFile::type,
-      );
-      llvmObjs = readEagerValuesTracked(
-        ctx,
-        kLinkMountLlvmDir,
-        BuildRunner.CompiledLlvmObjFile::type,
-      );
-      resObjs = readEagerValuesTracked(
-        ctx,
-        kLinkMountResDir,
-        BuildRunner.CompiledResourceFile::type,
-      );
+      externOuts = readMountedValues(r, externMountOpt);
+      cObjs = readMountedValues(r, cMountOpt);
+      llvmObjs = readMountedValues(r, llvmMountOpt);
+      resObjs = readMountedValues(r, resMountOpt);
 
       // Isolate native feeds to the output's `root-module` closure so
       // unrelated modules (e.g. test-only C/LLVM/extern units) never leak into
@@ -941,9 +899,6 @@ private fun ensureLinkGraph(
       );
       beArr = backendObjPaths.toArray();
       declArr = declReactivePaths.toArray();
-      // Preserve the exact link-order position of declarative C/LLVM/resource `.o`
-      // files inside the `staticLibs` slice (after `middle`) via a dedicated
-      // placeholder, instead of moving them ahead of `middle`.
       extStaticLibsVec = mutable Vector<String>[];
       insertedDeclPlaceholder = false;
       for (p in allStaticLibs) {
@@ -965,6 +920,9 @@ private fun ensureLinkGraph(
       for (eo in externOuts) {
         for (pair in eo.linkLibs) extHashes.push(pair)
       };
+      for (co in cObjs) extHashes.push((co.objPath, co.objHash));
+      for (lo in llvmObjs) extHashes.push((lo.objPath, lo.objHash));
+      for (ro in resObjs) extHashes.push((ro.objPath, ro.objHash));
 
       deferredLlvmUnits = declBrOpt
         .map(b -> b.deferredLlvmUnits)
@@ -1004,18 +962,14 @@ private fun ensureLinkGraph(
         ),
       )
     },
-  );
+  ){};
 
-  // Cached `clang++ -###` driver probe (runs once per unique unambiguous
-  // flag + toolchain identity + probe epoch key; automatically invalidates on
-  // clang++ / SDKROOT / DEVELOPER_DIR / LIBRARY_PATH changes or transient
-  // probe/CRT failures without spawning clang++ on incremental relinks).
-  probeReq = linkPlan.map(
+  probeReq = g.map(
+    linkPlan,
     SKStore.SID::keyType,
     LinkProbeReqFile::type,
-    context,
     kLinkProbeReqDirName,
-    (_ctx, writer, _key, values) ~> {
+    (_r, writer, _key, values) ~> {
       plan = values.first;
       if (plan.useFilin && !plan.effectiveConfig.isWasm()) {
         pk = buildNativeProbeKey(
@@ -1027,13 +981,13 @@ private fun ensureLinkGraph(
         writer.set(pk, LinkProbeReqFile(plan.effectiveConfig, plan.linkArgs))
       }
     },
-  );
-  driverProbe = probeReq.map(
+  ){};
+  driverProbe = g.map(
+    probeReq,
     SKStore.SID::keyType,
     LinkDriverProbeFile::type,
-    context,
     kLinkDriverProbeDirName,
-    (_ctx, writer, key, values) ~> {
+    (_r, writer, key, values) ~> {
       req = values.first;
       writer.set(
         key,
@@ -1042,17 +996,14 @@ private fun ensureLinkGraph(
         ),
       )
     },
-  );
+  ){};
 
-  // Resolve ONLY external linker inputs (CRT `.o`, system/runtime `.a`, `.so`
-  // neededLibs, Mach-O `.tbd`) around `kReactiveObjectsPlaceholder` and
-  // `kDeclReactiveObjectsPlaceholder`. Never touches compiler/declbuild `.o`s!
-  extSpec = linkPlan.map(
+  extSpec = g.map(
+    linkPlan,
     SKStore.IID::keyType,
     Filin.ResolvedExternalLinkSpec::type,
-    context,
     kLinkExtSpecDirName,
-    (ctx, writer, key, values) ~> {
+    (r, writer, key, values) ~> {
       plan = values.first;
       if (!plan.useFilin) return void;
       conf = plan.effectiveConfig;
@@ -1073,8 +1024,8 @@ private fun ensureLinkGraph(
           plan.toolchainId,
           plan.probeEpoch,
         );
-        driverProbe
-          .maybeGet(ctx, pk)
+        r
+          .maybeGet(driverProbe, pk)
           .flatMap(f -> f.probe)
           .map(ps -> {
             (prefix, middle, suffix) = ps;
@@ -1101,18 +1052,18 @@ private fun ensureLinkGraph(
       };
       writer.set(key, spec)
     },
-  );
+  ){};
 
-  extObjPaths = extSpec.map(
+  extObjPaths = g.map(
+    extSpec,
     SKStore.SID::keyType,
     SKStore.StringFile::type,
-    context,
     kLinkExtObjPathsDirName,
-    (ctx, writer, _key, values) ~> {
+    (r, writer, _key, values) ~> {
       spec = values.first;
       if (!(spec.status is Filin.FilinGraphOk _)) return void;
       hashMap = mutable UnorderedMap<String, String>[];
-      linkPlan.maybeGet(ctx, SKStore.IID(0)).each(p -> {
+      r.maybeGet(linkPlan, SKStore.IID(0)).each(p -> {
         for ((path, h) in p.staticLibHashes) hashMap.set(path, h)
       });
       for (p in spec.extObjects) {
@@ -1120,18 +1071,18 @@ private fun ensureLinkGraph(
         writer.set(SKStore.SID(p), SKStore.StringFile(`${p}|${stamp}`))
       }
     },
-  );
+  ){};
 
-  extArPaths = extSpec.map(
+  extArPaths = g.map(
+    extSpec,
     SKStore.SID::keyType,
     ExtArchiveEntryFile::type,
-    context,
     kLinkExtArPathsDirName,
-    (ctx, writer, _key, values) ~> {
+    (r, writer, _key, values) ~> {
       spec = values.first;
       if (!(spec.status is Filin.FilinGraphOk _)) return void;
       hashMap = mutable UnorderedMap<String, String>[];
-      linkPlan.maybeGet(ctx, SKStore.IID(0)).each(p -> {
+      r.maybeGet(linkPlan, SKStore.IID(0)).each(p -> {
         for ((path, h) in p.staticLibHashes) hashMap.set(path, h)
       });
       for ((p, isWhole) in spec.extArchives) {
@@ -1139,18 +1090,15 @@ private fun ensureLinkGraph(
         writer.set(SKStore.SID(p), ExtArchiveEntryFile(p, isWhole, diskHash))
       }
     },
-  );
+  ){};
 
-  // Reactive direct object bytes dir: combines compiler `.o` feed, C `.o` feed,
-  // resource `.o` feed, external CRT `.o`s, and `--whole-archive` members.
-  // A 1-function Skip edit reads and parses ONLY that single `.o`!
   asFileHandle = (dn: SKStore.DirName) ->
     SKStore.EHandle(SKStore.SID::keyType, (f: SKStore.File) ~> f, dn);
   objParents = mutable Vector<
     (
       SKStore.EHandle<SKStore.SID, SKStore.File>,
       (
-        SKStore.TMapFun<
+        SKStore.PureMapFun<
           SKStore.SID,
           SKStore.File,
           SKStore.SID,
@@ -1161,12 +1109,12 @@ private fun ensureLinkGraph(
     ),
   >[
     (
-      asFileHandle(kLinkMountBackendObjectsDir),
+      asFileHandle(beObjectsMount.dirName),
       (
-        (ctx, writer, _key, values) ~> {
+        (r, writer, _key, values) ~> {
           if (
-            filinActive
-              .maybeGet(ctx, SKStore.IID(0))
+            r
+              .maybeGet(filinActive, SKStore.IID(0))
               .map(b -> b.value)
               .default(false)
           ) {
@@ -1185,8 +1133,9 @@ private fun ensureLinkGraph(
     (
       asFileHandle(extObjPaths.dirName),
       (
-        (_ctx, writer, key, _values) ~> {
-          writer.set(key, Filin.readObjectBytesReactive(key.value))
+        (_r, writer, key, _values) ~> {
+          bytes = FileSystem.tryReadBinaryFile(key.value).fromSuccess();
+          writer.set(key, Filin.ObjectBytesFile(bytes))
         },
         None(),
       ),
@@ -1194,13 +1143,16 @@ private fun ensureLinkGraph(
     (
       asFileHandle(extArPaths.dirName),
       (
-        (_ctx, writer, _key, values) ~> {
+        (_r, writer, _key, values) ~> {
           for (v in values) {
             entry = ExtArchiveEntryFile::type(v);
             if (entry.wholeArchive) {
-              for ((mid, ob) in Filin.expandArchiveMembersReactive(
+              arBytes = FileSystem.tryReadBinaryFile(entry.path).fromSuccess();
+              for ((mid, ob) in Filin.expandArchiveMembersFromBytes(
                 entry.path,
+                arBytes,
                 fmt,
+                p -> Some(FileSystem.tryReadBinaryFile(p).fromSuccess()),
               )) {
                 writer.set(SKStore.SID(mid), ob)
               }
@@ -1211,15 +1163,15 @@ private fun ensureLinkGraph(
       ),
     ),
   ];
-  if (context.maybeGetDir(kLinkMountCDir).isSome()) {
+  cMountOpt.each(cMount -> {
     objParents.push(
       (
-        asFileHandle(kLinkMountCDir),
+        asFileHandle(cMount.dirName),
         (
-          (ctx, writer, _key, values) ~> {
+          (r, writer, _key, values) ~> {
             if (
-              filinActive
-                .maybeGet(ctx, SKStore.IID(0))
+              r
+                .maybeGet(filinActive, SKStore.IID(0))
                 .map(b -> b.value)
                 .default(false)
             ) {
@@ -1236,16 +1188,16 @@ private fun ensureLinkGraph(
         ),
       ),
     )
-  };
-  if (context.maybeGetDir(kLinkMountLlvmDir).isSome()) {
+  });
+  llvmMountOpt.each(llvmMount -> {
     objParents.push(
       (
-        asFileHandle(kLinkMountLlvmDir),
+        asFileHandle(llvmMount.dirName),
         (
-          (ctx, writer, _key, values) ~> {
+          (r, writer, _key, values) ~> {
             if (
-              filinActive
-                .maybeGet(ctx, SKStore.IID(0))
+              r
+                .maybeGet(filinActive, SKStore.IID(0))
                 .map(b -> b.value)
                 .default(false)
             ) {
@@ -1262,16 +1214,16 @@ private fun ensureLinkGraph(
         ),
       ),
     )
-  };
-  if (context.maybeGetDir(kLinkMountResDir).isSome()) {
+  });
+  resMountOpt.each(resMount -> {
     objParents.push(
       (
-        asFileHandle(kLinkMountResDir),
+        asFileHandle(resMount.dirName),
         (
-          (ctx, writer, _key, values) ~> {
+          (r, writer, _key, values) ~> {
             if (
-              filinActive
-                .maybeGet(ctx, SKStore.IID(0))
+              r
+                .maybeGet(filinActive, SKStore.IID(0))
                 .map(b -> b.value)
                 .default(false)
             ) {
@@ -1288,159 +1240,75 @@ private fun ensureLinkGraph(
         ),
       ),
     )
-  };
-  objBytesDir = SKStore.EHandle::multiMap(
+  });
+  objBytesDir = g.multiMap(
     SKStore.SID::keyType,
     Filin.ObjectBytesFile::type,
-    context,
     objParents.toArray(),
     kLinkObjBytesDirName,
   );
 
-  // Lazy archive `.a` members dir (parsed once; never re-read on Skip edits!).
-  arBytesDir = extArPaths.map(
+  arBytesDir = g.map(
+    extArPaths,
     SKStore.SID::keyType,
     Filin.ObjectBytesFile::type,
-    context,
     kLinkArBytesDirName,
-    (_ctx, writer, _key, values) ~> {
+    (_r, writer, _key, values) ~> {
       entry = values.first;
       if (!entry.wholeArchive) {
-        for ((mid, ob) in Filin.expandArchiveMembersReactive(entry.path, fmt)) {
+        arBytes = FileSystem.tryReadBinaryFile(entry.path).fromSuccess();
+        for ((mid, ob) in Filin.expandArchiveMembersFromBytes(
+          entry.path,
+          arBytes,
+          fmt,
+          p -> Some(FileSystem.tryReadBinaryFile(p).fromSuccess()),
+        )) {
           writer.set(SKStore.SID(mid), ob)
         }
       }
     },
-  );
+  ){};
 
-  // Wire the target-appropriate Filin reactive DAG directly onto
-  // `(objBytesDir, arBytesDir, filinConfigDir)` inside this `ContextGraph` stage!
-  filinHandle: FilinLinkerHandle = fmt match {
-  | Filin.FormatElf() ->
-    elfCfgDir = extSpec.map(
-      SKStore.SID::keyType,
-      Filin.ElfLinkConfig::type,
-      context,
-      kLinkFilinConfigDirName,
-      (ctx, writer, _key, values) ~> {
-        spec = values.first;
-        if (!(spec.status is Filin.FilinGraphOk _)) return void;
-        spec.elfConfig.each(baseCfg -> {
-          linkPlan.maybeGet(ctx, SKStore.IID(0)).each(plan -> {
-            if (plan.useFilin) {
-              order = spliceInputOrder(
-                spec.orderTemplate,
-                plan.backendObjects,
-                plan.declObjects,
-              );
-              writer.set(
-                SKStore.SID("config"),
-                baseCfg with {
-                  inputOrder => order,
-                  slotSlack => if (!baseCfg.pie && !baseCfg.shared) {
-                    0
-                  } else {
-                    baseCfg.slotSlack
-                  },
-                  objSlack => if (!baseCfg.pie && !baseCfg.shared) {
-                    0
-                  } else {
-                    baseCfg.objSlack
-                  },
-                  useSlotAlloc => !baseCfg.pie && !baseCfg.shared,
-                },
-              )
-            }
-          })
-        })
-      },
-    );
-    FilinElfHandle(
-      Filin.ElfLinker::createFromDirs(
-        context,
-        objBytesDir,
-        arBytesDir,
-        elfCfgDir,
-      ),
-    )
-  | Filin.FormatWasm() ->
-    wasmCfgDir = extSpec.map(
-      SKStore.SID::keyType,
-      Filin.LinkConfig::type,
-      context,
-      kLinkFilinConfigDirName,
-      (ctx, writer, _key, values) ~> {
-        spec = values.first;
-        if (!(spec.status is Filin.FilinGraphOk _)) return void;
-        spec.wasmConfig.each(baseCfg -> {
-          linkPlan.maybeGet(ctx, SKStore.IID(0)).each(plan -> {
-            if (plan.useFilin) {
-              order = spliceInputOrder(
-                spec.orderTemplate,
-                plan.backendObjects,
-                plan.declObjects,
-              );
-              writer.set(
-                SKStore.SID("config"),
-                baseCfg with {inputOrder => order},
-              )
-            }
-          })
-        })
-      },
-    );
-    FilinWasmHandle(
-      Filin.WasmLinker::createFromDirs(
-        context,
-        objBytesDir,
-        arBytesDir,
-        wasmCfgDir,
-      ),
-    )
-  | Filin.FormatMachO() ->
-    machOCfgDir = extSpec.map(
-      SKStore.SID::keyType,
-      Filin.MachOLinkConfig::type,
-      context,
-      kLinkFilinConfigDirName,
-      (ctx, writer, _key, values) ~> {
-        spec = values.first;
-        if (!(spec.status is Filin.FilinGraphOk _)) return void;
-        spec.machOConfig.each(baseCfg -> {
-          linkPlan.maybeGet(ctx, SKStore.IID(0)).each(plan -> {
-            if (plan.useFilin) {
-              order = spliceInputOrder(
-                spec.orderTemplate,
-                plan.backendObjects,
-                plan.declObjects,
-              );
-              writer.set(
-                SKStore.SID("config"),
-                baseCfg with {
-                  inputOrder => order,
-                  slotSlack => if (plan.effectiveConfig.optLevel > 0) {
-                    0
-                  } else {
-                    baseCfg.slotSlack
-                  },
-                },
-              )
-            }
-          })
-        })
-      },
-    );
-    FilinMachOHandle(
-      Filin.MachOLinker::createFromDirs(
-        context,
-        objBytesDir,
-        arBytesDir,
-        machOCfgDir,
-      ),
-    )
-  };
-  context.setPersistent(kFilinHandlePersistentKey, filinHandle);
-  linkCfg
+  filinHandle = Filin.buildEmbeddedLinker(
+    g,
+    fmt,
+    extSpec,
+    objBytesDir,
+    arBytesDir,
+    kLinkFilinConfigDirName,
+    (r, spec) ~>
+      r.maybeGet(linkPlan, SKStore.IID(0)).flatMap(plan -> {
+        if (!plan.useFilin) {
+          None()
+        } else {
+          order = spliceInputOrder(
+            spec.orderTemplate,
+            plan.backendObjects,
+            plan.declObjects,
+          );
+          Some((order, plan.effectiveConfig.optLevel))
+        }
+      })
+    ,
+  );
+  _ = g.input(
+    SKStore.IID::keyType,
+    Filin.LinkerHandle::castFile,
+    kLinkFilinHandleDirName,
+    Array[(SKStore.IID(0), filinHandle)],
+  );
+  _ = g.input(
+    SKStore.IID::keyType,
+    LinkOutputStampFile::type,
+    kLinkOutputStampDirName,
+    Array[],
+  );
+  _ = g.feed(linkPlan, Some(kLinkPlanFeedDirName));
+  _ = g.feed(objBytesDir, Some(kLinkObjBytesFeedDirName));
+  _ = g.feed(arBytesDir, Some(kLinkArBytesFeedDirName));
+  _ = g.feed(extSpec, Some(kLinkExtSpecFeedDirName));
+  _ = g.feed(beObjPaths, Some(kLinkBeObjPathsFeedDirName));
+  void
 }
 
 // Pure disk sink hook for `linkId`: all Filin parsing, layout, and relocation
@@ -1525,21 +1393,46 @@ private fun outputConfigForEntry(
   }
 }
 
-private fun executeLinkPostUpdate(ctx: mutable SKStore.Context): void {
+private fun linkOutputStampHandle(): SKStore.EHandle<
+  SKStore.IID,
+  LinkOutputStampFile,
+> {
+  SKStore.EHandle(
+    SKStore.IID::keyType,
+    LinkOutputStampFile::type,
+    kLinkOutputStampDirName,
+  )
+}
+
+private fun linkFilinHandleDir(): SKStore.EHandle<
+  SKStore.IID,
+  Filin.LinkerHandle,
+> {
+  SKStore.EHandle(
+    SKStore.IID::keyType,
+    Filin.LinkerHandle::castFile,
+    kLinkFilinHandleDirName,
+  )
+}
+
+private fun executeLinkSink(
+  snap: readonly SKStore.Context,
+  tick: SKStore.Tick,
+): ?(mutable SKStore.TxContext ~> void) {
   planDir = SKStore.EHandle(
     SKStore.IID::keyType,
     LinkPlanFile::type,
     kLinkPlanDirName,
   );
-  plan = planDir.unsafeMaybeGet(ctx, SKStore.IID(0)) match {
+  plan = planDir.unsafeMaybeGet(snap, SKStore.IID(0)) match {
   | Some(p) -> p
-  | None() -> return void
+  | None() -> return None()
   };
-  if (plan.stopAfterSpecialization) return void;
+  if (plan.stopAfterSpecialization) return None();
 
   allNotes = mutable Vector<String>[];
   for (n in plan.notes) allNotes.push(n);
-  ctx.unsafeMaybeGetEagerDir(kLinkBeNotesDirName).each(nd -> {
+  snap.unsafeMaybeGetEagerDir(kLinkBeNotesDirName).each(nd -> {
     for ((_, files) in nd.unsafeGetFileIter()) {
       for (f in files) {
         for (n in BackendNotesFile::type(f).notes) allNotes.push(n)
@@ -1550,7 +1443,8 @@ private fun executeLinkPostUpdate(ctx: mutable SKStore.Context): void {
     print_error(`[new-backend] emission notes: ${allNotes.size()}\n`);
     for (n in allNotes.toArray().slice(0, 20)) print_error(`  ${n}\n`)
   };
-  recordOutputStamp = () -> {
+  stampDir = linkOutputStampHandle();
+  buildOutputStamp = () -> {
     outHash = if (
       plan.effectiveConfig.output != "-" &&
       FileSystem.exists(plan.effectiveConfig.output)
@@ -1559,27 +1453,22 @@ private fun executeLinkPostUpdate(ctx: mutable SKStore.Context): void {
     } else {
       ""
     };
-    ctx.setPersistent(
-      kLinkOutputStampPersistentKey,
-      LinkOutputStampFile(plan.forceRev, plan.effectiveConfig.output, outHash),
-    )
+    LinkOutputStampFile(plan.forceRev, plan.effectiveConfig.output, outHash)
   };
   if (plan.emit == "llvm-ir") {
     runCompilerPhase("next/emit_llvm_ir", () ->
       ReactiveLink.emitLlvmIr(plan.effectiveConfig, plan.texts)
     );
-    recordOutputStamp();
-    return void
+    stamp = buildOutputStamp();
+    return Some(tx ~> tx.set(stampDir, SKStore.IID(0), stamp))
   };
   if (plan.emit == "llvm-ir-units") {
-    return void
+    return None()
   };
 
   conf = plan.effectiveConfig;
   traceEnabled = Environ.varOpt("SKC_CG_TRACE").isSome();
-  handleOpt = ctx.getPersistent(kFilinHandlePersistentKey).map(f ->
-    FilinLinkerHandle::castFile(f)
-  );
+  handleOpt = linkFilinHandleDir().unsafeMaybeGet(snap, SKStore.IID(0));
 
   if (!plan.useFilin && plan.linkerMode == "filin") {
     throw SkipError.CompileFailureException{
@@ -1595,46 +1484,49 @@ private fun executeLinkPostUpdate(ctx: mutable SKStore.Context): void {
       Filin.ResolvedExternalLinkSpec::type,
       kLinkExtSpecDirName,
     );
-    specStatus = extSpecDir.unsafeMaybeGet(ctx, SKStore.IID(0)) match {
+    specStatus = extSpecDir.unsafeMaybeGet(snap, SKStore.IID(0)) match {
     | Some(spec) -> spec.status
     | None() -> Filin.FilinGraphIdle()
     };
     effectiveStatus = (specStatus, handleOpt) match {
-    | (Filin.FilinGraphOk(), Some(h)) -> h.status(ctx)
+    | (Filin.FilinGraphOk(), Some(h)) -> h.status(snap)
     | (Filin.FilinGraphOk(), None()) -> Filin.FilinGraphIdle()
     | (st, _) -> st
     };
     effectiveStatus match {
     | Filin.FilinGraphOk() ->
       handle = handleOpt.fromSome();
-      forceFullFlush = ctx.getPersistent(kLinkOutputStampPersistentKey) match {
-      | Some(d @ LinkOutputStampFile _) ->
-        d.forceRev != plan.forceRev || d.outputPath != conf.output
-      | _ -> true
-      };
-      if (forceFullFlush) {
-        handle.clearDiskSync(ctx)
-      };
+      forceFullFlush =
+        (conf.output != "-" && !FileSystem.exists(conf.output)) ||
+        (stampDir.unsafeMaybeGet(snap, SKStore.IID(0)) match {
+        | Some(d) -> d.forceRev != plan.forceRev || d.outputPath != conf.output
+        | None() -> true
+        });
       Filin.removeStandaloneDb(conf.output);
-      flushOutcome: Result<Bool, Filin.FilinGraphStatus> = runCompilerPhase(
-        "next/filin",
-        () -> {
-          try {
-            Success(handle.flushToFile(ctx, conf.output))
-          } catch {
-          | exn -> Failure(Filin.filinStatusFromExn(exn))
-          }
-        },
-      );
+      flushOutcome: Result<
+        (Bool, mutable SKStore.TxContext ~> void),
+        Filin.FilinGraphStatus,
+      > = runCompilerPhase("next/filin", () -> {
+        try {
+          Success(
+            handle.flushPostCommit(snap, conf.output, tick, forceFullFlush),
+          )
+        } catch {
+        | exn -> Failure(Filin.filinStatusFromExn(exn))
+        }
+      });
       flushOutcome match {
-      | Success(inc) ->
+      | Success((inc, ack)) ->
         if (traceEnabled) {
           print_error(
             `[cg-link] linker=filin format=${handle.formatName()} incremental=${inc}\n`,
           )
         };
-        recordOutputStamp();
-        return void
+        stamp = buildOutputStamp();
+        return Some(tx ~> {
+          ack(tx);
+          tx.set(stampDir, SKStore.IID(0), stamp)
+        })
       | Failure(Filin.FilinGraphFallback(reason)) ->
         if (plan.linkerMode == "filin") {
           throw SkipError.CompileFailureException{
@@ -1687,7 +1579,6 @@ private fun executeLinkPostUpdate(ctx: mutable SKStore.Context): void {
     print_error(`[cg-link] linker=lld mode=${plan.linkerMode}\n`)
   };
 
-  handleOpt.each(h -> h.clearDiskSync(ctx));
   Filin.removeStandaloneDb(conf.output);
   linkObjects = if (plan.deferredLlvmUnits.isEmpty()) {
     plan.backendObjects
@@ -1700,7 +1591,7 @@ private fun executeLinkPostUpdate(ctx: mutable SKStore.Context): void {
         for (sel in du.inlineSkipHelpers) selectors.push(sel)
       };
       shardTexts = mutable Vector<(String, String)>[];
-      ctx.unsafeMaybeGetEagerDir(kLinkBeObjPathsDirName).each(pd -> {
+      snap.unsafeMaybeGetEagerDir(kLinkBeObjPathsDirName).each(pd -> {
         for ((unitKey, files) in pd.unsafeGetFileIter()) {
           uName = SKStore.SID::keyType(unitKey).value;
           if (
@@ -1738,10 +1629,25 @@ private fun executeLinkPostUpdate(ctx: mutable SKStore.Context): void {
     });
     objPathsVec.toArray()
   };
-  runCompilerPhase("next/link", () ->
-    ReactiveLink.link(conf, linkObjects, plan.exports)
-  );
-  recordOutputStamp()
+  if (conf.output != "-") {
+    _ = FileSystem.removeFile(conf.output)
+  };
+  try {
+    runCompilerPhase("next/link", () ->
+      ReactiveLink.link(conf, linkObjects, plan.exports)
+    )
+  } catch {
+  | exn ->
+    if (conf.output != "-") {
+      _ = FileSystem.removeFile(conf.output)
+    };
+    throw exn
+  };
+  stamp = buildOutputStamp();
+  Some(tx ~> {
+    handleOpt.each(h -> h.clearDiskSync(tx.unsafeContext()));
+    tx.set(stampDir, SKStore.IID(0), stamp)
+  })
 }
 
 fun run(
@@ -1766,6 +1672,16 @@ fun run(
       SkipError.CompileFailureException{message => msg},
     );
     skipExit(2)
+  | err @ SKStore.DiagnosticsException _ ->
+    msg = if (err.diagnostics.size() == 1) {
+      err.diagnostics[0].message
+    } else {
+      err.getMessage()
+    };
+    ReactivePipeline.printFailure(
+      SkipError.CompileFailureException{message => msg},
+    );
+    skipExit(2)
   | err @ SkipError.CompileFailureException _ ->
     ReactivePipeline.printFailure(err);
     skipExit(2)
@@ -1784,36 +1700,19 @@ private fun runInner(
   ReactivePipeline.checkSupported(config);
   declOpt = resolveDeclPlan(config, stateDbOpt);
 
-  (durability, lockFdOpt) = stateDbOpt match {
+  durability = stateDbOpt match {
   | Some(path) ->
     parentDir = Path.dirname(path);
     if (!parentDir.isEmpty()) {
       BuildManifest.ensureDir(parentDir)
     };
-    lockPath = `${path}.skc.lock`;
-    lockFd = Posix.tryLockFile(lockPath) match {
-    | Success(fd) -> fd
-    | Failure(err) ->
-      throw SkipError.CompileFailureException{
-        message => `Failed to acquire state-db lock '${lockPath}': ${err}\n`,
-      }
-    };
-    (SKStore.Persistent(path), Some(lockFd))
+    SKStore.Persistent(path)
   | None() ->
-    dur = if (useExistingPersistentHeap) SKStore.Persistent("") else {
+    if (useExistingPersistentHeap) SKStore.Persistent("") else {
       SKStore.InMemory()
-    };
-    (dur, None())
+    }
   };
-
-  try {
-    runWithDurability(config, debugStore, declOpt, durability)
-  } catch {
-  | exn ->
-    lockFdOpt.each(Posix.unlockFile);
-    throw exn
-  };
-  lockFdOpt.each(Posix.unlockFile)
+  runWithDurability(config, debugStore, declOpt, durability)
 }
 
 private fun runWithDurability(
@@ -2192,6 +2091,7 @@ private fun runWithDurability(
     graph.addStageFun{
       id => stageFeId,
       build => (g, upstreams) ~> {
+        FileCache.buildReactiveFileCache(g);
         if (feHasExtern) {
           _ = g.mountFeed(
             kFrontendMountExternDir,
@@ -2207,8 +2107,7 @@ private fun runWithDurability(
       deps => feDeps,
       profile,
       peerGroup => fePeerGroup,
-      postUpdate => Some(ctx ~> SkipError.throwContextErrors(ctx)),
-      wrapUpdate => Some((ctx, f) ~> ReactivePipeline.rendering(ctx, f)),
+      diagnostics => Some(ctx ~> SkipError.collectContextDiagnostics(ctx)),
     };
     if (fePeerGroup.isSome() && parseForceRebaseEnv()) {
       graph.forceRebase(stageFeId)
@@ -2398,8 +2297,7 @@ private fun runWithDurability(
         } else {
           None()
         },
-        postUpdate => Some(ctx ~> SkipError.throwContextErrors(ctx)),
-        wrapUpdate => Some((ctx, f) ~> ReactivePipeline.rendering(ctx, f)),
+        diagnostics => Some(ctx ~> SkipError.collectContextDiagnostics(ctx)),
       };
       activeInputs.set(stageBeId, tx ~> {
         ctx = tx.unsafeContext();
@@ -2503,7 +2401,7 @@ private fun runWithDurability(
       graph.addStageFun{
         id => stageLinkId,
         build => (g, upstreams) ~> {
-          _ = g.mountFeed(
+          beObjectsMount = g.mountFeed(
             kLinkMountBackendObjectsDir,
             upstreams[upstreamBeId],
             SKStore.FeedHandle(
@@ -2512,7 +2410,7 @@ private fun runWithDurability(
               kBackendObjectsFeedName,
             ),
           );
-          _ = g.mountFeed(
+          beMetaMount = g.mountFeed(
             kLinkMountBackendMetaDir,
             upstreams[upstreamBeId],
             SKStore.FeedHandle(
@@ -2521,61 +2419,113 @@ private fun runWithDurability(
               kBackendMetaFeedName,
             ),
           );
+          externMountOpt: ?SKStore.EHandle<
+            SKStore.SID,
+            BuildRunner.ExternOutputFile,
+          > = None();
+          cMountOpt: ?SKStore.EHandle<
+            SKStore.SID,
+            BuildRunner.CompiledObjFile,
+          > = None();
+          llvmMountOpt: ?SKStore.EHandle<
+            SKStore.SID,
+            BuildRunner.CompiledLlvmObjFile,
+          > = None();
+          resMountOpt: ?SKStore.EHandle<
+            SKStore.SID,
+            BuildRunner.CompiledResourceFile,
+          > = None();
           declOpt.each(dc -> {
             if (dc.hasExtern) {
-              _ = g.mountFeed(
-                kLinkMountExternDir,
-                upstreams[extId],
-                SKStore.FeedHandle(
-                  SKStore.SID::keyType,
-                  BuildRunner.ExternOutputFile::type,
-                  BuildRunner.kExternOutputsFeed,
+              !externMountOpt = Some(
+                g.mountFeed(
+                  kLinkMountExternDir,
+                  upstreams[extId],
+                  SKStore.FeedHandle(
+                    SKStore.SID::keyType,
+                    BuildRunner.ExternOutputFile::type,
+                    BuildRunner.kExternOutputsFeed,
+                  ),
                 ),
               )
             };
             if (dc.hasC) {
-              _ = g.mountFeed(
-                kLinkMountCDir,
-                upstreams[cId],
-                SKStore.FeedHandle(
-                  SKStore.SID::keyType,
-                  BuildRunner.CompiledObjFile::type,
-                  BuildRunner.kCFinalObjectsFeed,
+              !cMountOpt = Some(
+                g.mountFeed(
+                  kLinkMountCDir,
+                  upstreams[cId],
+                  SKStore.FeedHandle(
+                    SKStore.SID::keyType,
+                    BuildRunner.CompiledObjFile::type,
+                    BuildRunner.kCFinalObjectsFeed,
+                  ),
                 ),
               )
             };
             if (dc.hasLlvm) {
-              _ = g.mountFeed(
-                kLinkMountLlvmDir,
-                upstreams[llvmId],
-                SKStore.FeedHandle(
-                  SKStore.SID::keyType,
-                  BuildRunner.CompiledLlvmObjFile::type,
-                  BuildRunner.kLlvmObjectsFeed,
+              !llvmMountOpt = Some(
+                g.mountFeed(
+                  kLinkMountLlvmDir,
+                  upstreams[llvmId],
+                  SKStore.FeedHandle(
+                    SKStore.SID::keyType,
+                    BuildRunner.CompiledLlvmObjFile::type,
+                    BuildRunner.kLlvmObjectsFeed,
+                  ),
                 ),
               )
             };
             if (dc.hasRes) {
-              _ = g.mountFeed(
-                kLinkMountResDir,
-                upstreams[resId],
-                SKStore.FeedHandle(
-                  SKStore.SID::keyType,
-                  BuildRunner.CompiledResourceFile::type,
-                  BuildRunner.kResObjectsFeed,
+              !resMountOpt = Some(
+                g.mountFeed(
+                  kLinkMountResDir,
+                  upstreams[resId],
+                  SKStore.FeedHandle(
+                    SKStore.SID::keyType,
+                    BuildRunner.CompiledResourceFile::type,
+                    BuildRunner.kResObjectsFeed,
+                  ),
                 ),
               )
             }
-          })
+          });
+          buildLinkGraph(
+            g,
+            stageConf.target,
+            beObjectsMount,
+            beMetaMount,
+            externMountOpt,
+            cMountOpt,
+            llvmMountOpt,
+            resMountOpt,
+          )
         },
         deps => linkDepsVec.toArray(),
         profile,
-        postUpdate => Some(ctx ~> executeLinkPostUpdate(ctx)),
       };
+      graph.addSink(
+        SKStore.StageFeedSink(
+          stageLinkId,
+          "disk",
+          Array[
+            kLinkPlanFeedDirName,
+            kLinkObjBytesFeedDirName,
+            kLinkArBytesFeedDirName,
+            kLinkExtSpecFeedDirName,
+            kLinkBeObjPathsFeedDirName,
+          ],
+          (snap, _, tick) ~> executeLinkSink(snap, tick),
+          false,
+        ),
+      );
       activeInputs.set(stageLinkId, tx ~> {
         ctx = tx.unsafeContext();
         ctx.!debugMode = debugStore;
-        linkCfgDir = ensureLinkGraph(ctx, stageConf.target);
+        linkCfgDir = SKStore.EHandle(
+          SKStore.IID::keyType,
+          LinkInputFile::type,
+          kLinkConfigDirName,
+        );
         planLinkArgs = {
           out = mutable Vector<String>[];
           declOpt.each(dc -> {
@@ -2687,8 +2637,8 @@ private fun runWithDurability(
                 // external CRT/archive path, re-probe at most once so persistent
                 // errors (e.g. EACCES) still preserve O(1) no-op cutoff.
                 ioErr = false;
-                ctx.getPersistent(kFilinHandlePersistentKey) match {
-                | Some(h @ FilinLinkerHandle _) ->
+                linkFilinHandleDir().unsafeMaybeGet(ctx, SKStore.IID(0)) match {
+                | Some(h) ->
                   h.status(ctx) match {
                   | Filin.FilinGraphFallback(reason)
                   | Filin.FilinGraphFailed(
@@ -2697,7 +2647,7 @@ private fun runWithDurability(
                     !ioErr = true
                   | _ -> void
                   }
-                | _ -> void
+                | None() -> void
                 };
                 if (ioErr) {
                   if (prevProbeEpoch == 0) !nextProbeEpoch = 1
@@ -2727,12 +2677,12 @@ private fun runWithDurability(
           !(stageConf.no_link && stageConf.emit != "llvm-ir") &&
           stageConf.output != "-" &&
           FileSystem.exists(stageConf.output) &&
-          (ctx.getPersistent(kLinkOutputStampPersistentKey) match {
-          | Some(d @ LinkOutputStampFile _) ->
+          (linkOutputStampHandle().unsafeMaybeGet(ctx, SKStore.IID(0)) match {
+          | Some(d) ->
             d.outputPath == stageConf.output &&
               !d.outputHash.isEmpty() &&
               BuildManifest.hashFileOnDisk(stageConf.output) != d.outputHash
-          | _ -> false
+          | None() -> false
           });
         alwaysEmit =
           !stageConf.stopAfterSpecialization &&
@@ -2771,7 +2721,14 @@ private fun runWithDurability(
           nextProbeEpoch,
           nextExtStampRev,
         );
-        linkCfgDir.writeArray(ctx, SKStore.IID(0), Array[newInput])
+        prevInput = linkCfgDir.unsafeMaybeGet(ctx, SKStore.IID(0));
+        inputChanged = prevInput match {
+        | None() -> true
+        | Some(prev) -> native_eq(prev, newInput) != 0
+        };
+        if (inputChanged) {
+          linkCfgDir.writeArray(ctx, SKStore.IID(0), Array[newInput])
+        }
       })
     };
 
@@ -2872,10 +2829,6 @@ private fun runWithDurability(
     (renderedOpt, bindDocOpt)
   };
 
-  // When `--emit-abi` or `[[bind]]` is requested alongside backend/link or
-  // C/resource stages, drain and validate the frontend + ABI BEFORE running
-  // downstream stages so ABI errors never leave newly compiled C/resource
-  // objects, binaries, or manifests behind (matching Pipeline.sk).
   ((renderedAbiOpt, bindDocOpt), runResult) = if (
     needsAbi &&
     (needBackend || targets.size() > 1)
@@ -2910,7 +2863,6 @@ private fun runWithDurability(
     (abiOpt, restResult)
   } else {
     res = graph.run{targets => Some(targets), inputs => activeInputs};
-    // Validate and render ABI BEFORE `--emit=sklib` and `writeManifests`.
     abiOpt = renderAbi();
     (abiOpt, res)
   };
