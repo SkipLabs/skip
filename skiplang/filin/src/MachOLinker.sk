@@ -5013,7 +5013,10 @@ class MachOLinker(
     this.imageMetaFeed.removeCursor(ctx, "disk");
     this.relocatedFeed.removeCursor(ctx, "disk");
     this.objExportsFeed.removeCursor(ctx, "disk");
-    this.diskSync.writeArray(ctx, SKStore.SID("last"), Array[])
+    this.diskSync.writeArray(ctx, SKStore.SID("last"), Array[]);
+    if (ctx.currentArrow().isNone()) {
+      ctx.update()
+    }
   }
 
   fun lastLinkWasIncremental(context: readonly SKStore.Context): Bool {
@@ -5128,7 +5131,6 @@ class MachOLinker(
     | None() -> (-1, -1, -1)
     };
     fp = computeMachOFileFingerprint(outPath, sz).default(Array<UInt8>[]);
-    this.ackDiskFeeds(context, context.getTick());
     this.diskSync.writeArray(
       context,
       SKStore.SID("last"),
@@ -5143,7 +5145,11 @@ class MachOLinker(
           wasIncremental,
         ),
       ],
-    )
+    );
+    if (context.currentArrow().isNone()) {
+      context.update()
+    };
+    this.ackDiskFeeds(context, context.getTick())
   }
 
   private fun assembleFullImage(

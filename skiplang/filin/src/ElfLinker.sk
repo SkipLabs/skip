@@ -10502,15 +10502,17 @@ class ElfLinker(
     canonOut: String,
     wasIncremental: Bool,
   ): void {
-    tick = context.getTick();
-    this.ackDiskFeeds(context, tick);
     recordDiskSyncState(
       this.diskSync,
       context,
       outPath,
       canonOut,
       wasIncremental,
-    )
+    );
+    if (context.currentArrow().isNone()) {
+      context.update()
+    };
+    this.ackDiskFeeds(context, context.getTick())
   }
 
   fun clearDiskSync(ctx: mutable SKStore.Context): void {
@@ -10521,7 +10523,10 @@ class ElfLinker(
     this.tailLayoutFeed.removeCursor(ctx, "disk");
     this.orderedSymChunksFeed.removeCursor(ctx, "disk");
     this.slotFreeHolesFeed.removeCursor(ctx, "disk");
-    this.diskSync.writeArray(ctx, SKStore.SID("last"), Array[])
+    this.diskSync.writeArray(ctx, SKStore.SID("last"), Array[]);
+    if (ctx.currentArrow().isNone()) {
+      ctx.update()
+    }
   }
 
   fun lastLinkWasIncremental(context: readonly SKStore.Context): Bool {

@@ -2874,7 +2874,10 @@ class WasmLinker(
   fun clearDiskSync(context: mutable SKStore.Context): void {
     this.layoutFeed.removeCursor(context, "disk");
     this.relocatedFeed.removeCursor(context, "disk");
-    this.diskSync.writeArray(context, SKStore.SID("last"), Array[])
+    this.diskSync.writeArray(context, SKStore.SID("last"), Array[]);
+    if (context.currentArrow().isNone()) {
+      context.update()
+    }
   }
 
   fun lastLinkWasIncremental(context: readonly SKStore.Context): Bool {
@@ -3061,7 +3064,6 @@ class WasmLinker(
           | Some(fs) -> (fs.size, fs.mtime, fs.ctime)
           | None() -> (-1, -1, -1)
           };
-          this.ackDiskFeeds(context, context.getTick());
           this.diskSync.writeArray(
             context,
             SKStore.SID("last"),
@@ -3077,6 +3079,10 @@ class WasmLinker(
               ),
             ],
           );
+          if (context.currentArrow().isNone()) {
+            context.update()
+          };
+          this.ackDiskFeeds(context, context.getTick());
           return void
         | None() -> void
         }
@@ -3092,14 +3098,17 @@ class WasmLinker(
     | Some(fs) -> (fs.size, fs.mtime, fs.ctime)
     | None() -> (-1, -1, -1)
     };
-    this.ackDiskFeeds(context, context.getTick());
     this.diskSync.writeArray(
       context,
       SKStore.SID("last"),
       Array[
         WasmDiskSyncFile(finalCanon, context.getTick(), false, sz, mt, ct, fp),
       ],
-    )
+    );
+    if (context.currentArrow().isNone()) {
+      context.update()
+    };
+    this.ackDiskFeeds(context, context.getTick())
   }
 
   fun linkToFile(
