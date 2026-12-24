@@ -375,7 +375,7 @@ JOBS: dict[str, dict[str, Any]] = {
     },
     "native-addon-unreleased": {
         "label": ":package: native-addon-unreleased",
-        "size": "large",
+        "resource_class": "x86-0.5x512mi",
         "submodules": "bootstrap",
         "sidecars": "dockerd",
         "env": {
