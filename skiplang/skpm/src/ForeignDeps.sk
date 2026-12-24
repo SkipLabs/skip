@@ -1,0 +1,549 @@
+// Cross-ecosystem foreign dependencies (`[[foreign-deps]]`), `node_modules/.bin`
+// projection, and allowlisted `postinstall` build cache for `skpm`.
+//
+// Example: `skipruntime-ts/addon` depends on `skip:libskipruntime:cdylib`
+// (`.so`/`.dylib`) with injected `LDFLAGS`/`LD_LIBRARY_PATH`, and
+// `skipruntime-ts/wasm` links `skip:libskipruntime-wasm:wasm` directly to
+// `dist/libskipruntime.wasm`. Changes to the foreign artifact's BLAKE3 digest
+// propagate automatically into `/skpm/surface/`, `/skpm/needs_version/`, and
+// the postinstall build cache key.
+
+module Skpm;
+
+const kArtifactsDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/in/artifacts/",
+);
+const kForeignResolvedDir: SKStore.DirName = SKStore.DirName::create(
+  "/skpm/foreign_resolved/",
+);
+
+class ForeignDepRule{
+  scopeGlob: String,
+  targetEcosystem: Ecosystem,
+  targetName: String,
+  artifactKind: String,
+  linkAs: String = "",
+  injectEnv: Map<String, String> = Map[],
+} uses Equality, Show {
+  fun artifactKey(): String {
+    `${this.targetEcosystem}:${this.targetName}:${this.artifactKind}`
+  }
+
+  fun toString(): String {
+    `foreign[${this.scopeGlob}] -> ${this.artifactKey()}`
+  }
+}
+
+class ArtifactFile{
+  artifactKey: String,
+  path: String,
+  digest: String,
+  abi: String = "",
+} extends SKStore.File uses Equality
+
+class ResolvedForeignDep{
+  artifactKey: String,
+  path: String,
+  dir: String,
+  digest: String,
+  linkAs: String,
+  resolvedEnv: Map<String, String>,
+} uses Equality
+
+class ForeignResolvedFile{
+  pkgName: String,
+  deps: Array<ResolvedForeignDep>,
+  missing: Array<String>,
+  foreignHash: String,
+} extends SKStore.File uses Equality
+
+fun artifactsHandle(): SKStore.EHandle<SKStore.SID, ArtifactFile> {
+  SKStore.EHandle(SKStore.SID::keyType, ArtifactFile::type, kArtifactsDir)
+}
+
+fun foreignResolvedHandle(): SKStore.EHandle<SKStore.SID, ForeignResolvedFile> {
+  SKStore.EHandle(
+    SKStore.SID::keyType,
+    ForeignResolvedFile::type,
+    kForeignResolvedDir,
+  )
+}
+
+private fun fdStripTrailingSlash(p: String): String {
+  res = p;
+  while (res.length() > 1 && res.endsWith("/")) {
+    !res = res.stripSuffix("/")
+  };
+  res
+}
+
+private fun fdIsUnderRoot(path: String, canonRoot: String): Bool {
+  if (canonRoot == "/") {
+    path.startsWith("/")
+  } else {
+    path == canonRoot || path.startsWith(`${canonRoot}/`)
+  }
+}
+
+private fun isSafeSingleBasename(name: String): Bool {
+  if (name.isEmpty() || name == "." || name == "..") return false;
+  for (c in name.chars()) {
+    if (c == '/' || c == '\\' || c.code() == 0) return false
+  };
+  true
+}
+
+private fun isValidEnvVarName(name: String): Bool {
+  if (name.isEmpty()) return false;
+  chars = name.chars().collect(Array);
+  first = chars[0];
+  firstOk =
+    (first >= 'a' && first <= 'z') ||
+    (first >= 'A' && first <= 'Z') ||
+    first == '_';
+  if (!firstOk) return false;
+  for (i in Range(1, chars.size())) {
+    c = chars[i];
+    ok =
+      (c >= 'a' && c <= 'z') ||
+      (c >= 'A' && c <= 'Z') ||
+      (c >= '0' && c <= '9') ||
+      c == '_';
+    if (!ok) return false
+  };
+  true
+}
+
+private untracked fun resolveRelativePathStrictlyInside(
+  root: String,
+  rel: String,
+  label: String,
+): Result<(String, String), String> {
+  if (rel.isEmpty() || rel.startsWith("/")) {
+    return Failure(`invalid ${label} path '${rel}': must be a relative path`)
+  };
+  for (c in rel.chars()) {
+    if (c == '\\' || c.code() == 0) {
+      return Failure(`invalid ${label} path '${rel}': forbidden character`)
+    }
+  };
+  for (seg in rel.split("/")) {
+    if (seg == "..") {
+      return Failure(
+        `invalid ${label} path '${rel}': parent directory traversal not allowed`,
+      )
+    }
+  };
+  canonRoot = fdStripTrailingSlash(
+    FileSystem.realpath(root).default(
+      if (Path.isAbsolute(root)) {
+        Path.normalize(root)
+      } else {
+        Path.normalize(Path.join(getcwd(), root))
+      },
+    ),
+  );
+  dst = fdStripTrailingSlash(Path.normalize(Path.join(canonRoot, rel)));
+  if (!fdIsUnderRoot(dst, canonRoot) || dst == canonRoot) {
+    return Failure(
+      `invalid ${label} path '${rel}': escapes root '${canonRoot}'`,
+    )
+  };
+  Success((canonRoot, dst))
+}
+
+private untracked fun verifyAncestorsInsideRoot(
+  absPath: String,
+  canonRoot: String,
+  label: String,
+): Result<void, String> {
+  cur = fdStripTrailingSlash(absPath);
+  while (cur != canonRoot && fdIsUnderRoot(cur, canonRoot)) {
+    FileSystem.realpath(cur) match {
+    | Some(realCur) ->
+      if (!fdIsUnderRoot(fdStripTrailingSlash(realCur), canonRoot)) {
+        return Failure(
+          `${label} path '${cur}' resolves outside root '${canonRoot}'`,
+        )
+      }
+    | None() ->
+      // Reject dangling symlinks (realpath returns None, `test -L` succeeds).
+      isLink = System.subprocess(Array["test", "-L", cur]) match {
+      | Success(p) ->
+        p.exitstatus match {
+        | Posix.WExited(0) -> true
+        | _ -> false
+        }
+      | Failure _ -> false
+      };
+      if (isLink) {
+        return Failure(
+          `${label} path '${cur}' is a dangling or unresolvable symlink`,
+        )
+      }
+    };
+    parent = fdStripTrailingSlash(Path.dirname(cur));
+    if (parent == cur) break void;
+    !cur = parent
+  };
+  Success(void)
+}
+
+private untracked fun safeSymlink(
+  targetAbs: String,
+  linkPath: String,
+  label: String,
+): Result<void, String> {
+  // `rm -f` (without `-r`) removes regular files, missing paths, and symlinks
+  // (including symlinks to directories), while failing on real directories.
+  rmRes = System.subprocess(Array["rm", "-f", "--", linkPath]) match {
+  | Success(p) -> p
+  | Failure(err) ->
+    return Failure(`failed to remove existing ${label} '${linkPath}': ${err}`)
+  };
+  rmRes.exitstatus match {
+  | Posix.WExited(0) -> void
+  | _ ->
+    return Failure(
+      `failed to remove existing ${label} '${linkPath}': ${rmRes.stderr}`,
+    )
+  };
+  lnRes = System.subprocess(
+    Array["ln", "-s", "--", targetAbs, linkPath],
+  ) match {
+  | Success(p) -> p
+  | Failure(err) ->
+    return Failure(
+      `failed to link ${label} '${targetAbs}' -> '${linkPath}': ${err}`,
+    )
+  };
+  lnRes.exitstatus match {
+  | Posix.WExited(0) -> Success(void)
+  | _ ->
+    Failure(
+      `failed to link ${label} '${targetAbs}' -> '${linkPath}': ${
+        lnRes.stderr
+      }`,
+    )
+  }
+}
+
+// Parse a `<ecosystem>:<name>` target string (e.g. `"skip:libskipruntime"`).
+fun parseForeignTarget(raw: String): Result<(Ecosystem, String), String> {
+  trimmed = raw.trim();
+  if (trimmed.isEmpty()) {
+    return Failure("foreign-deps target must not be empty")
+  };
+  if (trimmed.contains(":")) {
+    (ecoRaw, nameRaw) = trimmed.splitFirst(":");
+    ecoStr = ecoRaw.trim();
+    name = nameRaw.trim();
+    if (ecoStr.isEmpty() || name.isEmpty()) {
+      return Failure(
+        `invalid foreign-deps target '${raw}': expected '<ecosystem>:<name>'`,
+      )
+    };
+    eco = ecoStr.lowercase() match {
+    | "npm" | "js" | "ts" -> EcoNpm()
+    | "skip" | "skiplang" | "skargo" -> EcoSkip()
+    | "pypi" | "python" | "py" -> EcoPyPi()
+    | "cargo" | "rust" | "rs" -> EcoCargo()
+    | "go" | "golang" -> EcoGo()
+    | "c" | "cpp" | "c++" -> EcoCustom(ecoStr.lowercase())
+    | _ ->
+      return Failure(
+        `unknown ecosystem '${ecoStr}' in foreign-deps target '${raw}'`,
+      )
+    };
+    Success((eco, name))
+  } else {
+    Success((EcoSkip(), trimmed))
+  }
+}
+
+// Expand `${artifact.dir}` and `${artifact.path}` placeholders in env values.
+fun expandArtifactTemplate(template: String, artifactPath: String): String {
+  dir = Path.dirname(artifactPath);
+  template
+    .replace("${artifact.dir}", dir)
+    .replace("${artifact.path}", artifactPath)
+}
+
+// Resolve all `[[foreign-deps]]` rules matching `manifest.relPath`, registering
+// fine-grained SKStore reads ONLY on the referenced artifact keys.
+fun resolveForeignDepsForManifest(
+  manifest: WorkspaceManifestFile,
+  rules: Array<ForeignDepRule>,
+  getArtifact: String -> ?ArtifactFile,
+): ForeignResolvedFile {
+  resolved = mutable Vector<ResolvedForeignDep>[];
+  missing = mutable Vector<String>[];
+  hashBuf = mutable Vector<String>[];
+
+  for (rule in rules) {
+    if (!scopeMatchesGlob(manifest.relPath, rule.scopeGlob)) continue;
+    aKey = rule.artifactKey();
+    getArtifact(aKey) match {
+    | None() ->
+      missing.push(aKey);
+      hashBuf.push(`MISSING:${aKey}`)
+    | Some(art) ->
+      envOut = mutable Map<String, String>[];
+      for (k => v in rule.injectEnv) {
+        envOut.set(k, expandArtifactTemplate(v, art.path))
+      };
+      resolvedEnv = envOut.chill();
+      // Hash unexpanded `rule.injectEnv` templates so `foreignHash` / `surfaceHash`
+      // stay portable across machines with different checkout paths.
+      envParts = mutable Vector<String>[];
+      for (ek in rule.injectEnv.keys().collect(Array).sorted()) {
+        envParts.push(`${ek}=${rule.injectEnv[ek]}`)
+      };
+      envSig = envParts.toArray().join("\0");
+      resolved.push(
+        ResolvedForeignDep{
+          artifactKey => aKey,
+          path => art.path,
+          dir => Path.dirname(art.path),
+          digest => art.digest,
+          linkAs => rule.linkAs,
+          resolvedEnv,
+        },
+      );
+      hashBuf.push(`${aKey}#${art.digest}@${art.abi}->${rule.linkAs}|${envSig}`)
+    }
+  };
+
+  ForeignResolvedFile{
+    pkgName => manifest.pkgName,
+    deps => resolved.toArray(),
+    missing => missing.toArray().sorted(),
+    foreignHash => blake3Hex(hashBuf.toArray().sorted().join("\n")),
+  }
+}
+
+// Materialize `link-as` foreign artifacts (e.g. `dist/libskipruntime.wasm`) into `scopeRoot`.
+untracked fun materializeForeignLinks(
+  scopeRoot: String,
+  resolved: ForeignResolvedFile,
+): Result<Int, String> {
+  linked = 0;
+  for (dep in resolved.deps) {
+    if (dep.linkAs.isEmpty()) continue;
+    (canonRoot, dst) = resolveRelativePathStrictlyInside(
+      scopeRoot,
+      dep.linkAs,
+      "link-as",
+    )?;
+    parent = Path.dirname(dst);
+    if (!parent.isEmpty()) {
+      verifyAncestorsInsideRoot(parent, canonRoot, "link-as")?;
+      FileSystem.mkdirAll(parent) match {
+      | Failure(err) ->
+        return Failure(`failed to create parent directory '${parent}': ${err}`)
+      | Success _ -> void
+      };
+      FileSystem.realpath(parent) match {
+      | Some(realParent) ->
+        if (!fdIsUnderRoot(fdStripTrailingSlash(realParent), canonRoot)) {
+          return Failure(
+            `link-as parent '${parent}' resolves outside scopeRoot '${canonRoot}'`,
+          )
+        }
+      | None() ->
+        return Failure(
+          `cannot canonicalize link-as parent directory '${parent}'`,
+        )
+      }
+    };
+    targetAbs = if (Path.isAbsolute(dep.path)) {
+      Path.normalize(dep.path)
+    } else {
+      Path.normalize(Path.join(getcwd(), dep.path))
+    };
+    safeSymlink(targetAbs, dst, "foreign artifact")?;
+    !linked = linked + 1
+  };
+  Success(linked)
+}
+
+// Project `"bin"` entries from `<pkgDir>/package.json` into `<nmDir>/.bin/<cmd>`.
+untracked fun materializeBinLinks(
+  nmDir: String,
+  pkgName: String,
+  pkgDir: String,
+): Result<Int, String> {
+  pkgJsonPath = Path.join(pkgDir, "package.json");
+  if (!FileSystem.exists(pkgJsonPath)) return Success(0);
+  raw = try {
+    JSON.decode(FileSystem.readTextFile(pkgJsonPath))
+  } catch {
+  | _ -> return Success(0)
+  };
+  obj = raw match {
+  | JSON.Object(m) -> m
+  | _ -> return Success(0)
+  };
+  binEntries = mutable Map<String, String>[];
+  obj.maybeGet("bin") match {
+  | Some(JSON.String(relBin)) ->
+    // Unscoped package name is the default binary name.
+    cmdName = if (pkgName.contains("/")) {
+      (_, rest) = pkgName.splitFirst("/");
+      rest
+    } else {
+      pkgName
+    };
+    binEntries.set(cmdName, relBin)
+  | Some(JSON.Object(m)) ->
+    for (cmd => v in m) {
+      v match {
+      | JSON.String(relBin) -> binEntries.set(cmd, relBin)
+      | _ -> void
+      }
+    }
+  | _ -> void
+  };
+  if (binEntries.isEmpty()) return Success(0);
+
+  canonNm = fdStripTrailingSlash(
+    FileSystem.realpath(nmDir).default(
+      if (Path.isAbsolute(nmDir)) {
+        Path.normalize(nmDir)
+      } else {
+        Path.normalize(Path.join(getcwd(), nmDir))
+      },
+    ),
+  );
+  binDir = Path.join(canonNm, ".bin");
+  verifyAncestorsInsideRoot(binDir, canonNm, ".bin")?;
+  FileSystem.mkdirAll(binDir) match {
+  | Failure(err) ->
+    return Failure(`failed to create bin directory '${binDir}': ${err}`)
+  | Success _ -> void
+  };
+  FileSystem.realpath(binDir) match {
+  | Some(realBin) ->
+    if (!fdIsUnderRoot(fdStripTrailingSlash(realBin), canonNm)) {
+      return Failure(`bin directory '${binDir}' escapes '${canonNm}'`)
+    }
+  | None() -> return Failure(`cannot canonicalize bin directory '${binDir}'`)
+  };
+  count = 0;
+  for (cmd => relBin in binEntries) {
+    if (!isSafeSingleBasename(cmd)) {
+      return Failure(
+        `invalid bin command name '${cmd}' in package '${pkgName}'`,
+      )
+    };
+    (canonPkg, targetAbs) = resolveRelativePathStrictlyInside(
+      pkgDir,
+      relBin,
+      "bin",
+    )?;
+    verifyAncestorsInsideRoot(targetAbs, canonPkg, "bin")?;
+    FileSystem.realpath(targetAbs) match {
+    | Some(
+      realTarget,
+    ) if (!fdIsUnderRoot(fdStripTrailingSlash(realTarget), canonPkg)) ->
+      return Failure(
+        `bin target '${relBin}' in '${pkgName}' escapes package directory`,
+      )
+    | _ -> void
+    };
+    linkPath = Path.join(binDir, cmd);
+    if (FileSystem.exists(targetAbs) && !FileSystem.isDirectory(targetAbs)) {
+      _ = System.subprocess(Array["chmod", "+x", "--", targetAbs])
+    };
+    safeSymlink(targetAbs, linkPath, `bin '${cmd}'`)?;
+    !count = count + 1
+  };
+  Success(count)
+}
+
+// Run an allowlisted `postinstall` / native build command with injected foreign
+// env vars (`LDFLAGS`, `LD_LIBRARY_PATH`, ...), cached by `inputDigest`,
+// `scopeRoot`, `command`, and sorted `extraEnv`.
+// Returns `Success(true)` if executed, `Success(false)` on cache hit, or
+// `Failure(...)` if denied by policy or command failed.
+untracked fun runAllowlistedPostinstall(
+  scopeRoot: String,
+  pkgName: String,
+  command: String,
+  extraEnv: Map<String, String>,
+  policy: PolicyFile,
+  cacheDir: String,
+  inputDigest: String,
+): Result<Bool, String> {
+  allowed = if (!policy.denyPostinstallByDefault) {
+    true
+  } else {
+    found = false;
+    for (p in policy.allowPostinstall) {
+      if (p == pkgName) {
+        !found = true;
+        break void
+      }
+    };
+    found
+  };
+  if (!allowed) {
+    return Failure(
+      `postinstall for '${pkgName}' denied by policy (add to allow-postinstall)`,
+    )
+  };
+
+  sortedEnvKeys = extraEnv.keys().collect(Array).sorted();
+  envParts = mutable Vector<String>[];
+  for (k in sortedEnvKeys) {
+    if (!isValidEnvVarName(k)) {
+      return Failure(`invalid environment variable name '${k}' in postinstall`)
+    };
+    envParts.push(`${k}=${extraEnv[k]}`)
+  };
+
+  canonScope = fdStripTrailingSlash(
+    FileSystem.realpath(scopeRoot).default(
+      if (Path.isAbsolute(scopeRoot)) {
+        Path.normalize(scopeRoot)
+      } else {
+        Path.normalize(Path.join(getcwd(), scopeRoot))
+      },
+    ),
+  );
+  stampInput = Array[
+    pkgName,
+    inputDigest,
+    canonScope,
+    command,
+    envParts.toArray().join("\n"),
+  ].join("\0");
+  stampFile = Path.join(cacheDir, `${blake3Hex(stampInput)}.stamp`);
+  if (FileSystem.exists(stampFile)) {
+    return Success(false)
+  };
+
+  p = System.popen{
+    args => Array["sh", "-c", command],
+    env => extraEnv,
+    cwd => Some(scopeRoot),
+  } match {
+  | Success(proc) -> proc
+  | Failure(err) -> return Failure(`postinstall spawn failed: ${err}`)
+  };
+  p.exitstatus match {
+  | Posix.WExited(0) ->
+    FileSystem.mkdirAll(cacheDir) match {
+    | Failure(err) ->
+      return Failure(
+        `failed to create postinstall cacheDir '${cacheDir}': ${err}`,
+      )
+    | Success _ -> void
+    };
+    FileSystem.writeTextFile(stampFile, `${pkgName}\t${inputDigest}\n`);
+    Success(true)
+  | _ -> Failure(`postinstall failed for '${pkgName}': ${p.stdout}${p.stderr}`)
+  }
+}
+
+module end;

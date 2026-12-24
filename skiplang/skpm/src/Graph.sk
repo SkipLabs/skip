@@ -195,6 +195,12 @@ fun wireSkpmStage(
     kBaselineTestDir,
     Array[],
   );
+  artifactsH = g.input(
+    SKStore.SID::keyType,
+    ArtifactFile::type,
+    kArtifactsDir,
+    Array[],
+  );
   wireCoordinatorDirs(g);
 
   // 1. Resolve each workspace manifest into both `published` and (when matching
@@ -360,7 +366,23 @@ fun wireSkpmStage(
     },
   );
 
-  // 4. Production surface hash (depends ONLY on prod files + `ProfilePublished()` prod deps).
+  // 3b. Resolve cross-ecosystem foreign dependencies (`[[foreign-deps]]`) per package.
+  foreignResolvedH = g.map(
+    manifestsH,
+    SKStore.SID::keyType,
+    ForeignResolvedFile::type,
+    kForeignResolvedDir,
+    (r, w, k, vs) ~> {
+      manifest = vs.first;
+      policy = r.maybeGet(policyH, SKStore.SID("active")).default(PolicyFile{});
+      res = resolveForeignDepsForManifest(manifest, policy.foreignDeps, aKey ->
+        r.maybeGet(artifactsH, SKStore.SID(aKey))
+      );
+      w.set(k, res)
+    },
+  );
+
+  // 4. Production surface hash (depends ONLY on prod files + `ProfilePublished()` prod deps + foreign deps).
   surfaceH = g.map(
     manifestsH,
     SKStore.SID::keyType,
@@ -376,10 +398,15 @@ fun wireSkpmStage(
         .maybeGet(pubProdDepsDigestH, k)
         .map(f -> f.value)
         .default(blake3Hex(""));
+      fdSuffix = r.maybeGet(foreignResolvedH, k) match {
+      | Some(f) if (!f.deps.isEmpty() || !f.missing.isEmpty()) ->
+        `\nforeign-deps:${f.foreignHash}`
+      | _ -> ""
+      };
       sHash = blake3Hex(
         `prod-files:${pfHash}\nprod-deps:${pdHash}\nmanifest:${
           manifest.manifestSurfaceHash
-        }`,
+        }${fdSuffix}`,
       );
       w.set(
         k,
@@ -471,10 +498,15 @@ fun wireSkpmStage(
         .maybeGet(prodDepsDigestH, k)
         .map(f -> f.value)
         .default(blake3Hex(""));
+      fdSuffix = r.maybeGet(foreignResolvedH, k) match {
+      | Some(f) if (!f.deps.isEmpty() || !f.missing.isEmpty()) ->
+        `\nforeign-deps:${f.foreignHash}`
+      | _ -> ""
+      };
       activeBuildHash = blake3Hex(
         `prod-files:${pfHash}\nprod-deps:${activePdHash}\nmanifest:${
           manifest.manifestSurfaceHash
-        }`,
+        }${fdSuffix}`,
       );
       testFilesH = r
         .maybeGet(testFilesDigestH, k)

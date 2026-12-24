@@ -1,0 +1,533 @@
+module alias T = SKTest;
+
+module SkpmPhase5Tests;
+
+@test
+fun testForeignDepsTomlAndCrossLanguageSurfaceInvalidation(): void {
+  tomlSrc = `
+[workspace]
+members = ["skipruntime-ts/*"]
+
+[policy]
+deny-postinstall-by-default = true
+allow-postinstall = ["@skipruntime/addon"]
+
+[[foreign-deps]]
+scope = "skipruntime-ts/addon"
+target = "skip:libskipruntime"
+artifact = "cdylib"
+inject-env = { LDFLAGS = "-L\${artifact.dir}", LD_LIBRARY_PATH = "\${artifact.dir}" }
+
+[[foreign-deps]]
+scope = "skipruntime-ts/wasm"
+target = "skip:libskipruntime-wasm"
+artifact = "wasm"
+link-as = "dist/libskipruntime.wasm"
+`;
+  cfg = Skpm.parseSkpmToml(tomlSrc).fromSuccess();
+  T.expectEq(cfg.policy.foreignDeps.size(), 2);
+  T.expectEq(
+    cfg.policy.foreignDeps[0].artifactKey(),
+    "skip:libskipruntime:cdylib",
+  );
+  T.expectEq(
+    cfg.policy.foreignDeps[1].artifactKey(),
+    "skip:libskipruntime-wasm:wasm",
+  );
+
+  graph = Skpm.createGraph(SKStore.InMemory());
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(Skpm.policyHandle(), SKStore.SID("active"), cfg.policy);
+        tx.set(
+          Skpm.artifactsHandle(),
+          SKStore.SID("skip:libskipruntime:cdylib"),
+          Skpm.ArtifactFile{
+            artifactKey => "skip:libskipruntime:cdylib",
+            path => "/build/skipruntime/libskipruntime.so",
+            digest => "so-digest-v1",
+            abi => "x86_64-linux-gnu",
+          },
+        );
+        tx.set(
+          Skpm.manifestsHandle(),
+          SKStore.SID("@skipruntime/addon"),
+          Skpm.WorkspaceManifestFile{
+            pkgName => "@skipruntime/addon",
+            version => "0.1.0",
+            relPath => "skipruntime-ts/addon",
+          },
+        );
+        tx.set(
+          Skpm.manifestsHandle(),
+          SKStore.SID("@skipruntime/helpers"),
+          Skpm.WorkspaceManifestFile{
+            pkgName => "@skipruntime/helpers",
+            version => "0.1.0",
+            relPath => "skipruntime-ts/helpers",
+          },
+        )
+      },
+    ],
+  };
+
+  (addonFr1, addonSurf1, helpersSurf1) = graph.read(Skpm.kStageId, snap ->
+    (
+      Skpm.foreignResolvedHandle().unsafeGet(
+        snap,
+        SKStore.SID("@skipruntime/addon"),
+      ),
+      Skpm.surfaceHandle().unsafeGet(snap, SKStore.SID("@skipruntime/addon")),
+      Skpm.surfaceHandle().unsafeGet(snap, SKStore.SID("@skipruntime/helpers")),
+    )
+  );
+  T.expectEq(addonFr1.deps.size(), 1);
+  T.expectEq(addonFr1.deps[0].resolvedEnv["LDFLAGS"], "-L/build/skipruntime");
+  T.expectEq(
+    addonFr1.deps[0].resolvedEnv["LD_LIBRARY_PATH"],
+    "/build/skipruntime",
+  );
+
+  // Record published surfaces.
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(
+          Skpm.publishedHandle(),
+          SKStore.SID("@skipruntime/addon"),
+          Skpm.PublishedSurfaceFile(
+            "@skipruntime/addon",
+            "0.1.0",
+            addonSurf1.surfaceHash,
+          ),
+        );
+        tx.set(
+          Skpm.publishedHandle(),
+          SKStore.SID("@skipruntime/helpers"),
+          Skpm.PublishedSurfaceFile(
+            "@skipruntime/helpers",
+            "0.1.0",
+            helpersSurf1.surfaceHash,
+          ),
+        )
+      },
+    ],
+  };
+
+  // Recompile `libskipruntime.so` with a new BLAKE3 digest ->
+  // ONLY `@skipruntime/addon` changes `/surface/` and flips `needsBump=true`;
+  // `@skipruntime/helpers` cuts off completely!
+  _ = graph.run{
+    targets => Some(Array[Skpm.kStageId]),
+    inputs => Map[
+      Skpm.kStageId => (tx: mutable SKStore.TxContext) ~> {
+        tx.set(
+          Skpm.artifactsHandle(),
+          SKStore.SID("skip:libskipruntime:cdylib"),
+          Skpm.ArtifactFile{
+            artifactKey => "skip:libskipruntime:cdylib",
+            path => "/build/skipruntime/libskipruntime.so",
+            digest => "so-digest-v2",
+            abi => "x86_64-linux-gnu",
+          },
+        )
+      },
+    ],
+  };
+
+  (addonNv, helpersNv) = graph.read(Skpm.kStageId, snap ->
+    (
+      Skpm.needsVersionHandle().unsafeGet(
+        snap,
+        SKStore.SID("@skipruntime/addon"),
+      ),
+      Skpm.needsVersionHandle().unsafeGet(
+        snap,
+        SKStore.SID("@skipruntime/helpers"),
+      ),
+    )
+  );
+  T.expectTrue(addonNv.needsBump);
+  T.expectFalse(helpersNv.needsBump)
+}
+
+@test
+untracked fun testForeignArtifactLinkBinProjectionAndPostinstallCache(): void {
+  tmpDir = `/tmp/sk-skpm-p5-${Ksuid::create()}`;
+  artDir = Path.join(tmpDir, "build");
+  scopeDir = Path.join(tmpDir, "addon");
+  nmDir = Path.join(scopeDir, "node_modules");
+  toolDir = Path.join(nmDir, "my-cli");
+  cacheDir = Path.join(tmpDir, "postinstall-cache");
+  _ = system(`mkdir -p "${artDir}" "${toolDir}/bin" "${cacheDir}"`);
+
+  try {
+    // 1. Materialize foreign artifact via `link-as`.
+    wasmSrc = Path.join(artDir, "libskipruntime.wasm");
+    FileSystem.writeTextFile(wasmSrc, "WASM_BYTES_V1");
+    fr = Skpm.ForeignResolvedFile{
+      pkgName => "@skipruntime/addon",
+      deps => Array[
+        Skpm.ResolvedForeignDep{
+          artifactKey => "skip:libskipruntime-wasm:wasm",
+          path => wasmSrc,
+          dir => artDir,
+          digest => "w1",
+          linkAs => "dist/libskipruntime.wasm",
+          resolvedEnv => Map["LDFLAGS" => `-L${artDir}`],
+        },
+      ],
+      missing => Array[],
+      foreignHash => "fh-v1",
+    };
+    linked = Skpm.materializeForeignLinks(scopeDir, fr).fromSuccess();
+    T.expectEq(linked, 1);
+    T.expectEq(
+      FileSystem.readTextFile(Path.join(scopeDir, "dist/libskipruntime.wasm")),
+      "WASM_BYTES_V1",
+    );
+
+    // 2. Project `node_modules/.bin/mytool` from `"bin"` in package.json.
+    FileSystem.writeTextFile(
+      Path.join(toolDir, "package.json"),
+      `{"name":"my-cli","version":"1.0.0","bin":{"mytool":"bin/run.sh"}}`,
+    );
+    FileSystem.writeTextFile(
+      Path.join(toolDir, "bin/run.sh"),
+      "#!/bin/sh\necho ok\n",
+    );
+    binCount = Skpm.materializeBinLinks(nmDir, "my-cli", toolDir).fromSuccess();
+    T.expectEq(binCount, 1);
+    T.expectTrue(FileSystem.exists(Path.join(nmDir, ".bin/mytool")));
+
+    // 3. Postinstall policy enforcement + caching keyed by foreignHash.
+    policy = Skpm.PolicyFile{
+      denyPostinstallByDefault => true,
+      allowPostinstall => Array["@skipruntime/addon"],
+    };
+    // Non-allowlisted package is rejected.
+    Skpm.runAllowlistedPostinstall(
+      scopeDir,
+      "untrusted-pkg",
+      "echo nope",
+      Map[],
+      policy,
+      cacheDir,
+      "d1",
+    ) match {
+    | Failure(msg) -> T.expectTrue(msg.contains("denied by policy"))
+    | Success _ -> invariant_violation("expected postinstall denial")
+    };
+
+    // Allowlisted package executes once with injected LDFLAGS, then hits cache
+    // on identical (scopeRoot, command, extraEnv, inputDigest).
+    outFile = Path.join(scopeDir, "build.out");
+    counterFile = Path.join(scopeDir, "runs.log");
+    buildCmd = `echo "$LDFLAGS" > "${outFile}" && echo x >> "${counterFile}"`;
+    ran1 = Skpm.runAllowlistedPostinstall(
+      scopeDir,
+      "@skipruntime/addon",
+      buildCmd,
+      fr.deps[0].resolvedEnv,
+      policy,
+      cacheDir,
+      "fh-v1",
+    ).fromSuccess();
+    T.expectTrue(ran1);
+    T.expectEq(FileSystem.readTextFile(outFile).trim(), `-L${artDir}`);
+    T.expectEq(FileSystem.readTextFile(counterFile), "x\n");
+
+    ran2 = Skpm.runAllowlistedPostinstall(
+      scopeDir,
+      "@skipruntime/addon",
+      buildCmd,
+      fr.deps[0].resolvedEnv,
+      policy,
+      cacheDir,
+      "fh-v1",
+    ).fromSuccess();
+    T.expectFalse(ran2);
+    T.expectEq(FileSystem.readTextFile(counterFile), "x\n");
+
+    // Changing command MUST invalidate postinstall stamp even with same inputDigest.
+    ranCmdChanged = Skpm.runAllowlistedPostinstall(
+      scopeDir,
+      "@skipruntime/addon",
+      `echo "NEW_CMD:$LDFLAGS" > "${outFile}" && echo x >> "${counterFile}"`,
+      fr.deps[0].resolvedEnv,
+      policy,
+      cacheDir,
+      "fh-v1",
+    ).fromSuccess();
+    T.expectTrue(ranCmdChanged);
+    T.expectEq(FileSystem.readTextFile(outFile).trim(), `NEW_CMD:-L${artDir}`);
+    T.expectEq(FileSystem.readTextFile(counterFile), "x\nx\n");
+
+    // Bumping foreignHash (`fh-v2`) invalidates cache and re-runs build.
+    ran3 = Skpm.runAllowlistedPostinstall(
+      scopeDir,
+      "@skipruntime/addon",
+      `echo "REBUILT:$LDFLAGS" > "${outFile}"`,
+      fr.deps[0].resolvedEnv,
+      policy,
+      cacheDir,
+      "fh-v2",
+    ).fromSuccess();
+    T.expectTrue(ran3);
+    T.expectEq(FileSystem.readTextFile(outFile).trim(), `REBUILT:-L${artDir}`)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+untracked fun testForeignDepsSecurityValidationAndHashInvariants(): void {
+  // 1. `foreignHash` includes `inject-env` and is independent of rule order.
+  mf = Skpm.WorkspaceManifestFile{
+    pkgName => "app",
+    version => "1.0.0",
+    relPath => "packages/app",
+  };
+  rA = Skpm.ForeignDepRule{
+    scopeGlob => "packages/*",
+    targetEcosystem => Skpm.EcoSkip(),
+    targetName => "liba",
+    artifactKind => "cdylib",
+    injectEnv => Map["CFLAGS" => "-O2", "LDFLAGS" => "-L${artifact.dir}"],
+  };
+  rB = Skpm.ForeignDepRule{
+    scopeGlob => "packages/*",
+    targetEcosystem => Skpm.EcoSkip(),
+    targetName => "libb",
+    artifactKind => "wasm",
+    linkAs => "dist/b.wasm",
+  };
+  rAEditedEnv = rA with {
+    injectEnv => Map["CFLAGS" => "-O3", "LDFLAGS" => "-L${artifact.dir}"],
+  };
+  lookup = (k: String) ->
+    k match {
+    | "skip:liba:cdylib" ->
+      Some(
+        Skpm.ArtifactFile{
+          artifactKey => k,
+          path => "/art/liba.so",
+          digest => "da",
+        },
+      )
+    | "skip:libb:wasm" ->
+      Some(
+        Skpm.ArtifactFile{
+          artifactKey => k,
+          path => "/art/b.wasm",
+          digest => "db",
+        },
+      )
+    | _ -> None()
+    };
+  res1 = Skpm.resolveForeignDepsForManifest(mf, Array[rA, rB], lookup);
+  res2 = Skpm.resolveForeignDepsForManifest(mf, Array[rB, rA], lookup);
+  res3 = Skpm.resolveForeignDepsForManifest(mf, Array[rAEditedEnv, rB], lookup);
+  T.expectEq(res1.foreignHash, res2.foreignHash);
+  T.expectTrue(res1.foreignHash != res3.foreignHash);
+
+  // `foreignHash` must be independent of machine-local checkout paths.
+  lookupOtherMachine = (k: String) ->
+    k match {
+    | "skip:liba:cdylib" ->
+      Some(
+        Skpm.ArtifactFile{
+          artifactKey => k,
+          path => "/ci-runner-99/checkout/liba.so",
+          digest => "da",
+        },
+      )
+    | "skip:libb:wasm" ->
+      Some(
+        Skpm.ArtifactFile{
+          artifactKey => k,
+          path => "/ci-runner-99/checkout/b.wasm",
+          digest => "db",
+        },
+      )
+    | _ -> None()
+    };
+  resOtherMachine = Skpm.resolveForeignDepsForManifest(
+    mf,
+    Array[rA, rB],
+    lookupOtherMachine,
+  );
+  T.expectEq(res1.foreignHash, resOtherMachine.foreignHash);
+
+  // Wrong TOML types in `[[foreign-deps]]` must return Failure (not silently fall back).
+  T.expectTrue(Skpm.parseSkpmToml(`foreign-deps = "bad"`).isFailure());
+  T.expectTrue(
+    Skpm.parseSkpmToml(
+      `[[foreign-deps]]
+target = "skip:lib"
+scope = ["a", "b"]
+`,
+    ).isFailure(),
+  );
+  T.expectTrue(
+    Skpm.parseSkpmToml(
+      `[[foreign-deps]]
+target = "skip:lib"
+inject-env = 123
+`,
+    ).isFailure(),
+  );
+
+  // 2. Malformed `[[foreign-deps]]` TOML returns Failure (never throws).
+  T.expectTrue(
+    Skpm.parseSkpmToml(`foreign-deps = ["not-a-table"]`).isFailure(),
+  );
+  T.expectTrue(Skpm.parseSkpmToml(`[[foreign-deps]]
+scope = "*"
+`).isFailure());
+  T.expectTrue(
+    Skpm.parseSkpmToml(`[[foreign-deps]]
+target = "bogus:lib"
+`).isFailure(),
+  );
+  T.expectTrue(
+    Skpm.parseSkpmToml(
+      `[[foreign-deps]]
+target = "skip:lib"
+inject-env = { BAD = 123 }
+`,
+    ).isFailure(),
+  );
+  // Whitespace around ecosystem is trimmed.
+  okCfg = Skpm.parseSkpmToml(
+    `[[foreign-deps]]
+target = " skip : libfoo "
+`,
+  ).fromSuccess();
+  T.expectEq(okCfg.policy.foreignDeps[0].artifactKey(), "skip:libfoo:cdylib");
+
+  // 3. Path traversal, shell metacharacters, existing dir, and invalid env keys rejected.
+  tmpDir = `/tmp/sk-skpm-p5-sec-${Ksuid::create()}`;
+  scopeDir = Path.join(tmpDir, "scope");
+  nmDir = Path.join(scopeDir, "node_modules");
+  pkgDir = Path.join(nmDir, "evil");
+  existingDir = Path.join(scopeDir, "dist");
+  _ = FileSystem.mkdirAll(pkgDir).fromSuccess();
+  _ = FileSystem.mkdirAll(existingDir).fromSuccess();
+  try {
+    // Escaping `link-as`.
+    badLink = Skpm.ForeignResolvedFile{
+      pkgName => "app",
+      deps => Array[
+        Skpm.ResolvedForeignDep{
+          artifactKey => "skip:x:wasm",
+          path => Path.join(tmpDir, "x.wasm"),
+          dir => tmpDir,
+          digest => "d",
+          linkAs => "../../escape.wasm",
+          resolvedEnv => Map[],
+        },
+      ],
+      missing => Array[],
+      foreignHash => "h",
+    };
+    T.expectTrue(Skpm.materializeForeignLinks(scopeDir, badLink).isFailure());
+
+    // Existing directory at `link-as` fails instead of nesting inside.
+    dirLink = badLink with {
+      deps => Array[badLink.deps[0] with {linkAs => "dist"}],
+    };
+    T.expectTrue(Skpm.materializeForeignLinks(scopeDir, dirLink).isFailure());
+
+    // Symlinked ancestor escaping scopeRoot must fail BEFORE mkdirAll creates dirs outside.
+    outsideDir = Path.join(tmpDir, "outside");
+    _ = FileSystem.mkdirAll(outsideDir).fromSuccess();
+    _ = System.subprocess(
+      Array["ln", "-s", "--", outsideDir, Path.join(scopeDir, "symdist")],
+    ).fromSuccess();
+    symEscapeLink = badLink with {
+      deps => Array[badLink.deps[0] with {linkAs => "symdist/sub/x.wasm"}],
+    };
+    T.expectTrue(
+      Skpm.materializeForeignLinks(scopeDir, symEscapeLink).isFailure(),
+    );
+    T.expectFalse(FileSystem.exists(Path.join(outsideDir, "sub")));
+
+    // Idempotent re-linking of a symlink pointing to a directory succeeds.
+    artTargetDir = Path.join(tmpDir, "artdir");
+    _ = FileSystem.mkdirAll(artTargetDir).fromSuccess();
+    dirSymLink = Skpm.ForeignResolvedFile{
+      pkgName => "app",
+      deps => Array[
+        Skpm.ResolvedForeignDep{
+          artifactKey => "skip:d:dir",
+          path => artTargetDir,
+          dir => tmpDir,
+          digest => "d",
+          linkAs => "linked-dir",
+          resolvedEnv => Map[],
+        },
+      ],
+      missing => Array[],
+      foreignHash => "h",
+    };
+    T.expectEq(
+      Skpm.materializeForeignLinks(scopeDir, dirSymLink).fromSuccess(),
+      1,
+    );
+    T.expectEq(
+      Skpm.materializeForeignLinks(scopeDir, dirSymLink).fromSuccess(),
+      1,
+    );
+
+    // Dangling symlink bin target escaping pkgDir must be rejected.
+    _ = FileSystem.mkdirAll(Path.join(pkgDir, "bin")).fromSuccess();
+    _ = System.subprocess(
+      Array[
+        "ln",
+        "-s",
+        "--",
+        "../../../outside/nonexistent",
+        Path.join(pkgDir, "bin/dangling"),
+      ],
+    ).fromSuccess();
+    FileSystem.writeTextFile(
+      Path.join(pkgDir, "package.json"),
+      `{"name":"evil","version":"1.0.0","bin":{"okname":"bin/dangling"}}`,
+    );
+    T.expectTrue(Skpm.materializeBinLinks(nmDir, "evil", pkgDir).isFailure());
+
+    // Malicious `bin` command traversal and escaping target rejected without executing shell.
+    pwnMarker = Path.join(tmpDir, "pwned");
+    FileSystem.writeTextFile(
+      Path.join(pkgDir, "package.json"),
+      `{"name":"evil","version":"1.0.0","bin":{"../escape":"$(touch ${pwnMarker})"}}`,
+    );
+    T.expectTrue(Skpm.materializeBinLinks(nmDir, "evil", pkgDir).isFailure());
+    T.expectFalse(FileSystem.exists(pwnMarker));
+
+    // Invalid env var name (option smuggling `-u`) rejected in postinstall.
+    policy = Skpm.PolicyFile{
+      denyPostinstallByDefault => false,
+      allowPostinstall => Array[],
+    };
+    T.expectTrue(
+      Skpm.runAllowlistedPostinstall(
+        scopeDir,
+        "app",
+        "true",
+        Map["-u" => "PATH"],
+        policy,
+        Path.join(tmpDir, "cache"),
+        "d1",
+      ).isFailure(),
+    )
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+module end;
