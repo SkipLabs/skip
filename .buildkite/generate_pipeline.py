@@ -329,7 +329,7 @@ JOBS: dict[str, dict[str, Any]] = {
     },
     "skdb-wasm": {
         "label": ":globe_with_meridians: skdb-wasm",
-        "size": "large",
+        "resource_class": "cpu-8x16gi",
         # Uses JDK 21, Gradle, Playwright browsers, and sqlite3 (`:latest`).
         "full_image": True,
         "submodules": "libbacktrace",

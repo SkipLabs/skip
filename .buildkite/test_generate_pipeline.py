@@ -264,7 +264,7 @@ def test_package_steps_and_skargo_override() -> None:
     assert comp["env"]["SKC_COMPILE_WORKERS"] == "16"
 
     wasm = gp.build_job_step("skdb-wasm", candidate=True, image=img)
-    assert wasm["agents"]["resource_class"] == "cpu-8x32gi"
+    assert wasm["agents"]["resource_class"] == "cpu-8x16gi"
     assert wasm["env"]["SKARGO_JOBS"] == "8"
     assert wasm["env"]["SKC_COMPILE_WORKERS"] == "8"
     assert wasm["env"]["PLAYWRIGHT_WORKERS"] == "8"
