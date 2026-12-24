@@ -513,7 +513,7 @@ private untracked fun handleSkdbWsConnection(
             | t @ ProtoRequestTail _ ->
               if (activePipes.size() >= kMaxActivePipesPerConn) {
                 stream.error(2000, "Too many concurrent streams")
-              } else if (!skdb.canMirror(t.table, t.expectedSchema)) {
+              } else if (!isValidSqlIdent(t.table)) {
                 stream.error(2003, `Invalid schema for ${t.table}`)
               } else {
                 proc = skdb.spawnTail(accessKey, replicationId, Array[t]);
@@ -536,7 +536,7 @@ private untracked fun handleSkdbWsConnection(
               } else {
                 invalidTable: ?String = None();
                 for (r in reqs) {
-                  if (!skdb.canMirror(r.table, r.expectedSchema)) {
+                  if (!isValidSqlIdent(r.table)) {
                     !invalidTable = Some(r.table);
                     break void
                   }
