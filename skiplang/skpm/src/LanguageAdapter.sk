@@ -1,0 +1,191 @@
+// Unified polyglot `LanguageAdapter` interface with declarative reactive
+// capabilities (`AdapterCapabilities`) and graceful degradation.
+//
+// Every language adapter (JS/TS, Skip, Rust, Python, Go, C/C++, or any generic
+// LSP-backed language) implements `LanguageAdapter`, declaring which reactive
+// capabilities are active. The reactive pipeline uses the finest available
+// granularity (`FN\t` symbol/LSP or runtime coverage) and automatically falls
+// back to file-level (`F\t`) hashing when a capability is inactive.
+
+module Skpm;
+
+// Declarative reactive capabilities advertised by a `LanguageAdapter`.
+class AdapterCapabilities{
+  // Can parse ecosystem manifests into `WorkspaceManifestFile`.
+  manifestParse: Bool = true,
+  // Can project ephemeral lockfiles / layout / IDE configs from `ResolvedScopeFile`.
+  layoutProject: Bool = false,
+  // Can extract fine-grained function/symbol spans (`FN\t<file>\t<sym>`),
+  // e.g. via an LSP server (`textDocument/documentSymbol`) or native parser.
+  symbolExtraction: Bool = false,
+  // Can trace fine-grained runtime/static dependencies (V8 coverage,
+  // `sys.monitoring`, LSP `references`/`callHierarchy`, or depfiles).
+  dependencyTracing: Bool = false,
+  // Can execute tests directly for this ecosystem.
+  testExecution: Bool = false,
+  // Whether this adapter is backed by an active Language Server (LSP).
+  lspBacked: Bool = false,
+} uses Equality, Show {
+  fun toString(): String {
+    active = mutable Vector<String>[];
+    if (this.manifestParse) active.push("manifest");
+    if (this.layoutProject) active.push("layout");
+    if (this.symbolExtraction) active.push("symbols");
+    if (this.dependencyTracing) active.push("deps");
+    if (this.testExecution) active.push("tests");
+    if (this.lspBacked) active.push("lsp");
+    `AdapterCapabilities(${active.toArray().join(",")})`
+  }
+}
+
+// A symbol span extracted from a source file (by LSP `documentSymbol` or a
+// native language parser), used to compute `FN\t<file>\t<name>` digests.
+class SymbolSpan{
+  name: String,
+  kind: Int,
+  startLine: Int,
+  endLine: Int,
+  digest: String,
+} uses Orderable, Show {
+  fun toString(): String {
+    `${this.name}[${this.startLine}..${this.endLine}]#${this.digest}`
+  }
+}
+
+class AdapterTestOutcome{
+  passed: Bool,
+  output: String,
+  depKeys: Array<String>,
+} uses Equality
+
+// Hash a 0-based inclusive `[startLine..endLine]` line slice of `content` with
+// BLAKE3-128 for deterministic symbol-level invalidation.
+fun hashLineSpan(content: String, startLine: Int, endLine: Int): String {
+  lines = content.split("\n");
+  lo = max(0, min(startLine, lines.size() - 1));
+  hi = max(lo, min(endLine, lines.size() - 1));
+  buf = mutable Vector<String>[];
+  i = lo;
+  while (i <= hi) {
+    buf.push(lines[i]);
+    !i = i + 1
+  };
+  blake3Hex(buf.toArray().join("\n"))
+}
+
+// Hash all lines of `content` that fall outside the reported `SymbolSpan`s so
+// module-level edits (imports, constants, macros) invalidate `MOD\t<file>`
+// without invalidating unrelated symbol bodies.
+fun hashModuleResidual(content: String, syms: Array<SymbolSpan>): String {
+  lines = content.split("\n");
+  buf = mutable Vector<String>[];
+  for (idx in Range(0, lines.size())) {
+    covered = syms.any(s -> idx >= s.startLine && idx <= s.endLine);
+    if (!covered) buf.push(lines[idx])
+  };
+  blake3Hex(buf.toArray().join("\n"))
+}
+
+// Base class for all polyglot `skpm` + `reactive-test` language adapters.
+// Subclasses override only the methods corresponding to their active
+// `AdapterCapabilities`.
+base class LanguageAdapter {
+  fun ecosystem(): Ecosystem;
+
+  overridable fun name(): String {
+    this.ecosystem().toString()
+  }
+
+  overridable fun capabilities(): AdapterCapabilities {
+    AdapterCapabilities{}
+  }
+
+  // Parse an ecosystem manifest (`package.json`, `Skargo.toml`, `Cargo.toml`,
+  // `pyproject.toml`, `go.mod`, ...) into `WorkspaceManifestFile`.
+  overridable fun parseManifest(
+    relPath: String,
+    _content: String,
+  ): Result<WorkspaceManifestFile, String> {
+    Failure(
+      `adapter '${this.name()}' does not implement parseManifest for '${relPath}'`,
+    )
+  }
+
+  // Project a resolved scope into an ephemeral lockfile or toolchain config
+  // string (e.g. `Cargo.lock`, `plan.toml`, `go.sum`, `requirements.txt`).
+  overridable fun projectLockOrPlan(
+    _pkgName: String,
+    _pkgVersion: String,
+    _scope: ResolvedScopeFile,
+  ): Result<String, String> {
+    Failure(`adapter '${this.name()}' does not implement projectLockOrPlan`)
+  }
+
+  // Extract symbol spans (`FN\t`) for `filePath`. Falls back cleanly when
+  // `capabilities().symbolExtraction == false`.
+  overridable untracked fun extractSymbols(
+    _filePath: String,
+    _content: String,
+  ): Result<Array<SymbolSpan>, String> {
+    Failure(`adapter '${this.name()}' does not support symbolExtraction`)
+  }
+
+  // Compute reactive dependency keys for a file using the finest active
+  // capability: `MOD\t<file>` + `FN\t<file>\t<sym>` when `symbolExtraction`
+  // is active, or automatic file-level `F\t<file>` fallback otherwise.
+  overridable untracked fun reactiveFileDepKeys(
+    filePath: String,
+    content: String,
+  ): Array<String> {
+    if (this.capabilities().symbolExtraction) {
+      this.extractSymbols(filePath, content) match {
+      | Success(syms) if (!syms.isEmpty()) ->
+        keys = mutable UnorderedSet<String>[`MOD\t${filePath}`];
+        for (s in syms) keys.insert(`FN\t${filePath}\t${s.name}`);
+        return keys.toArray().sorted()
+      | _ -> void
+      }
+    };
+    Array[`F\t${filePath}`]
+  }
+
+  // Execute a single test when `capabilities().testExecution == true`.
+  overridable untracked fun runTest(
+    _scopeRoot: String,
+    _projectRoot: String,
+    _testFile: String,
+  ): Result<AdapterTestOutcome, String> {
+    Failure(`adapter '${this.name()}' does not support testExecution`)
+  }
+}
+
+// Registry mapping `Ecosystem` -> `LanguageAdapter` so `skpm` and
+// `reactive-test` dispatch polyglot workspaces through a single uniform API.
+mutable class AdapterRegistry private (
+  private adapters: mutable Map<String, LanguageAdapter>,
+) {
+  static fun create(): mutable AdapterRegistry {
+    mutable AdapterRegistry(mutable Map[])
+  }
+
+  mutable fun register(adapter: LanguageAdapter): void {
+    this.adapters.set(adapter.ecosystem().toString(), adapter)
+  }
+
+  readonly fun maybeGet(eco: Ecosystem): ?LanguageAdapter {
+    this.adapters.maybeGet(eco.toString())
+  }
+
+  readonly fun get(eco: Ecosystem): Result<LanguageAdapter, String> {
+    this.maybeGet(eco) match {
+    | Some(a) -> Success(a)
+    | None() -> Failure(`no LanguageAdapter registered for ecosystem '${eco}'`)
+    }
+  }
+
+  readonly fun registeredEcosystems(): Array<String> {
+    this.adapters.keys().collect(Array).sorted()
+  }
+}
+
+module end;
