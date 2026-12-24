@@ -3750,6 +3750,240 @@ fun formatModuleQualifiedPatternsTest(): void {
   );
 }
 
+fun reactiveFileCacheBackingSwitchDropsRemovedSourceTest(): void {
+  tmpDir = `/tmp/skc-filecache-switch-${Ksuid::create()}`;
+  _ = FileSystem.mkdirAll(tmpDir).fromSuccess();
+  try {
+    aPath = Path.join(tmpDir, "a.sk");
+    bPath = Path.join(tmpDir, "b.sk");
+    FileSystem.writeTextFile(aPath, "fun a(): Int { 1 }\n");
+    FileSystem.writeTextFile(bPath, "fun b(): Int { 2 }\n");
+
+    graph = SKStore.ContextGraph::create{durability => SKStore.InMemory()};
+    graph.addStageFun{
+      id => "fe",
+      build => (g, _) ~> {
+        FileCache.buildReactiveFileCache(g);
+        _ = g.input(
+          FileCache.InputPackageName::keyType,
+          FileCache.InputPackageFiles::type,
+          FileCache.packageDirName,
+        )
+      },
+      deps => Array[],
+    };
+
+    pkgName = Some("p");
+    keyA = FileCache.InputSource(pkgName, aPath);
+    keyB = FileCache.InputSource(pkgName, bPath);
+
+    // 1. Embedded package with a.sk and b.sk.
+    _ = graph.run{
+      targets => Some(Array["fe"]),
+      inputs => Map[
+        "fe" => tx ~>
+          FileCache.updatePackageFiles(
+            tx.unsafeContext(),
+            pkgName,
+            FileCache.InputPackageFiles(tmpDir, Array[(aPath, 1), (bPath, 1)]),
+            p ~> if (p == aPath) "emb-a" else "emb-b",
+            (_, p) ~> p,
+          ),
+      ],
+    };
+    valsB1 = graph.read("fe", snap ->
+      FileCache.fileDir.unsafeGetArray(snap, keyB)
+    );
+    T.expectEq(valsB1.size(), 1);
+    T.expectEq(valsB1[0].value, "emb-b");
+
+    // 2. Switch to disk-backed package containing ONLY a.sk (drops b.sk).
+    _ = graph.run{
+      targets => Some(Array["fe"]),
+      inputs => Map[
+        "fe" => tx ~>
+          FileCache.updatePackageDiskPaths(
+            tx.unsafeContext(),
+            pkgName,
+            tmpDir,
+            Array[aPath],
+            (_, p) ~> p,
+          ),
+      ],
+    };
+    valsA2 = graph.read("fe", snap ->
+      FileCache.fileDir.unsafeGetArray(snap, keyA)
+    );
+    valsB2 = graph.read("fe", snap ->
+      FileCache.fileDir.unsafeGetArray(snap, keyB)
+    );
+    T.expectEq(valsA2.size(), 1, "disk a.sk must replace embedded a.sk");
+    T.expectEq(valsA2[0].value, "fun a(): Int { 1 }\n");
+    T.expectEq(valsB2.size(), 0, "dropped b.sk must clear embeddedDir entry");
+
+    // 3. Re-add b.sk as disk-backed, then switch back to embedded containing
+    //    ONLY b.sk (drops a.sk).
+    _ = graph.run{
+      targets => Some(Array["fe"]),
+      inputs => Map[
+        "fe" => tx ~>
+          FileCache.updatePackageDiskPaths(
+            tx.unsafeContext(),
+            pkgName,
+            tmpDir,
+            Array[aPath, bPath],
+            (_, p) ~> p,
+          ),
+      ],
+    };
+    _ = graph.run{
+      targets => Some(Array["fe"]),
+      inputs => Map[
+        "fe" => tx ~>
+          FileCache.updatePackageFiles(
+            tx.unsafeContext(),
+            pkgName,
+            FileCache.InputPackageFiles(tmpDir, Array[(bPath, 2)]),
+            _ ~> "emb-b2",
+            (_, p) ~> p,
+          ),
+      ],
+    };
+    valsA3 = graph.read("fe", snap ->
+      FileCache.fileDir.unsafeGetArray(snap, keyA)
+    );
+    valsB3 = graph.read("fe", snap ->
+      FileCache.fileDir.unsafeGetArray(snap, keyB)
+    );
+    T.expectEq(valsA3.size(), 1, "dropped a.sk must clear diskPathDir entry");
+    T.expectEq(valsA3[0].value, "");
+    T.expectEq(valsB3.size(), 1, "embedded b.sk must replace disk b.sk");
+    T.expectEq(valsB3[0].value, "emb-b2");
+
+    // 4. Changing `base_dir` while retaining the same `InputSource` key must
+    //    NOT overwrite the active source with an empty tombstone.
+    _ = graph.run{
+      targets => Some(Array["fe"]),
+      inputs => Map[
+        "fe" => tx ~>
+          FileCache.updatePackageDiskPaths(
+            tx.unsafeContext(),
+            pkgName,
+            Path.join(tmpDir, "dir-one"),
+            Array[aPath],
+            (_, p) ~> p,
+          ),
+      ],
+    };
+    _ = graph.run{
+      targets => Some(Array["fe"]),
+      inputs => Map[
+        "fe" => tx ~>
+          FileCache.updatePackageDiskPaths(
+            tx.unsafeContext(),
+            pkgName,
+            Path.join(tmpDir, "dir-two"),
+            Array[aPath],
+            (_, p) ~> p,
+          ),
+      ],
+    };
+    valsA4 = graph.read("fe", snap ->
+      FileCache.fileDir.unsafeGetArray(snap, keyA)
+    );
+    T.expectEq(
+      valsA4.size(),
+      1,
+      "changing base_dir with same InputSource key must keep 1 entry",
+    );
+    T.expectEq(valsA4[0].value, "fun a(): Int { 1 }\n")
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+fun reactiveFileCacheRetireAndReactivateDiskPackageTest(): void {
+  tmpDir = `/tmp/skc-filecache-retire-${Ksuid::create()}`;
+  _ = FileSystem.mkdirAll(tmpDir).fromSuccess();
+  try {
+    srcPath = Path.join(tmpDir, "a.sk");
+    FileSystem.writeTextFile(
+      srcPath,
+      "fun main(): void { print_raw(\"v1\") }\n",
+    );
+
+    graph = SKStore.ContextGraph::create{durability => SKStore.InMemory()};
+    graph.addStageFun{
+      id => "fe",
+      build => (g, _) ~> {
+        FileCache.buildReactiveFileCache(g);
+        _ = g.input(
+          FileCache.InputPackageName::keyType,
+          FileCache.InputPackageFiles::type,
+          FileCache.packageDirName,
+        );
+        _ = g.input(
+          SKStore.SID::keyType,
+          SKStore.StringFile::type,
+          FileCache.packageEnvAccessDirName,
+        )
+      },
+      deps => Array[],
+    };
+
+    key = FileCache.InputSource(None(), srcPath);
+    runWrite = (files: Array<String>, libOpt: ?String) -> {
+      _ = graph.run{
+        targets => Some(Array["fe"]),
+        inputs => Map[
+          "fe" => tx ~>
+            FileCache.writeFiles(
+              tx.unsafeContext(),
+              files,
+              Map[],
+              libOpt,
+              (_, p) ~> p,
+            ),
+        ],
+      }
+    };
+
+    // 1. Activate disk-backed anonymous package.
+    runWrite(Array[srcPath], None());
+    vals1 = graph.read("fe", snap ->
+      FileCache.fileDir.unsafeGetArray(snap, key)
+    );
+    T.expectEq(vals1.size(), 1, "initial disk activation should have 1 entry");
+    T.expectEq(vals1[0].value, "fun main(): void { print_raw(\"v1\") }\n");
+
+    // 2. Retire anonymous package by switching to a named package.
+    runWrite(Array[], Some("other"));
+    vals2 = graph.read("fe", snap ->
+      FileCache.fileDir.unsafeGetArray(snap, key)
+    );
+    T.expectEq(vals2.size(), 0, "retired disk entry should be removed");
+
+    // 3. Reactivate disk-backed anonymous package: must NOT produce duplicate
+    //    `fileDir` entries from a stale `embeddedDir` write.
+    FileSystem.writeTextFile(
+      srcPath,
+      "fun main(): void { print_raw(\"v2\") }\n",
+    );
+    runWrite(Array[srcPath], None());
+    vals3 = graph.read("fe", snap ->
+      FileCache.fileDir.unsafeGetArray(snap, key)
+    );
+    T.expectEq(
+      vals3.size(),
+      1,
+      "reactivated disk entry must not collide with embeddedDir",
+    );
+    T.expectEq(vals3[0].value, "fun main(): void { print_raw(\"v2\") }\n")
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
 untracked fun main(): void {
   tests = mutable Map[];
   // Ordered roughly longest-first (LPT) so the 16 parallel sktest workers
@@ -3761,6 +3995,14 @@ untracked fun main(): void {
       T.Test{
         name => "racy_mtime_sklib",
         func => () ~> incrementalRacyMtimeSklib(),
+      },
+      T.Test{
+        name => "filecache_backing_switch_drops_removed",
+        func => () ~> reactiveFileCacheBackingSwitchDropsRemovedSourceTest(),
+      },
+      T.Test{
+        name => "filecache_retire_reactivate_disk_pkg",
+        func => () ~> reactiveFileCacheRetireAndReactivateDiskPackageTest(),
       },
       T.Test{
         name => "local_gc_cycles_and_exceptions_o2",

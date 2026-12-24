@@ -188,50 +188,24 @@ class FlagsHandle(
   }
 }
 
-base class FsState uses Equality {
-  children =
-  | FsMissing()
-  | FsUnreadable(
-    kind: FileKind,
-    mtime: Int,
-    ctime: Int,
-    size: Int,
-    dev: Int,
-    ino: Int,
-    readAtSec: Int,
-    resolved: ?String,
-  )
-  | FsReadable(
-    mtime: Int,
-    ctime: Int,
-    size: Int,
-    dev: Int,
-    ino: Int,
-    readAtSec: Int,
-    resolved: ?String,
-    hashHi: UInt64,
-    hashLo: UInt64,
-    content: String,
-  )
-}
+class BytesFile(value: Array<UInt8>) extends SKStore.File
 
-class FsEntry(state: FsState) extends SKStore.File
+class FsStamp(
+  mtimeNs: Int,
+  size: Int,
+  ino: Int,
+) extends SKStore.File uses Equality
 
-// On-demand reactive filesystem handle backed by a `LazyDir` (`collect => false`
-// so active entries are never silently downgraded to `LRemoved` after
-// `lazyCapacity` ticks, with unreferenced keys evicted explicitly in `refresh`).
-// Mappers read paths on demand (`read(r, path)`), recording exact per-path
-// dependencies without mid-update InputDir writes or imperative demand loops.
-// Paths are canonicalized lexically to absolute paths (collapsing `//` and
-// `/./` while preserving `..` and symlink segments) so `<symlink>/..` resolves
-// via the kernel AND symlink retargeting/removal is detected on `refresh(tx)`.
-// Before `update()` on subsequent runs, `refresh(tx)` checks only already-
-// materialized keys on disk via `(kind, mtime, ctime, size, dev, ino,
-// readAtSec, realpath, XXH3)` (git-style racy-clean detection) and calls
-// `invalidateLazyKeys` (notifying downstream readers) only when content or
-// existence actually changed.
+// Pure reactive filesystem handle: tracks only normalized
+// `path -> FsStamp(mtimeNs, size, ino)` in an input `EagerDir` (`mtimes`) plus
+// `cwd`.
+//
+// File reading lives in the reactive graph via `mapText`, `mapBytes`, or
+// `mapFiles<V>` (which register `g.map(this.mtimes, ...)` and survive
+// hot-reload via `GraphScope::reconcile`). SKStore's native equality cutoff
+// suppresses downstream invalidations when content is unchanged (e.g. `touch`).
 class FsHandle(
-  handle: SKStore.LHandle<SKStore.SID, FsEntry>,
+  mtimes: SKStore.EHandle<SKStore.SID, FsStamp>,
   cwd: SKStore.EHandle<SKStore.UnitID, SKStore.StringFile>,
 ) {
   static fun normalizePath(path: String, baseCwd: String = getcwd()): String {
@@ -261,584 +235,138 @@ class FsHandle(
     g: mutable SKStore.GraphContext,
     dirName: SKStore.DirName = SKStore.DirName::create("/cli/fs/"),
     autoRefresh: Bool = true,
-    evictUnreferenced: Bool = true,
   ): FsHandle {
-    cwdH = g.input(
-      SKStore.UnitID::keyType,
-      SKStore.StringFile::type,
-      dirName.sub("cwd"),
-      Array[(SKStore.UnitID::singleton, SKStore.StringFile(getcwd()))],
-    );
-    lazyH = g.lazy(SKStore.SID::keyType, FsEntry::type, dirName, (_, _, key) ~> {
-      path = key.value;
-      if (path.isEmpty()) {
-        return Array[FsEntry(FsMissing())]
-      };
-      readAtSec = Time.time();
-      FileSystem.stat(path) match {
-      | None() -> Array[FsEntry(FsMissing())]
-      | Some(st) ->
-        resolved = FileSystem.realpath(path);
-        kind = st.kind();
-        if (!(kind is FKRegular())) {
-          Array[
-            FsEntry(
-              FsUnreadable(
-                kind,
-                st.mtime,
-                st.ctime,
-                st.size,
-                st.dev,
-                st.ino,
-                readAtSec,
-                resolved,
-              ),
-            ),
-          ]
-        } else {
-          FileSystem.tryReadTextFile(path) match {
-          | Failure _ ->
-            Array[
-              FsEntry(
-                FsUnreadable(
-                  kind,
-                  st.mtime,
-                  st.ctime,
-                  st.size,
-                  st.dev,
-                  st.ino,
-                  readAtSec,
-                  resolved,
-                ),
-              ),
-            ]
-          | Success(content) ->
-            h = XXH3.hash128String(content);
-            Array[
-              FsEntry(
-                FsReadable(
-                  st.mtime,
-                  st.ctime,
-                  st.size,
-                  st.dev,
-                  st.ino,
-                  readAtSec,
-                  resolved,
-                  h.hi(),
-                  h.lo(),
-                  content,
-                ),
-              ),
-            ]
-          }
-        }
-      }
-    }){collect => false};
-    res = FsHandle(lazyH, cwdH);
-    if (autoRefresh) {
-      g.addSource(tx ~> {
-        _ = res.refresh(tx, evictUnreferenced)
-      })
-    };
-    res
-  }
-
-  fun read(r: mutable SKStore.ReadContext, path: String): ?String {
-    if (path.isEmpty()) return None();
-    norm = if (Path.isAbsolute(path)) {
-      static::normalizePath(path, "/")
-    } else {
-      curCwd = r
-        .maybeGet(this.cwd, SKStore.UnitID::singleton)
-        .map(f -> f.value)
-        .default(getcwd());
-      static::normalizePath(path, curCwd)
-    };
-    if (norm.isEmpty()) return None();
-    r.maybeGet(this.handle, SKStore.SID(norm)) match {
-    | Some(FsEntry(FsReadable(_, _, _, _, _, _, _, _, _, content))) ->
-      Some(content)
-    | _ -> None()
-    }
-  }
-
-  fun refresh(
-    tx: mutable SKStore.TxContext,
-    evictUnreferenced: Bool = true,
-  ): Int {
-    curCwd = getcwd();
-    prevCwd = tx.maybeGet(this.cwd, SKStore.UnitID::singleton);
-    if (prevCwd.isNone() || prevCwd.fromSome().value != curCwd) {
-      tx.set(this.cwd, SKStore.UnitID::singleton, SKStore.StringFile(curCwd))
-    };
-    nowSec = Time.time();
-    ctx = tx.unsafeContext();
-    ctx.flushDeps();
-    toEvict = mutable Vector<SKStore.SID>[];
-    toInvalidate = mutable Vector<SKStore.SID>[];
-    for (sid in tx.lazyKeys(this.handle)) {
-      if (
-        evictUnreferenced &&
-        !ctx.hasReaders(SKStore.Path::create(this.handle.dirName, sid))
-      ) {
-        toEvict.push(sid);
-        continue
-      };
-      tx.lazyMaybePeek(this.handle, sid) match {
-      | None() -> void
-      | Some(FsEntry(state)) ->
-        path = sid.value;
-        stOpt = FileSystem.stat(path);
-        (state, stOpt) match {
-        | (FsMissing(), None()) -> void
-        | (FsMissing(), Some _) -> toInvalidate.push(sid)
-        | (FsUnreadable(_, _, _, _, _, _, _, _), None()) ->
-          toInvalidate.push(sid)
-        | (
-          FsUnreadable(cKind, cm, cc, cs, cDev, cIno, readAtSec, cResolved),
-          Some(st),
-        ) ->
-          resolved = FileSystem.realpath(path);
-          kind = st.kind();
-          metaChanged =
-            kind != cKind ||
-            st.mtime != cm ||
-            st.ctime != cc ||
-            st.size != cs ||
-            st.dev != cDev ||
-            st.ino != cIno ||
-            resolved != cResolved;
-          isRacy =
-            (cm >= readAtSec - 1 && cm <= nowSec) ||
-            (cc >= readAtSec - 1 && cc <= nowSec);
-          if (!(kind is FKRegular())) {
-            if (metaChanged || (isRacy && nowSec > readAtSec)) {
-              _ = tx.updateLazyPureEntry(
-                this.handle,
-                sid,
-                FsEntry(
-                  FsUnreadable(
-                    kind,
-                    st.mtime,
-                    st.ctime,
-                    st.size,
-                    st.dev,
-                    st.ino,
-                    nowSec,
-                    resolved,
-                  ),
-                ),
-              )
-            }
-          } else if (metaChanged || isRacy) {
-            readable = FileSystem.tryReadTextFile(path) is Success _;
-            if (readable) {
-              toInvalidate.push(sid)
-            } else if (metaChanged || nowSec > readAtSec) {
-              _ = tx.updateLazyPureEntry(
-                this.handle,
-                sid,
-                FsEntry(
-                  FsUnreadable(
-                    kind,
-                    st.mtime,
-                    st.ctime,
-                    st.size,
-                    st.dev,
-                    st.ino,
-                    nowSec,
-                    resolved,
-                  ),
-                ),
-              )
-            }
-          }
-        | (FsReadable(_, _, _, _, _, _, _, _, _, _), None()) ->
-          toInvalidate.push(sid)
-        | (
-          FsReadable(
-            cm,
-            cc,
-            cs,
-            cDev,
-            cIno,
-            readAtSec,
-            cResolved,
-            hHi,
-            hLo,
-            content,
-          ),
-          Some(st),
-        ) ->
-          resolved = FileSystem.realpath(path);
-          metaChanged =
-            st.mtime != cm ||
-            st.ctime != cc ||
-            st.size != cs ||
-            st.dev != cDev ||
-            st.ino != cIno ||
-            resolved != cResolved;
-          isRacy =
-            (cm >= readAtSec - 1 && cm <= nowSec) ||
-            (cc >= readAtSec - 1 && cc <= nowSec);
-          if (!(st.kind() is FKRegular())) {
-            toInvalidate.push(sid)
-          } else if (metaChanged || isRacy) {
-            // Confirm content change via XXH3: catches same-second/same-size
-            // edits even when the next refresh occurs > 1s later, while
-            // mtime-only touches cut off without downstream invalidation.
-            FileSystem.tryReadTextFile(path) match {
-            | Failure _ -> toInvalidate.push(sid)
-            | Success(newContent) ->
-              h = XXH3.hash128String(newContent);
-              if (h.hi() != hHi || h.lo() != hLo) {
-                toInvalidate.push(sid)
-              } else if (metaChanged || nowSec > readAtSec) {
-                // Content identical: advance stored metadata in place so once
-                // `nowSec > cm + 1` the entry stops being racy and avoids
-                // perpetual re-hashing.
-                _ = tx.updateLazyPureEntry(
-                  this.handle,
-                  sid,
-                  FsEntry(
-                    FsReadable(
-                      st.mtime,
-                      st.ctime,
-                      st.size,
-                      st.dev,
-                      st.ino,
-                      nowSec,
-                      resolved,
-                      hHi,
-                      hLo,
-                      content,
-                    ),
-                  ),
-                )
-              }
-            }
-          }
-        }
-      }
-    };
-    if (!toEvict.isEmpty()) {
-      _ = tx.evictLazyKeys(this.handle, toEvict.toArray())
-    };
-    if (toInvalidate.isEmpty()) {
-      0
-    } else {
-      tx.invalidateLazyKeys(this.handle, toInvalidate.toArray())
-    }
-  }
-}
-
-base class FsBytesState uses Equality {
-  children =
-  | FsBytesMissing()
-  | FsBytesUnreadable(
-    kind: FileKind,
-    mtime: Int,
-    ctime: Int,
-    size: Int,
-    dev: Int,
-    ino: Int,
-    readAtSec: Int,
-    resolved: ?String,
-  )
-  | FsBytesReadable(
-    mtime: Int,
-    ctime: Int,
-    size: Int,
-    dev: Int,
-    ino: Int,
-    readAtSec: Int,
-    resolved: ?String,
-    content: Array<UInt8>,
-  )
-}
-
-class FsBytesEntry(state: FsBytesState) extends SKStore.File
-
-// Binary counterpart of `FsHandle`: on-demand reactive binary file handle
-// backed by a `LazyDir` (`collect => false`) with the same racy-safe stat
-// cache `(kind, mtime, ctime, size, dev, ino, readAtSec, realpath)` and
-// explicit unreferenced-key eviction on `refresh(tx)`.
-class FsBytesHandle(
-  handle: SKStore.LHandle<SKStore.SID, FsBytesEntry>,
-  cwd: SKStore.EHandle<SKStore.UnitID, SKStore.StringFile>,
-) {
-  static fun create(
-    g: mutable SKStore.GraphContext,
-    dirName: SKStore.DirName = SKStore.DirName::create("/cli/fs_bytes/"),
-    autoRefresh: Bool = true,
-    evictUnreferenced: Bool = true,
-  ): FsBytesHandle {
-    cwdH = g.input(
-      SKStore.UnitID::keyType,
-      SKStore.StringFile::type,
-      dirName.sub("cwd"),
-      Array[(SKStore.UnitID::singleton, SKStore.StringFile(getcwd()))],
-    );
-    lazyH = g.lazy(
+    mtimesH = g.input(
       SKStore.SID::keyType,
-      FsBytesEntry::type,
-      dirName,
-      (_, _, key) ~> {
-        path = key.value;
-        if (path.isEmpty()) {
-          return Array[FsBytesEntry(FsBytesMissing())]
-        };
-        readAtSec = Time.time();
-        FileSystem.stat(path) match {
-        | None() -> Array[FsBytesEntry(FsBytesMissing())]
-        | Some(st) ->
-          resolved = FileSystem.realpath(path);
-          kind = st.kind();
-          if (!(kind is FKRegular())) {
-            Array[
-              FsBytesEntry(
-                FsBytesUnreadable(
-                  kind,
-                  st.mtime,
-                  st.ctime,
-                  st.size,
-                  st.dev,
-                  st.ino,
-                  readAtSec,
-                  resolved,
-                ),
-              ),
-            ]
-          } else {
-            FileSystem.tryReadBinaryFile(path) match {
-            | Failure _ ->
-              Array[
-                FsBytesEntry(
-                  FsBytesUnreadable(
-                    kind,
-                    st.mtime,
-                    st.ctime,
-                    st.size,
-                    st.dev,
-                    st.ino,
-                    readAtSec,
-                    resolved,
-                  ),
-                ),
-              ]
-            | Success(content) ->
-              Array[
-                FsBytesEntry(
-                  FsBytesReadable(
-                    st.mtime,
-                    st.ctime,
-                    st.size,
-                    st.dev,
-                    st.ino,
-                    readAtSec,
-                    resolved,
-                    content,
-                  ),
-                ),
-              ]
-            }
-          }
-        }
-      },
-    ){collect => false};
-    res = FsBytesHandle(lazyH, cwdH);
+      FsStamp::type,
+      dirName.sub("mtimes"),
+    );
+    cwdH = g.input(
+      SKStore.UnitID::keyType,
+      SKStore.StringFile::type,
+      dirName.sub("cwd"),
+      Array[(SKStore.UnitID::singleton, SKStore.StringFile(getcwd()))],
+    );
+    res = FsHandle(mtimesH, cwdH);
     if (autoRefresh) {
       g.addSource(tx ~> {
-        _ = res.refresh(tx, evictUnreferenced)
+        _ = res.refresh(tx)
       })
     };
     res
   }
 
-  fun read(r: mutable SKStore.ReadContext, path: String): ?Array<UInt8> {
-    if (path.isEmpty()) return None();
-    norm = if (Path.isAbsolute(path)) {
-      FsHandle::normalizePath(path, "/")
-    } else {
-      curCwd = r
-        .maybeGet(this.cwd, SKStore.UnitID::singleton)
-        .map(f -> f.value)
-        .default(getcwd());
-      FsHandle::normalizePath(path, curCwd)
-    };
-    if (norm.isEmpty()) return None();
-    r.maybeGet(this.handle, SKStore.SID(norm)) match {
-    | Some(FsBytesEntry(FsBytesReadable(_, _, _, _, _, _, _, content))) ->
-      Some(content)
-    | _ -> None()
-    }
+  // Derive a reactive content `EHandle` over `this.mtimes` using `readFn`.
+  fun mapFiles<V: SKStore.File>(
+    g: mutable SKStore.GraphContext,
+    fileType: SKStore.File ~> V,
+    dirName: SKStore.DirName,
+    readFn: String ~> V,
+  ): SKStore.EHandle<SKStore.SID, V> {
+    g.map(
+      this.mtimes,
+      SKStore.SID::keyType,
+      fileType,
+      dirName,
+      (_, w, key, _) ~> w.set(key, readFn(key.value)),
+    ){}
   }
 
-  fun refresh(
-    tx: mutable SKStore.TxContext,
-    evictUnreferenced: Bool = true,
-  ): Int {
+  fun mapText(
+    g: mutable SKStore.GraphContext,
+    dirName: SKStore.DirName,
+  ): SKStore.EHandle<SKStore.SID, SKStore.StringFile> {
+    this.mapFiles(g, SKStore.StringFile::type, dirName, p ~>
+      SKStore.StringFile(FileSystem.readTextFile(p))
+    )
+  }
+
+  fun mapBytes(
+    g: mutable SKStore.GraphContext,
+    dirName: SKStore.DirName,
+  ): SKStore.EHandle<SKStore.SID, BytesFile> {
+    this.mapFiles(g, BytesFile::type, dirName, p ~>
+      BytesFile(FileSystem.tryReadBinaryFile(p).fromSuccess())
+    )
+  }
+
+  private fun syncCwd(tx: mutable SKStore.TxContext): String {
     curCwd = getcwd();
     prevCwd = tx.maybeGet(this.cwd, SKStore.UnitID::singleton);
     if (prevCwd.isNone() || prevCwd.fromSome().value != curCwd) {
       tx.set(this.cwd, SKStore.UnitID::singleton, SKStore.StringFile(curCwd))
     };
-    nowSec = Time.time();
-    ctx = tx.unsafeContext();
-    ctx.flushDeps();
-    toEvict = mutable Vector<SKStore.SID>[];
-    toInvalidate = mutable Vector<SKStore.SID>[];
-    for (sid in tx.lazyKeys(this.handle)) {
-      if (
-        evictUnreferenced &&
-        !ctx.hasReaders(SKStore.Path::create(this.handle.dirName, sid))
-      ) {
-        toEvict.push(sid);
-        continue
-      };
-      tx.lazyMaybePeek(this.handle, sid) match {
-      | None() -> void
-      | Some(FsBytesEntry(state)) ->
-        path = sid.value;
-        stOpt = FileSystem.stat(path);
-        (state, stOpt) match {
-        | (FsBytesMissing(), None()) -> void
-        | (FsBytesMissing(), Some _) -> toInvalidate.push(sid)
-        | (FsBytesUnreadable(_, _, _, _, _, _, _, _), None()) ->
-          toInvalidate.push(sid)
-        | (
-          FsBytesUnreadable(
-            cKind,
-            cm,
-            cc,
-            cs,
-            cDev,
-            cIno,
-            readAtSec,
-            cResolved,
-          ),
-          Some(st),
-        ) ->
-          resolved = FileSystem.realpath(path);
-          kind = st.kind();
-          metaChanged =
-            kind != cKind ||
-            st.mtime != cm ||
-            st.ctime != cc ||
-            st.size != cs ||
-            st.dev != cDev ||
-            st.ino != cIno ||
-            resolved != cResolved;
-          isRacy =
-            (cm >= readAtSec - 1 && cm <= nowSec) ||
-            (cc >= readAtSec - 1 && cc <= nowSec);
-          if (!(kind is FKRegular())) {
-            if (metaChanged || (isRacy && nowSec > readAtSec)) {
-              _ = tx.updateLazyPureEntry(
-                this.handle,
-                sid,
-                FsBytesEntry(
-                  FsBytesUnreadable(
-                    kind,
-                    st.mtime,
-                    st.ctime,
-                    st.size,
-                    st.dev,
-                    st.ino,
-                    nowSec,
-                    resolved,
-                  ),
-                ),
-              )
-            }
-          } else if (metaChanged || isRacy) {
-            readable = FileSystem.tryReadBinaryFile(path) is Success _;
-            if (readable) {
-              toInvalidate.push(sid)
-            } else if (metaChanged || nowSec > readAtSec) {
-              _ = tx.updateLazyPureEntry(
-                this.handle,
-                sid,
-                FsBytesEntry(
-                  FsBytesUnreadable(
-                    kind,
-                    st.mtime,
-                    st.ctime,
-                    st.size,
-                    st.dev,
-                    st.ino,
-                    nowSec,
-                    resolved,
-                  ),
-                ),
-              )
-            }
-          }
-        | (FsBytesReadable(_, _, _, _, _, _, _, _), None()) ->
-          toInvalidate.push(sid)
-        | (
-          FsBytesReadable(
-            cm,
-            cc,
-            cs,
-            cDev,
-            cIno,
-            readAtSec,
-            cResolved,
-            content,
-          ),
-          Some(st),
-        ) ->
-          resolved = FileSystem.realpath(path);
-          metaChanged =
-            st.mtime != cm ||
-            st.ctime != cc ||
-            st.size != cs ||
-            st.dev != cDev ||
-            st.ino != cIno ||
-            resolved != cResolved;
-          isRacy =
-            (cm >= readAtSec - 1 && cm <= nowSec) ||
-            (cc >= readAtSec - 1 && cc <= nowSec);
-          if (!(st.kind() is FKRegular())) {
-            toInvalidate.push(sid)
-          } else if (metaChanged || isRacy) {
-            FileSystem.tryReadBinaryFile(path) match {
-            | Failure _ -> toInvalidate.push(sid)
-            | Success(newContent) ->
-              if (newContent != content) {
-                toInvalidate.push(sid)
-              } else if (metaChanged || nowSec > readAtSec) {
-                _ = tx.updateLazyPureEntry(
-                  this.handle,
-                  sid,
-                  FsBytesEntry(
-                    FsBytesReadable(
-                      st.mtime,
-                      st.ctime,
-                      st.size,
-                      st.dev,
-                      st.ino,
-                      nowSec,
-                      resolved,
-                      content,
-                    ),
-                  ),
-                )
-              }
-            }
-          }
-        }
+    curCwd
+  }
+
+  private fun syncOne(tx: mutable SKStore.TxContext, path: String): Int {
+    sid = SKStore.SID(path);
+    mt = FileSystem.getLastModificationTimeNs(path);
+    stOpt = if (mt == 0) None() else FileSystem.stat(path);
+    stOpt match {
+    | None() ->
+      if (tx.maybeGet(this.mtimes, sid).isSome()) {
+        tx.remove(this.mtimes, sid);
+        1
+      } else {
+        0
+      }
+    | Some(st) ->
+      stamp = FsStamp(mt, st.size, st.ino);
+      prev = tx.maybeGet(this.mtimes, sid);
+      if (prev != Some(stamp)) {
+        tx.set(this.mtimes, sid, stamp);
+        1
+      } else {
+        0
+      }
+    }
+  }
+
+  fun syncPath(tx: mutable SKStore.TxContext, path: String): Int {
+    curCwd = this.syncCwd(tx);
+    norm = static::normalizePath(path, curCwd);
+    if (norm.isEmpty()) return 0;
+    this.syncOne(tx, norm)
+  }
+
+  fun unwatchPath(tx: mutable SKStore.TxContext, path: String): void {
+    curCwd = this.syncCwd(tx);
+    norm = static::normalizePath(path, curCwd);
+    if (norm.isEmpty()) return void;
+    sid = SKStore.SID(norm);
+    if (tx.maybeGet(this.mtimes, sid).isSome()) {
+      tx.remove(this.mtimes, sid)
+    }
+  }
+
+  fun syncPaths(tx: mutable SKStore.TxContext, paths: Array<String>): Int {
+    curCwd = this.syncCwd(tx);
+    active = UnorderedSet::mcreate(paths.size());
+    for (p in paths) {
+      norm = static::normalizePath(p, curCwd);
+      if (!norm.isEmpty()) active.insert(norm)
+    };
+    changed = 0;
+    for (k in tx.keys(this.mtimes)) {
+      if (!active.contains(k.value)) {
+        tx.remove(this.mtimes, k);
+        !changed = changed + 1
       }
     };
-    if (!toEvict.isEmpty()) {
-      _ = tx.evictLazyKeys(this.handle, toEvict.toArray())
+    for (norm in active) {
+      !changed = changed + this.syncOne(tx, norm)
     };
-    if (toInvalidate.isEmpty()) {
-      0
-    } else {
-      tx.invalidateLazyKeys(this.handle, toInvalidate.toArray())
-    }
+    changed
+  }
+
+  fun refresh(tx: mutable SKStore.TxContext): Int {
+    _ = this.syncCwd(tx);
+    changed = 0;
+    for (sid in tx.keys(this.mtimes)) {
+      !changed = changed + this.syncOne(tx, sid.value)
+    };
+    changed
   }
 }
 

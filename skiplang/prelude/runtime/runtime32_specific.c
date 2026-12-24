@@ -258,6 +258,10 @@ char* SKIP_read_file(char* /* filename_obj */) {
   return (void*)0;
 }
 
+int64_t SKIP_get_mtime_ns(char* /* path */) {
+  return 0;
+}
+
 void* contexts;
 
 void sk_global_lock() {}

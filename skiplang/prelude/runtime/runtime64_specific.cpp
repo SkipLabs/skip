@@ -627,6 +627,21 @@ int64_t SKIP_get_mtime(char* path) {
   return st.st_mtime;
 }
 
+int64_t SKIP_get_mtime_ns(char* path) {
+  sk_fs_trace_record(path, 0);
+  struct stat st;
+  if (stat(path, &st) < 0 || !S_ISREG(st.st_mode)) {
+    return 0;
+  }
+#ifdef __APPLE__
+  return (int64_t)st.st_mtimespec.tv_sec * 1000000000LL +
+         (int64_t)st.st_mtimespec.tv_nsec;
+#else
+  return (int64_t)st.st_mtim.tv_sec * 1000000000LL +
+         (int64_t)st.st_mtim.tv_nsec;
+#endif
+}
+
 bool SKIP_is_directory(char* path) {
   sk_fs_trace_record(path, 0);
   struct stat st;

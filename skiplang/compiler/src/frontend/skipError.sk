@@ -186,7 +186,62 @@ fun hasContextErrors(context: readonly SKStore.Context): Bool {
   }
 }
 
-fun throwContextErrors(context: mutable SKStore.Context): void {
+fun collectContextDiagnostics(
+  context: readonly SKStore.Context,
+): Array<SKStore.Diagnostic> {
+  context.unsafeMaybeGetEagerDir(allErrorsDirName) match {
+  | Some(dir) ->
+    keys = dir.keys().toArray().map(k -> SKStore.SID::keyType(k)).sorted();
+    if (keys.isEmpty()) return Array[];
+    collected = mutable Vector<Error>[];
+    for (k in keys) {
+      for (ef in allErrorsDir.unsafeGetArray(context, k)) {
+        for (e in ef.value.errors) {
+          collected.push(e)
+        }
+      }
+    };
+    if (collected.isEmpty()) return Array[];
+    rendered = errorsToString(collected.collect(Vector), source ->
+      FileCache.fileDir.unsafeGetArray(context, source)[0].value
+    );
+    subDiags = collected.toArray().map(err -> {
+      tracesArr = err.traces.collect(Array);
+      related = tracesArr
+        .drop(1)
+        .map(tr ->
+          SKStore.Diagnostic{
+            severity => SKStore.DiagInfo(),
+            message => tr.i1,
+            span => Some(SKStore.DiagnosticSpan{file => tr.i0.file.path}),
+          }
+        )
+        .collect(Array);
+      headMsg = if (tracesArr.isEmpty()) "" else tracesArr[0].i1;
+      headSpan = if (tracesArr.isEmpty()) {
+        None()
+      } else {
+        Some(SKStore.DiagnosticSpan{file => tracesArr[0].i0.file.path})
+      };
+      SKStore.Diagnostic{
+        severity => SKStore.DiagError(),
+        message => headMsg,
+        span => headSpan,
+        related,
+      }
+    });
+    Array[
+      SKStore.Diagnostic{
+        severity => SKStore.DiagError(),
+        message => rendered,
+        related => subDiags,
+      },
+    ]
+  | None() -> Array[]
+  }
+}
+
+fun throwContextErrors(context: readonly SKStore.Context): void {
   context.unsafeMaybeGetEagerDir(allErrorsDirName) match {
   | Some(dir) ->
     keys = dir.keys().toArray().map(k -> SKStore.SID::keyType(k)).sorted();

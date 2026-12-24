@@ -37,6 +37,105 @@ const fileDir: SKStore.EHandle<
   fileDirName,
 );
 
+const fsDirName: SKStore.DirName = SKStore.DirName::create("/cg/frontend/fs/");
+const diskPathDirName: SKStore.DirName = SKStore.DirName::create(
+  "/fileCache/diskPaths/",
+);
+const diskPathDir: SKStore.EHandle<
+  InputSource,
+  SKStore.StringFile,
+> = SKStore.EHandle(
+  InputSource::keyType,
+  SKStore.StringFile::type,
+  diskPathDirName,
+);
+const sourcesByPathDirName: SKStore.DirName = SKStore.DirName::create(
+  "/fileCache/sourcesByPath/",
+);
+const diskTextDirName: SKStore.DirName = SKStore.DirName::create(
+  "/fileCache/diskText/",
+);
+const embeddedDirName: SKStore.DirName = SKStore.DirName::create(
+  "/fileCache/embedded/",
+);
+const embeddedDir: SKStore.EHandle<
+  InputSource,
+  SKStore.StringFile,
+> = SKStore.EHandle(
+  InputSource::keyType,
+  SKStore.StringFile::type,
+  embeddedDirName,
+);
+
+private class InputSourceFile(source: InputSource) extends SKStore.File
+
+// Build reactive `fileDir` as a pure forward DAG (zero `readFrom` / lookups):
+// 1. `fs.mtimes` (`path -> mtimeNs`) -> `fsText` (`path -> content`),
+// 2. `diskPaths` (`InputSource -> path`) -> `sourcesByPath` (`normPath -> InputSource`),
+// 3. `fsText` mapped forward over `sourcesByPath` -> `diskText` (`InputSource -> content`),
+// 4. `multiMap(diskText, embedded)` -> `fileDir`.
+fun buildReactiveFileCache(g: mutable SKStore.GraphContext): void {
+  fs = Cli.FsHandle::create(g, fsDirName, true);
+  fsText = fs.mapText(g, fsDirName);
+  diskPaths = g.input(
+    InputSource::keyType,
+    SKStore.StringFile::type,
+    diskPathDirName,
+  );
+  sourcesByPath = g.map(
+    diskPaths,
+    SKStore.SID::keyType,
+    InputSourceFile::type,
+    sourcesByPathDirName,
+    (r, w, src, vals) ~> {
+      realPath = vals.first.value;
+      if (!realPath.isEmpty()) {
+        curCwd = r
+          .maybeGet(fs.cwd, SKStore.UnitID::singleton)
+          .map(f -> f.value)
+          .default(getcwd());
+        norm = Cli.FsHandle::normalizePath(realPath, curCwd);
+        if (!norm.isEmpty()) {
+          w.set(SKStore.SID(norm), InputSourceFile(src))
+        }
+      }
+    },
+  ){};
+  diskText = g.map(
+    fsText,
+    InputSource::keyType,
+    SKStore.StringFile::type,
+    diskTextDirName,
+    (r, w, pathKey, vals) ~> {
+      content = vals.first;
+      for (sf in r.getArray(sourcesByPath, pathKey)) {
+        w.set(sf.source, content)
+      }
+    },
+  ){};
+  embedded = g.input(
+    InputSource::keyType,
+    SKStore.StringFile::type,
+    embeddedDirName,
+  );
+  identity = (
+    (
+      _: mutable SKStore.ReadContext,
+      w: mutable SKStore.TWriter<InputSource, SKStore.StringFile>,
+      key: InputSource,
+      vals: mutable SKStore.NonEmptyIterator<SKStore.StringFile>,
+    ) ~>
+      w.set(key, vals.first),
+    None(),
+  );
+  _ = g.multiMap(
+    InputSource::keyType,
+    SKStore.StringFile::type,
+    Array[(diskText, identity), (embedded, identity)],
+    fileDirName,
+  )
+}
+
 class InputPackageName(name: ?String) extends SKStore.Key uses Hashable
 
 class InputPackageFiles(
@@ -134,6 +233,66 @@ fun pkgDelta(
   )
 }
 
+fun updatePackageDiskPaths(
+  context: mutable SKStore.Context,
+  name: ?String,
+  base_dir: String,
+  file_names: Array<String>,
+  make_input_source_path: (String, String) ~> String,
+): void {
+  pkg = InputPackageFiles(base_dir, file_names.map(fn -> (fn, 0)));
+  oldPkgOpt = packageDir.unsafeMaybeGet(context, InputPackageName(name));
+  oldSrcs = oldPkgOpt.map(p -> p.srcs).default(Array[]);
+  oldBase = oldPkgOpt.map(p -> p.base_dir).default(base_dir);
+  newSrcKeys = mutable UnorderedSet<String>[];
+
+  hasEmbedded = context.maybeGetDir(embeddedDirName).isSome();
+  for (src_path in file_names) {
+    srcKey = make_input_source_path(base_dir, src_path);
+    newSrcKeys.insert(srcKey);
+    inputSrc = InputSource(name, srcKey);
+    if (
+      diskPathDir.unsafeMaybeGet(context, inputSrc).map(f -> f.value) !=
+      Some(src_path)
+    ) {
+      diskPathDir.writeArray(
+        context,
+        inputSrc,
+        Array[SKStore.StringFile(src_path)],
+      )
+    };
+    if (hasEmbedded && embeddedDir.unsafeMaybeGet(context, inputSrc).isSome()) {
+      embeddedDir.writeArray(context, inputSrc, Array[])
+    }
+  };
+  for ((old_path, _) in oldSrcs) {
+    oldSrcKey = make_input_source_path(oldBase, old_path);
+    if (!newSrcKeys.contains(oldSrcKey)) {
+      inputSrc = InputSource(name, oldSrcKey);
+      if (
+        diskPathDir.unsafeMaybeGet(context, inputSrc).map(f -> f.value) !=
+        Some("")
+      ) {
+        diskPathDir.writeArray(context, inputSrc, Array[SKStore.StringFile("")])
+      };
+      if (
+        hasEmbedded &&
+        embeddedDir.unsafeMaybeGet(context, inputSrc).isSome()
+      ) {
+        embeddedDir.writeArray(context, inputSrc, Array[])
+      }
+    }
+  };
+  pkgUnchanged = oldPkgOpt match {
+  | Some(oldPkg) -> oldPkg.base_dir == pkg.base_dir && oldPkg.srcs == pkg.srcs
+  | None() -> false
+  };
+  if (!pkgUnchanged) {
+    packageDir.writeArray(context, InputPackageName(name), Array[pkg])
+  };
+  syncReactiveFsFromDiskPaths(context)
+}
+
 fun updatePackageFiles(
   context: mutable SKStore.Context,
   name: ?String,
@@ -141,11 +300,17 @@ fun updatePackageFiles(
   get_file_contents: String ~> String,
   make_input_source_path: (String, String) ~> String,
 ): void {
+  targetDir = if (context.maybeGetDir(embeddedDirName).isSome()) {
+    embeddedDir
+  } else {
+    fileDir
+  };
   oldPkgOpt = packageDir.unsafeMaybeGet(context, InputPackageName(name));
   (modified_files, removed_files) = oldPkgOpt match {
   | Some(old_pkg) -> pkgDelta(old_pkg, pkg)
   | None() -> (pkg.srcs.map(s -> (pkg.base_dir, s.i0)), Array[])
   };
+  hasDisk = context.maybeGetDir(diskPathDirName).isSome();
   for ((pkg_base_dir, src_path) in modified_files) {
     inputSrc = InputSource(
       name,
@@ -153,9 +318,17 @@ fun updatePackageFiles(
     );
     text = get_file_contents(src_path);
     if (
-      fileDir.unsafeMaybeGet(context, inputSrc).map(f -> f.value) != Some(text)
+      targetDir.unsafeMaybeGet(context, inputSrc).map(f -> f.value) !=
+      Some(text)
     ) {
-      fileDir.writeArray(context, inputSrc, Array[SKStore.StringFile(text)])
+      targetDir.writeArray(context, inputSrc, Array[SKStore.StringFile(text)])
+    };
+    if (
+      hasDisk &&
+      targetDir.dirName == embeddedDirName &&
+      diskPathDir.unsafeMaybeGet(context, inputSrc).isSome()
+    ) {
+      diskPathDir.writeArray(context, inputSrc, Array[])
     }
   };
   for ((pkg_base_dir, src_path) in removed_files) {
@@ -164,9 +337,16 @@ fun updatePackageFiles(
       make_input_source_path(pkg_base_dir, src_path),
     );
     if (
-      fileDir.unsafeMaybeGet(context, inputSrc).map(f -> f.value) != Some("")
+      targetDir.unsafeMaybeGet(context, inputSrc).map(f -> f.value) != Some("")
     ) {
-      fileDir.writeArray(context, inputSrc, Array[SKStore.StringFile("")])
+      targetDir.writeArray(context, inputSrc, Array[SKStore.StringFile("")])
+    };
+    if (
+      hasDisk &&
+      targetDir.dirName == embeddedDirName &&
+      diskPathDir.unsafeMaybeGet(context, inputSrc).isSome()
+    ) {
+      diskPathDir.writeArray(context, inputSrc, Array[])
     }
   };
   pkgUnchanged = oldPkgOpt match {
@@ -176,6 +356,42 @@ fun updatePackageFiles(
   if (!pkgUnchanged) {
     packageDir.writeArray(context, InputPackageName(name), Array[pkg])
   }
+}
+
+private fun retirePackageFiles(
+  context: mutable SKStore.Context,
+  name: ?String,
+  make_input_source_path: (String, String) ~> String,
+): void {
+  oldPkgOpt = packageDir.unsafeMaybeGet(context, InputPackageName(name));
+  oldPkgOpt.each(oldPkg -> {
+    hasDisk = context.maybeGetDir(diskPathDirName).isSome();
+    targetDir = if (context.maybeGetDir(embeddedDirName).isSome()) {
+      embeddedDir
+    } else {
+      fileDir
+    };
+    for ((src_path, _) in oldPkg.srcs) {
+      inputSrc = InputSource(
+        name,
+        make_input_source_path(oldPkg.base_dir, src_path),
+      );
+      if (hasDisk) {
+        if (diskPathDir.unsafeMaybeGet(context, inputSrc).isSome()) {
+          diskPathDir.writeArray(context, inputSrc, Array[])
+        }
+      };
+      targetDir.unsafeMaybeGet(context, inputSrc) match {
+      | Some(f) if (f.value != "") ->
+        targetDir.writeArray(context, inputSrc, Array[SKStore.StringFile("")])
+      | _ -> void
+      }
+    };
+    emptyPkg = InputPackageFiles("", Array[]);
+    if (oldPkg.base_dir != "" || !oldPkg.srcs.isEmpty()) {
+      packageDir.writeArray(context, InputPackageName(name), Array[emptyPkg])
+    }
+  })
 }
 
 fun writeFiles(
@@ -195,24 +411,34 @@ fun writeFiles(
 
   // Adding current (possibly anonymous) package to `fileDir`.
   {
-    now = Time.time();
-    pkg = InputPackageFiles(
-      getcwd(),
-      file_names
-        .map(fn ->
-          (fn, recordedMtime(FileSystem.getLastModificationTime(fn), now))
-        )
-        .collect(Array),
-    );
-    updatePackageFiles(
-      context,
-      lib_name_opt,
-      pkg,
-      src ~> {
-        FileSystem.readTextFile(src)
-      },
-      make_input_source_path,
-    );
+    if (context.maybeGetDir(diskPathDirName).isSome()) {
+      updatePackageDiskPaths(
+        context,
+        lib_name_opt,
+        getcwd(),
+        file_names,
+        make_input_source_path,
+      )
+    } else {
+      now = Time.time();
+      pkg = InputPackageFiles(
+        getcwd(),
+        file_names
+          .map(fn ->
+            (fn, recordedMtime(FileSystem.getLastModificationTime(fn), now))
+          )
+          .collect(Array),
+      );
+      updatePackageFiles(
+        context,
+        lib_name_opt,
+        pkg,
+        src ~> {
+          FileSystem.readTextFile(src)
+        },
+        make_input_source_path,
+      )
+    };
     if (!file_names.isEmpty() || lib_name_opt.isSome()) {
       envEntries = mutable Vector<(String, String)>[];
       hasSrcHash = false;
@@ -272,13 +498,7 @@ fun writeFiles(
 
   if (lib_name_opt is Some _) {
     // Invalidate non-package source files when building a package.
-    updatePackageFiles(
-      context,
-      None(),
-      InputPackageFiles("", Array[]),
-      _ ~> "",
-      make_input_source_path,
-    )
+    retirePackageFiles(context, None(), make_input_source_path)
   };
 
   // Retire any named package written by a previous `writeFiles` invocation
@@ -292,13 +512,7 @@ fun writeFiles(
   context.getPersistent(kWriteFilesPackagesKey).each(prevFile -> {
     for (oldName in DeclarativeModuleListFile::type(prevFile).names) {
       if (!activePackages.contains(oldName)) {
-        updatePackageFiles(
-          context,
-          Some(oldName),
-          InputPackageFiles("", Array[]),
-          _ ~> "",
-          make_input_source_path,
-        );
+        retirePackageFiles(context, Some(oldName), make_input_source_path);
         updatePackageEnv(context, Some(oldName), Array[])
       }
     }
@@ -313,7 +527,35 @@ fun writeFiles(
       kWriteFilesPackagesKey,
       DeclarativeModuleListFile(curPackages),
     )
-  }
+  };
+  syncReactiveFsFromDiskPaths(context)
+}
+
+fun syncReactiveFsFromDiskPaths(context: mutable SKStore.Context): void {
+  if (context.maybeGetDir(diskPathDirName).isNone()) return void;
+  if (context.maybeGetDir(fsDirName).isNone()) return void;
+  paths = mutable Vector<String>[];
+  dir = context.unsafeGetEagerDir(diskPathDirName);
+  for (k in dir.keys()) {
+    arr = dir.getArrayRaw(k);
+    if (!arr.isEmpty()) {
+      p = SKStore.StringFile::type(arr[0]).value;
+      if (!p.isEmpty()) paths.push(p)
+    }
+  };
+  fs = Cli.FsHandle(
+    SKStore.EHandle(
+      SKStore.SID::keyType,
+      Cli.FsStamp::type,
+      fsDirName.sub("mtimes"),
+    ),
+    SKStore.EHandle(
+      SKStore.UnitID::keyType,
+      SKStore.StringFile::type,
+      fsDirName.sub("cwd"),
+    ),
+  );
+  _ = fs.syncPaths(SKStore.TxContext::create(context), paths.toArray())
 }
 
 const kWriteFilesPackagesKey: String = "FILECACHE_WRITE_FILES_PACKAGES";
@@ -344,19 +586,29 @@ fun writeDeclarativeModules(
       }
     };
     _ = activeNames.maybeInsert(mod.moduleName);
-    pkg = InputPackageFiles(
-      "",
-      mod.skipFiles.map(fn ->
-        (fn, recordedMtime(FileSystem.getLastModificationTime(fn), now))
-      ),
-    );
-    updatePackageFiles(
-      context,
-      Some(mod.moduleName),
-      pkg,
-      src ~> FileSystem.readTextFile(src),
-      make_input_source_path,
-    );
+    if (context.maybeGetDir(diskPathDirName).isSome()) {
+      updatePackageDiskPaths(
+        context,
+        Some(mod.moduleName),
+        "",
+        mod.skipFiles,
+        make_input_source_path,
+      )
+    } else {
+      pkg = InputPackageFiles(
+        "",
+        mod.skipFiles.map(fn ->
+          (fn, recordedMtime(FileSystem.getLastModificationTime(fn), now))
+        ),
+      );
+      updatePackageFiles(
+        context,
+        Some(mod.moduleName),
+        pkg,
+        src ~> FileSystem.readTextFile(src),
+        make_input_source_path,
+      )
+    };
     // Keep per-module env hermetic: only declared module env vars + SKC_VERSION
     // (never persist arbitrary host process secrets from Environ.vars()).
     modEnv = mod.envVars.clone();
@@ -378,13 +630,23 @@ fun writeDeclarativeModules(
   context.getPersistent(kDeclarativeModulesKey).each(prevFile -> {
     for (oldName in DeclarativeModuleListFile::type(prevFile).names) {
       if (!activeNames.contains(oldName) && !protectedNames.contains(oldName)) {
-        updatePackageFiles(
-          context,
-          Some(oldName),
-          InputPackageFiles("", Array[]),
-          _ ~> "",
-          make_input_source_path,
-        );
+        if (context.maybeGetDir(diskPathDirName).isSome()) {
+          updatePackageDiskPaths(
+            context,
+            Some(oldName),
+            "",
+            Array[],
+            make_input_source_path,
+          )
+        } else {
+          updatePackageFiles(
+            context,
+            Some(oldName),
+            InputPackageFiles("", Array[]),
+            _ ~> "",
+            make_input_source_path,
+          )
+        };
         updatePackageEnv(context, Some(oldName), Array[])
       }
     }
@@ -399,7 +661,8 @@ fun writeDeclarativeModules(
       kDeclarativeModulesKey,
       DeclarativeModuleListFile(curNames),
     )
-  }
+  };
+  syncReactiveFsFromDiskPaths(context)
 }
 
 // FIXME: Ensure package names cannot start with an underscore to avoid clash with `_anonymous`.

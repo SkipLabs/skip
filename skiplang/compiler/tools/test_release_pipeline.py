@@ -80,8 +80,8 @@ untracked fun main(): void {
                     "reactive-os", "--one-shot", *flags
                 )
                 self.assertEqual(subprocess.check_output([binary]), b"23")
-                self.assertIn("next/frontend", result.stderr)
-                self.assertIn("next/update", result.stderr)
+                self.assertIn("frontend/config_and_archives", result.stderr)
+                self.assertIn("outer/makeOuter", result.stderr)
 
     def test_errors_then_repair_and_missing_output(self):
         self.source.write_text(self.SOURCE.replace("yield 3", "yield true"))

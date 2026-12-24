@@ -210,6 +210,7 @@ fun testFilinServiceFsBytesAndReconcile(): void {
     durability => SKStore.InMemory(),
   };
   rt.transaction((tx, h) ~> {
+    _ = h.fs.syncPath(tx, f1);
     tx.set(h.inputSpecs, SKStore.SID(f1), Filin.CliInputSpec::object())
   });
   b1 = rt.read((ctx, h) ->

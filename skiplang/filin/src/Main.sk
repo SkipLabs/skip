@@ -444,6 +444,7 @@ private fun targetMachineFromArchOrEmul(
 class CliInputSpec(
   isArchive: Bool,
   wholeArchive: Bool = false,
+  origPath: String = "",
 ) extends SKStore.File uses Equality {
   static fun object(): CliInputSpec {
     CliInputSpec(false, false)
@@ -461,8 +462,9 @@ private fun syncInputSpecs(
 ): Int {
   active = mutable Map<String, CliInputSpec>[];
   for ((path, spec) in specs) {
-    if (!active.containsKey(path)) {
-      active.set(path, spec)
+    norm = Cli.FsHandle::normalizePath(path);
+    if (!norm.isEmpty() && !active.containsKey(norm)) {
+      active.set(norm, spec with {origPath => path})
     }
   };
   for (k in tx.keys(specsDir)) {
@@ -513,31 +515,20 @@ fun expandArchiveMembersFromBytes(
   }
 }
 
-private fun emitArchiveMembersFromFs(
+private fun emitArchiveBytes(
   fmt: TargetFormat,
   r: mutable SKStore.ReadContext,
   w: mutable SKStore.TWriter<SKStore.SID, ObjectBytesFile>,
-  fs: Cli.FsBytesHandle,
+  fsBytes: SKStore.EHandle<SKStore.SID, Cli.BytesFile>,
   archivePath: String,
+  bytes: Array<UInt8>,
 ): void {
-  fs.read(r, archivePath) match {
-  | None() ->
-    w.set(
-      SKStore.SID(archivePath),
-      ObjectBytesFile(
-        Array[],
-        Some(FilinGraphFailed(`cannot read archive '${archivePath}'`)),
-      ),
+  for ((mid, ob) in expandArchiveMembersFromBytes(archivePath, bytes, fmt, p ->
+    r.maybeGet(fsBytes, SKStore.SID(Cli.FsHandle::normalizePath(p))).map(f ->
+      f.value
     )
-  | Some(bytes) ->
-    for ((mid, ob) in expandArchiveMembersFromBytes(
-      archivePath,
-      bytes,
-      fmt,
-      p -> fs.read(r, p),
-    )) {
-      w.set(SKStore.SID(mid), ob)
-    }
+  )) {
+    w.set(SKStore.SID(mid), ob)
   }
 }
 
@@ -601,7 +592,8 @@ class CliOutputSpec(
 }
 
 class FilinHandles(
-  fs: Cli.FsBytesHandle,
+  fs: Cli.FsHandle,
+  fsBytes: SKStore.EHandle<SKStore.SID, Cli.BytesFile>,
   inputSpecs: SKStore.EHandle<SKStore.SID, CliInputSpec>,
   outDir: SKStore.EHandle<SKStore.UnitID, CliOutputSpec>,
   outFeed: SKStore.FeedHandle<SKStore.UnitID, CliOutputSpec>,
@@ -619,10 +611,9 @@ fun filinService(
     kFilinVersion,
     "Fast Incremental Linker, In-place & Native",
     g ~> {
-      fs = Cli.FsBytesHandle::create(
-        g,
-        SKStore.DirName::create("/filin_cli/fs/"),
-      );
+      fsDir = SKStore.DirName::create("/filin_cli/fs/");
+      fs = Cli.FsHandle::create(g, fsDir);
+      fsBytes = fs.mapBytes(g, fsDir);
       inputSpecs = g.input(
         SKStore.SID::keyType,
         CliInputSpec::type,
@@ -635,44 +626,45 @@ fun filinService(
       );
       outFeed = g.feed(outDir);
       inputs = g.map(
-        inputSpecs,
+        fsBytes,
         SKStore.SID::keyType,
         ObjectBytesFile::type,
         SKStore.DirName::create("/filin_cli/inputs/"),
         (r, w, key, values) ~> {
-          path = key.value;
-          values.first match {
-          | CliInputSpec(false, _) ->
-            fs.read(r, path) match {
-            | Some(bytes) -> w.set(key, ObjectBytesFile(bytes))
-            | None() ->
-              w.set(
-                key,
-                ObjectBytesFile(
-                  Array[],
-                  Some(FilinGraphFailed(`cannot read object '${path}'`)),
-                ),
-              )
+          bytes = values.first.value;
+          r.maybeGet(inputSpecs, key).each(spec -> {
+            outPath = if (spec.origPath.isEmpty()) key.value else {
+              spec.origPath
+            };
+            spec match {
+            | CliInputSpec(false, _, _) ->
+              w.set(SKStore.SID(outPath), ObjectBytesFile(bytes))
+            | CliInputSpec(true, true, _) ->
+              emitArchiveBytes(fmt, r, w, fsBytes, outPath, bytes)
+            | CliInputSpec(true, false, _) -> void
             }
-          | CliInputSpec(true, true) ->
-            emitArchiveMembersFromFs(fmt, r, w, fs, path)
-          | CliInputSpec(true, false) -> void
-          }
+          })
         },
-      );
+      ){};
       archiveInputs = g.map(
-        inputSpecs,
+        fsBytes,
         SKStore.SID::keyType,
         ObjectBytesFile::type,
         SKStore.DirName::create("/filin_cli/archive_inputs/"),
         (r, w, key, values) ~> {
-          values.first match {
-          | CliInputSpec(true, false) ->
-            emitArchiveMembersFromFs(fmt, r, w, fs, key.value)
-          | _ -> void
-          }
+          bytes = values.first.value;
+          r.maybeGet(inputSpecs, key).each(spec -> {
+            outPath = if (spec.origPath.isEmpty()) key.value else {
+              spec.origPath
+            };
+            spec match {
+            | CliInputSpec(true, false, _) ->
+              emitArchiveBytes(fmt, r, w, fsBytes, outPath, bytes)
+            | _ -> void
+            }
+          })
         },
-      );
+      ){};
       fmt match {
       | FormatElf() ->
         configDir = g.input(
@@ -683,6 +675,7 @@ fun filinService(
         );
         FilinHandles(
           fs,
+          fsBytes,
           inputSpecs,
           outDir,
           outFeed,
@@ -699,6 +692,7 @@ fun filinService(
         );
         FilinHandles(
           fs,
+          fsBytes,
           inputSpecs,
           outDir,
           outFeed,
@@ -715,6 +709,7 @@ fun filinService(
         );
         FilinHandles(
           fs,
+          fsBytes,
           inputSpecs,
           outDir,
           outFeed,
@@ -2019,6 +2014,7 @@ private fun executeFilinLink(
     specsArr = specsVec.toArray();
     runFilinServiceWithClearOnDiskFailure(fmt, durability, (tx, h) ~> {
       linker = h.macho.fromSome("missing MachOLinker handle");
+      syncInputFsPaths(tx, h.fs, h.fsBytes, specsArr);
       _ = syncInputSpecs(tx, h.inputSpecs, specsArr);
       tx.set(
         h.outDir,
@@ -2151,6 +2147,7 @@ private fun executeFilinLink(
     };
     runFilinServiceWithClearOnDiskFailure(fmt, durability, (tx, h) ~> {
       linker = h.elf.fromSome("missing ElfLinker handle");
+      syncInputFsPaths(tx, h.fs, h.fsBytes, specsArr);
       _ = syncInputSpecs(tx, h.inputSpecs, specsArr);
       tx.set(
         h.outDir,
@@ -2230,6 +2227,7 @@ private fun executeFilinLink(
     };
     runFilinServiceWithClearOnDiskFailure(fmt, durability, (tx, h) ~> {
       linker = h.wasm.fromSome("missing WasmLinker handle");
+      syncInputFsPaths(tx, h.fs, h.fsBytes, specsArr);
       _ = syncInputSpecs(tx, h.inputSpecs, specsArr);
       tx.set(
         h.outDir,
@@ -2239,6 +2237,45 @@ private fun executeFilinLink(
       tx.set(linker.configDir, SKStore.SID("config"), cfg)
     })
   }
+}
+
+// Synchronize top-level input paths and any external member `.o` files
+// referenced by GNU thin archives into `fs` before committing a link tick.
+private fun syncInputFsPaths(
+  tx: mutable SKStore.TxContext,
+  fs: Cli.FsHandle,
+  fsBytes: SKStore.EHandle<SKStore.SID, Cli.BytesFile>,
+  specsArr: Array<(String, CliInputSpec)>,
+): void {
+  allPaths = mutable Vector<String>[];
+  for ((p, spec) in specsArr) {
+    allPaths.push(p);
+    if (spec.isArchive) {
+      _ = fs.syncPath(tx, p);
+      normAr = Cli.FsHandle::normalizePath(p);
+      arBytesOpt = tx.maybeGet(fsBytes, SKStore.SID(normAr)) match {
+      | Some(entry) -> Some(entry.value)
+      | None() ->
+        FileSystem.tryReadBinaryFile(p) match {
+        | Success(b) -> Some(b)
+        | Failure _ -> None()
+        }
+      };
+      arBytesOpt.each(arBytes -> {
+        if (isThinArchiveBytes(arBytes)) {
+          try {
+            _ = parseThinArchiveMembersFromBytes(p, arBytes, memberPath -> {
+              allPaths.push(memberPath);
+              Some(Array[])
+            })
+          } catch {
+          | _ -> void
+          }
+        }
+      })
+    }
+  };
+  _ = fs.syncPaths(tx, allPaths.toArray())
 }
 
 // Preserve invariant P9: remove any pre-existing standalone `<out>.filin.db`
@@ -3009,6 +3046,167 @@ untracked fun main(): void {
     }
   } finally {
     lockFd.each(fd -> Posix.close(fd))
+  }
+}
+
+/*****************************************************************************/
+/* Embedded GraphContext API for callers (e.g. skc ContextGraphPipeline).     */
+/*****************************************************************************/
+
+base class LinkerHandle extends SKStore.File {
+  children =
+  | ElfHandle(linker: ElfLinker)
+  | WasmHandle(linker: WasmLinker)
+  | MachOHandle(linker: MachOLinker)
+
+  static fun castFile(f: SKStore.File): LinkerHandle {
+    f match {
+    | x @ LinkerHandle _ -> x
+    | _ -> invariant_violation("Expected Filin.LinkerHandle")
+    }
+  }
+
+  fun formatName(): String {
+    this match {
+    | ElfHandle _ -> "elf64"
+    | WasmHandle _ -> "wasm32"
+    | MachOHandle _ -> "macho"
+    }
+  }
+
+  fun status(ctx: readonly SKStore.Context): FilinGraphStatus {
+    mctx = ctx.mclone();
+    this match {
+    | ElfHandle(l) -> l.status(mctx)
+    | WasmHandle(l) -> l.status(mctx)
+    | MachOHandle(l) -> l.status(mctx)
+    }
+  }
+
+  fun flushPostCommit(
+    snap: readonly SKStore.Context,
+    outPath: String,
+    tick: SKStore.Tick,
+    forceFullFlush: Bool,
+  ): (Bool, mutable SKStore.TxContext ~> void) {
+    base = if (forceFullFlush) {
+      tmp = snap.mclone();
+      this.clearDiskSync(tmp);
+      tmp.clone()
+    } else {
+      snap
+    };
+    this match {
+    | ElfHandle(l) -> l.flushPostCommit(base, outPath, tick)
+    | WasmHandle(l) -> l.flushPostCommit(base, outPath, tick)
+    | MachOHandle(l) -> l.flushPostCommit(base, outPath, tick)
+    }
+  }
+
+  fun clearDiskSync(ctx: mutable SKStore.Context): void {
+    this match {
+    | ElfHandle(l) -> l.clearDiskSync(ctx)
+    | WasmHandle(l) -> l.clearDiskSync(ctx)
+    | MachOHandle(l) -> l.clearDiskSync(ctx)
+    }
+  }
+}
+
+// Wire the target-appropriate Filin reactive linker directly inside a caller's
+// `GraphContext` (`buildFromDirs`), avoiding any duplicate `GraphScope` or
+// format-specific linker dispatch in embedders.
+fun buildEmbeddedLinker(
+  g: mutable SKStore.GraphContext,
+  fmt: TargetFormat,
+  extSpec: SKStore.EHandle<SKStore.IID, ResolvedExternalLinkSpec>,
+  objBytes: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+  arBytes: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+  configDirName: SKStore.DirName,
+  resolveOrderAndOpt: (
+    mutable SKStore.ReadContext,
+    ResolvedExternalLinkSpec,
+  ) ~> ?(Array<String>, Int),
+): LinkerHandle {
+  fmt match {
+  | FormatElf() ->
+    elfCfgDir = g.map(
+      extSpec,
+      SKStore.SID::keyType,
+      ElfLinkConfig::type,
+      configDirName,
+      (r, writer, _key, values) ~> {
+        spec = values.first;
+        if (!(spec.status is FilinGraphOk _)) return void;
+        spec.elfConfig.each(baseCfg -> {
+          resolveOrderAndOpt(r, spec).each(pair -> {
+            (order, _optLevel) = pair;
+            writer.set(
+              SKStore.SID("config"),
+              baseCfg with {
+                inputOrder => order,
+                slotSlack => if (!baseCfg.pie && !baseCfg.shared) {
+                  0
+                } else {
+                  baseCfg.slotSlack
+                },
+                objSlack => if (!baseCfg.pie && !baseCfg.shared) {
+                  0
+                } else {
+                  baseCfg.objSlack
+                },
+                useSlotAlloc => !baseCfg.pie && !baseCfg.shared,
+              },
+            )
+          })
+        })
+      },
+    ){};
+    ElfHandle(ElfLinker::buildFromDirs(g, objBytes, arBytes, elfCfgDir))
+  | FormatWasm() ->
+    wasmCfgDir = g.map(
+      extSpec,
+      SKStore.SID::keyType,
+      LinkConfig::type,
+      configDirName,
+      (r, writer, _key, values) ~> {
+        spec = values.first;
+        if (!(spec.status is FilinGraphOk _)) return void;
+        spec.wasmConfig.each(baseCfg -> {
+          resolveOrderAndOpt(r, spec).each(pair -> {
+            (order, _optLevel) = pair;
+            writer.set(
+              SKStore.SID("config"),
+              baseCfg with {inputOrder => order},
+            )
+          })
+        })
+      },
+    ){};
+    WasmHandle(WasmLinker::buildFromDirs(g, objBytes, arBytes, wasmCfgDir))
+  | FormatMachO() ->
+    machOCfgDir = g.map(
+      extSpec,
+      SKStore.SID::keyType,
+      MachOLinkConfig::type,
+      configDirName,
+      (r, writer, _key, values) ~> {
+        spec = values.first;
+        if (!(spec.status is FilinGraphOk _)) return void;
+        spec.machOConfig.each(baseCfg -> {
+          resolveOrderAndOpt(r, spec).each(pair -> {
+            (order, optLevel) = pair;
+            writer.set(
+              SKStore.SID("config"),
+              baseCfg with {
+                inputOrder => order,
+                slotSlack => if (optLevel > 0) 0 else baseCfg.slotSlack,
+              },
+            )
+          })
+        })
+      },
+    ){};
+    MachOHandle(MachOLinker::buildFromDirs(g, objBytes, arBytes, machOCfgDir))
   }
 }
 

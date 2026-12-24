@@ -401,6 +401,13 @@ fun testSkapiUnifiedCliEmbeddedHttpAndOpenApi(): void {
 
 @test
 untracked fun testSkapiBuilderValidationAndServiceLevelPersistentCli(): void {
+  if (
+    GraphServiceTests.ensureFreshPersistentSubprocess(
+      "testSkapiBuilderValidationAndServiceLevelPersistentCli",
+    )
+  ) {
+    return void
+  };
   // 1. Builder rejects mismatched defaultValue type, reserved param names,
   //    duplicate param names, and invalid identifiers.
   expectBuildFails = (setup: mutable Skapi.ServiceBuilder<Int> -> void) -> {
@@ -4126,7 +4133,7 @@ fun testSkapiJobIdCollisionGuard(): void {
 }
 
 private class SinkTestHandles(
-  fs: Cli.FsBytesHandle,
+  fs: Cli.FsHandle,
   inputPath: SKStore.EHandle<SKStore.UnitID, SKStore.StringFile>,
   derived: SKStore.EHandle<SKStore.UnitID, SKStore.IntFile>,
   derivedFeed: SKStore.FeedHandle<SKStore.UnitID, SKStore.IntFile>,
@@ -4152,10 +4159,9 @@ fun testSkapiPostCommitFeedSinkRecoveryAndServiceRun(): void {
       "1.0.0",
       "test post-commit feed sink and durable cursor recovery",
       g ~> {
-        fs = Cli.FsBytesHandle::create(
-          g,
-          SKStore.DirName::create("/sink_test/fs/"),
-        );
+        fsDir = SKStore.DirName::create("/sink_test/fs/");
+        fs = Cli.FsHandle::create(g, fsDir);
+        fsBytes = fs.mapBytes(g, fsDir);
         inputPath = g.input(
           SKStore.UnitID::keyType,
           SKStore.StringFile::type,
@@ -4172,9 +4178,12 @@ fun testSkapiPostCommitFeedSinkRecoveryAndServiceRun(): void {
           SKStore.IntFile::type,
           SKStore.DirName::create("/sink_test/derived/"),
           (r, w, k, vals) ~> {
-            fs.read(r, vals.first.value).each(bytes ->
-              w.set(k, SKStore.IntFile(bytes.size()))
-            )
+            r
+              .maybeGet(
+                fsBytes,
+                SKStore.SID(Cli.FsHandle::normalizePath(vals.first.value)),
+              )
+              .each(entry -> w.set(k, SKStore.IntFile(entry.value.size())))
           },
         );
         derivedFeed = g.feed(derived);
@@ -4207,6 +4216,7 @@ fun testSkapiPostCommitFeedSinkRecoveryAndServiceRun(): void {
     rt = svc.open{durability => SKStore.InMemory()};
     try {
       rt.transaction((tx, h) ~> {
+        _ = h.fs.syncPath(tx, inFile);
         tx.set(
           h.inputPath,
           SKStore.UnitID::singleton,
@@ -4257,6 +4267,7 @@ fun testSkapiPostCommitFeedSinkRecoveryAndServiceRun(): void {
     // 2. One-shot `service.run` executes source + update + commit + post-commit sink.
     FileSystem.writeTextFile(inFile, "123456789");
     svc.run{durability => SKStore.InMemory()}((tx, h) ~> {
+      _ = h.fs.syncPath(tx, inFile);
       tx.set(
         h.inputPath,
         SKStore.UnitID::singleton,
@@ -4279,10 +4290,9 @@ private fun makeHotReloadService(
     "1.0.0",
     "test persistent reopen and hot-reload reconcile",
     g ~> {
-      fs = Cli.FsBytesHandle::create(
-        g,
-        SKStore.DirName::create("/hotreload_test/fs/"),
-      );
+      fsDir = SKStore.DirName::create("/hotreload_test/fs/");
+      fs = Cli.FsHandle::create(g, fsDir);
+      fsBytes = fs.mapBytes(g, fsDir);
       inputPath = g.input(
         SKStore.UnitID::keyType,
         SKStore.StringFile::type,
@@ -4299,9 +4309,14 @@ private fun makeHotReloadService(
         SKStore.IntFile::type,
         SKStore.DirName::create("/hotreload_test/derived/"),
         (r, w, k, vals) ~> {
-          fs.read(r, vals.first.value).each(bytes ->
-            w.set(k, SKStore.IntFile(bytes.size() * multiplier))
-          )
+          r
+            .maybeGet(
+              fsBytes,
+              SKStore.SID(Cli.FsHandle::normalizePath(vals.first.value)),
+            )
+            .each(entry ->
+              w.set(k, SKStore.IntFile(entry.value.size() * multiplier))
+            )
         },
       );
       derivedFeed = g.feed(derived);
@@ -4324,6 +4339,13 @@ private fun makeHotReloadService(
 
 @test
 fun testSkapiHotReloadPersistentReopenAndReconcilePreservesSourcesAndSinks(): void {
+  if (
+    GraphServiceTests.ensureFreshPersistentSubprocess(
+      "testSkapiHotReloadPersistentReopenAndReconcilePreservesSourcesAndSinks",
+    )
+  ) {
+    return void
+  };
   tmpDir = `/tmp/sk-skapi-hotreload-${Time.time_ns()}`;
   _ = System.subprocess(Array["mkdir", "-p", tmpDir]);
   dbPath = `/tmp/skapi-test-heap-${Posix.getpid()}/nested/sub/state.db`;
@@ -4338,6 +4360,7 @@ fun testSkapiHotReloadPersistentReopenAndReconcilePreservesSourcesAndSinks(): vo
     // Run 1: cold open populates persistent state.db and flushes via post-commit sink.
     FileSystem.writeTextFile(inFile, "abcd");
     svcV1.run{durability, slot}((tx, h) ~> {
+      _ = h.fs.syncPath(tx, inFile);
       tx.set(h.inputPath, SKStore.UnitID::singleton, SKStore.StringFile(inFile))
     });
     T.expectEq(FileSystem.readTextFile(outFile), "4");
