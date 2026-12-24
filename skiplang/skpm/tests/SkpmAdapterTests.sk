@@ -1,0 +1,215 @@
+module alias T = SKTest;
+
+module SkpmAdapterTests;
+
+@test
+untracked fun testLspAdapterCapabilitiesAndGracefulFallback(): void {
+  // Without an active LSP, `LspLanguageAdapter` reports `symbolExtraction=false`
+  // and `reactiveFileDepKeys` degrades cleanly to file-level `F\t`.
+  disabled = Skpm.LspLanguageAdapter(Skpm.EcoCustom("zig"), None());
+  T.expectFalse(disabled.capabilities().symbolExtraction);
+  T.expectFalse(disabled.capabilities().lspBacked);
+  keys = disabled.reactiveFileDepKeys(
+    "/tmp/foo.zig",
+    "pub fn main() void {}\n",
+  );
+  T.expectEq(keys, Array["F\t/tmp/foo.zig"]);
+
+  reg = Skpm.AdapterRegistry::create();
+  reg.register(disabled);
+  T.expectEq(reg.registeredEcosystems(), Array["zig"]);
+  T.expectEq(reg.get(Skpm.EcoCustom("zig")).fromSuccess().name(), "zig")
+}
+
+@test
+untracked fun testLiveJsonRpcStdioLspClientDocumentSymbols(): void {
+  tmpDir = `/tmp/sk-skpm-lsp-${Ksuid::create()}`;
+  _ = system(`mkdir -p "${tmpDir}"`);
+  try {
+    // Minimal real JSON-RPC 2.0 stdio LSP server (using Node v22 already on box)
+    // implementing `initialize`, `textDocument/didOpen`, `textDocument/documentSymbol`,
+    // `shutdown`, and `exit`.
+    lspScript = Path.join(tmpDir, "mock_lsp.mjs");
+    FileSystem.writeTextFile(
+      lspScript,
+      `let buf = Buffer.alloc(0);
+function send(obj) {
+  const body = Buffer.from(JSON.stringify(obj), "utf8");
+  const hdr = Buffer.from("Content-Length: " + body.length + "\\r\\n\\r\\n", "utf8");
+  process.stdout.write(Buffer.concat([hdr, body]));
+}
+process.stdin.on("data", (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (true) {
+    const sep = buf.indexOf("\\r\\n\\r\\n");
+    if (sep < 0) break;
+    const hdr = buf.slice(0, sep).toString("utf8");
+    const m = /Content-Length:\\s*(\\d+)/i.exec(hdr);
+    if (!m) break;
+    const len = parseInt(m[1], 10);
+    if (buf.length < sep + 4 + len) break;
+    const msg = JSON.parse(buf.slice(sep + 4, sep + 4 + len).toString("utf8"));
+    buf = buf.slice(sep + 4 + len);
+    if (msg.method === "initialize") {
+      // Send a server-initiated request with the SAME id=1 before responding to initialize.
+      send({ jsonrpc: "2.0", id: 1, method: "workspace/configuration", params: { items: [] } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: { documentSymbolProvider: true } } });
+    } else if (msg.method === "textDocument/documentSymbol") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: [
+          { name: "alpha", kind: 12, range: { start: { line: 0, character: 0 }, end: { line: 3, character: 0 } } },
+          { name: "beta", kind: 12, range: { start: { line: 4, character: 0 }, end: { line: 6, character: 1 } } }
+        ]
+      });
+    } else if (msg.method === "shutdown") {
+      if (Object.prototype.hasOwnProperty.call(msg, "params")) {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "unexpected params" } });
+      } else {
+        send({ jsonrpc: "2.0", id: msg.id, result: null });
+      }
+    } else if (msg.method === "exit") {
+      process.exit(0);
+    }
+  }
+});
+`,
+    );
+
+    srcV1 = `fn alpha() {
+  return 1;
+}
+
+fn beta() {
+  return 2;
+}
+`;
+    srcV2 = `fn alpha() {
+  return 999;
+}
+
+fn beta() {
+  return 2;
+}
+`;
+
+    adapter = Skpm.LspLanguageAdapter(
+      Skpm.EcoCargo(),
+      Some(
+        Skpm.LspServerConfig{
+          command => Array["node", lspScript],
+          languageId => "rust",
+          rootUri => `file://${tmpDir}`,
+          enabled => true,
+        },
+      ),
+    );
+    T.expectTrue(adapter.capabilities().lspBacked);
+    T.expectTrue(adapter.capabilities().symbolExtraction);
+
+    srcPath = Path.join(tmpDir, "lib.rs");
+    syms1 = adapter.extractSymbols(srcPath, srcV1).fromSuccess();
+    T.expectEq(syms1.size(), 2);
+    T.expectEq(syms1[0].name, "alpha");
+    T.expectEq(syms1[1].name, "beta");
+
+    // Editing ONLY `alpha` changes `alpha`'s digest while `beta`'s digest is 100% unchanged!
+    syms2 = adapter.extractSymbols(srcPath, srcV2).fromSuccess();
+    T.expectTrue(syms2[0].digest != syms1[0].digest);
+    T.expectEq(syms2[1].digest, syms1[1].digest);
+
+    // `reactiveFileDepKeys` emits `MOD\t<file>` + `FN\t<file>\t<sym>` keys.
+    depKeys = adapter.reactiveFileDepKeys(srcPath, srcV1);
+    T.expectEq(
+      depKeys,
+      Array[`FN\t${srcPath}\talpha`, `FN\t${srcPath}\tbeta`, `MOD\t${srcPath}`],
+    );
+    // Exclusive end `{line: 3, character: 0}` resolves to inclusive endLine 2.
+    T.expectEq(syms1[0].endLine, 2)
+  } finally {
+    _ = system(`rm -rf "${tmpDir}"`)
+  }
+}
+
+@test
+untracked fun testLspUriEncodingAndSymbolQualification(): void {
+  T.expectEq(
+    Skpm.pathToFileUri("/tmp/my dir/a#b?c%20.rs"),
+    "file:///tmp/my%20dir/a%23b%3Fc%2520.rs",
+  );
+  // Missing binary returns Failure cleanly without falling through in child.
+  missing = Skpm.LspClient::spawn(Array["/nonexistent/skpm-lsp-bin"]);
+  T.expectTrue(missing.isFailure());
+
+  // Nested symbols preserve container qualification; duplicate names disambiguate.
+  src = "struct A {\n  fn run() {}\n}\nstruct B {\n  fn run() {}\n}\n";
+  docSyms = JSON.Array[
+    JSON.Object[
+      "name" => JSON.String("A"),
+      "kind" => JSON.IntNumber(23),
+      "range" => JSON.Object[
+        "start" => JSON.Object[
+          "line" => JSON.IntNumber(0),
+          "character" => JSON.IntNumber(0),
+        ],
+        "end" => JSON.Object[
+          "line" => JSON.IntNumber(3),
+          "character" => JSON.IntNumber(0),
+        ],
+      ],
+      "children" => JSON.Array[
+        JSON.Object[
+          "name" => JSON.String("run"),
+          "kind" => JSON.IntNumber(6),
+          "range" => JSON.Object[
+            "start" => JSON.Object[
+              "line" => JSON.IntNumber(1),
+              "character" => JSON.IntNumber(2),
+            ],
+            "end" => JSON.Object[
+              "line" => JSON.IntNumber(1),
+              "character" => JSON.IntNumber(13),
+            ],
+          ],
+        ],
+      ],
+    ],
+    JSON.Object[
+      "name" => JSON.String("B"),
+      "kind" => JSON.IntNumber(23),
+      "range" => JSON.Object[
+        "start" => JSON.Object[
+          "line" => JSON.IntNumber(3),
+          "character" => JSON.IntNumber(0),
+        ],
+        "end" => JSON.Object[
+          "line" => JSON.IntNumber(6),
+          "character" => JSON.IntNumber(0),
+        ],
+      ],
+      "children" => JSON.Array[
+        JSON.Object[
+          "name" => JSON.String("run"),
+          "kind" => JSON.IntNumber(6),
+          "range" => JSON.Object[
+            "start" => JSON.Object[
+              "line" => JSON.IntNumber(4),
+              "character" => JSON.IntNumber(2),
+            ],
+            "end" => JSON.Object[
+              "line" => JSON.IntNumber(4),
+              "character" => JSON.IntNumber(13),
+            ],
+          ],
+        ],
+      ],
+    ],
+  ];
+  parsed = Skpm.parseLspDocumentSymbols(docSyms, src);
+  names = parsed.map(s -> s.name);
+  T.expectTrue(names.contains("A::run"));
+  T.expectTrue(names.contains("B::run"))
+}
+
+module end;

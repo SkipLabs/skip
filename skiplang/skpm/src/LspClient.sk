@@ -1,0 +1,553 @@
+// Pure Skip JSON-RPC 2.0 over stdio LSP client (`LspClient`) and generic
+// `LspLanguageAdapter` so ANY language with a Language Server (`rust-analyzer`,
+// `clangd`, `gopls`, `pyright`, `typescript-language-server`, `zls`, `ocamllsp`,
+// `jdtls`, `skip-lsp`) gets symbol-level (`FN\t`) reactive invalidation
+// without writing a custom parser per language.
+
+module Skpm;
+
+class LspServerConfig{
+  command: Array<String>,
+  languageId: String,
+  rootUri: String,
+  enabled: Bool = true,
+  readTimeoutMs: Int = 5000,
+}
+
+// Encode a JSON-RPC 2.0 payload with standard LSP `Content-Length` framing.
+fun encodeLspFrame(payload: String): String {
+  len = payload.bytes().size();
+  `Content-Length: ${len}\r\n\r\n${payload}`
+}
+
+// Convert a filesystem path (absolute or relative) to a percent-encoded
+// RFC 8089 `file://` URI, preserving `/` separators and unreserved bytes.
+fun pathToFileUri(path: String): String {
+  if (path.startsWith("file://")) return path;
+  abs = if (path.startsWith("/")) {
+    path
+  } else {
+    Path.join(getcwd(), path)
+  };
+  resolved = FileSystem.realpath(abs).default(abs);
+  hex = "0123456789ABCDEF".chars();
+  out = mutable Vector<Char>[];
+  for (b in resolved.bytes()) {
+    v = b.toInt();
+    isUnreserved =
+      (v >= 65 && v <= 90) ||
+      (v >= 97 && v <= 122) ||
+      (v >= 48 && v <= 57) ||
+      v == 45 || // '-'
+      v == 46 || // '.'
+      v == 95 || // '_'
+      v == 126 || // '~'
+      v == 47; // '/'
+    if (isUnreserved) {
+      out.push(Char::fromCode(v))
+    } else {
+      out.push('%');
+      out.push(hex[v.shr(4).and(15)]);
+      out.push(hex[v.and(15)])
+    }
+  };
+  `file://${String::fromChars(out.toArray())}`
+}
+
+private untracked fun waitFdReadable(
+  fd: Int,
+  deadlineMs: Int,
+): Result<void, String> {
+  rem = deadlineMs - Time.time_ms();
+  if (rem <= 0) return Failure("LSP read timed out");
+  pfd = Posix.Pollfd::create(fd);
+  pfds = Array::mfill(1, pfd);
+  n = Posix.poll(pfds, rem);
+  if (n < 0) return Failure("LSP poll failed");
+  if (n == 0) return Failure("LSP read timed out");
+  Success(void)
+}
+
+private fun decodeUtf8Result(bytes: Array<UInt8>): Result<String, String> {
+  try {
+    Success(String::fromUtf8(bytes))
+  } catch {
+  | exn -> Failure(`invalid UTF-8 from LSP server: ${exn.getMessage()}`)
+  }
+}
+
+// Read one framed LSP JSON-RPC 2.0 message from `reader` (skipping headers
+// until `\r\n\r\n`, then reading exactly `Content-Length` bytes) with a
+// bounded deadline and fixed 64 KiB scratch buffer.
+private untracked fun readLspFrame(
+  reader: mutable IO.File,
+  deadlineMs: Int,
+  maxBytes: Int = 16777216,
+): Result<String, String> {
+  // Read header bytes until `\r\n\r\n`.
+  hdrBytes = mutable Vector<UInt8>[];
+  one = Array::mfill(1, UInt8::truncate(0));
+  loop {
+    waitFdReadable(reader.fileno, deadlineMs)?;
+    reader.read(one.mbytes()) match {
+    | Failure(err) -> return Failure(`LSP read header failed: ${err}`)
+    | Success(0) -> return Failure("LSP server closed stdout (EOF)")
+    | Success _ ->
+      hdrBytes.push(one[0]);
+      n = hdrBytes.size();
+      if (n > 65536) return Failure("LSP header exceeds 64 KiB");
+      if (
+        n >= 4 &&
+        hdrBytes[n - 4].toInt() == 13 &&
+        hdrBytes[n - 3].toInt() == 10 &&
+        hdrBytes[n - 2].toInt() == 13 &&
+        hdrBytes[n - 1].toInt() == 10
+      ) {
+        break void
+      }
+    }
+  };
+
+  hdrText = decodeUtf8Result(hdrBytes.toArray())?;
+  contentLen = -1;
+  for (rawLine in hdrText.split("\r\n")) {
+    line = rawLine.trim();
+    if (line.lowercase().startsWith("content-length:")) {
+      valStr = line
+        .stripPrefix(line.getIter().take(15).collect(Array).join(""))
+        .trim();
+      valStr.toIntOption() match {
+      | Some(v) if (v >= 0 && v <= maxBytes) -> !contentLen = v
+      | _ -> return Failure(`invalid LSP Content-Length '${valStr}'`)
+      }
+    }
+  };
+  if (contentLen < 0) {
+    return Failure(`missing Content-Length in LSP header: '${hdrText}'`)
+  };
+
+  body = Array::mfill(contentLen, UInt8::truncate(0));
+  chunkCap = 65536;
+  scratch = if (contentLen >= chunkCap) {
+    Some(Array::mfill(chunkCap, UInt8::truncate(0)))
+  } else {
+    None()
+  };
+  got = 0;
+  while (got < contentLen) {
+    waitFdReadable(reader.fileno, deadlineMs)?;
+    rem = contentLen - got;
+    buf = scratch match {
+    | Some(s) if (rem >= chunkCap) -> s
+    | _ -> Array::mfill(rem, UInt8::truncate(0))
+    };
+    reader.read(buf.mbytes()) match {
+    | Failure(err) -> return Failure(`LSP read body failed: ${err}`)
+    | Success(0) -> return Failure("LSP server EOF mid-frame")
+    | Success(k) ->
+      for (i in Range(0, k)) {
+        body![got + i] = buf[i]
+      };
+      !got = got + k
+    }
+  };
+  decodeUtf8Result(body.chill())
+}
+
+// Parse LSP `textDocument/documentSymbol` result (supports both hierarchical
+// `DocumentSymbol[]` and flat `SymbolInformation[]`). Preserves container
+// qualification (`A::run`) and disambiguates overloaded names with `@<line>`.
+fun parseLspDocumentSymbols(
+  resultVal: JSON.Value,
+  fileContent: String,
+): Array<SymbolSpan> {
+  raw = mutable Vector<SymbolSpan>[];
+  resultVal match {
+  | JSON.Array(arr) ->
+    for (item in arr) {
+      collectDocumentSymbol(item, fileContent, "", raw)
+    }
+  | _ -> void
+  };
+  counts = mutable Map<String, Int>[];
+  for (sp in raw) {
+    counts.set(sp.name, counts.maybeGet(sp.name).default(0) + 1)
+  };
+  deduped = raw.map(sp -> {
+    if (counts[sp.name] > 1) {
+      SymbolSpan{
+        name => `${sp.name}@${sp.startLine}`,
+        kind => sp.kind,
+        startLine => sp.startLine,
+        endLine => sp.endLine,
+        digest => sp.digest,
+      }
+    } else {
+      sp
+    }
+  });
+  deduped.toArray().sorted()
+}
+
+private fun extractRangeLines(rangeObj: Map<String, JSON.Value>): (Int, Int) {
+  startLine = rangeObj.maybeGet("start") match {
+  | Some(JSON.Object(s)) ->
+    s.maybeGet("line") match {
+    | Some(JSON.IntNumber(n)) -> n
+    | _ -> 0
+    }
+  | _ -> 0
+  };
+  (rawEndLine, endChar) = rangeObj.maybeGet("end") match {
+  | Some(JSON.Object(e)) ->
+    el = e.maybeGet("line") match {
+    | Some(JSON.IntNumber(n)) -> n
+    | _ -> startLine
+    };
+    ec = e.maybeGet("character") match {
+    | Some(JSON.IntNumber(n)) -> n
+    | _ -> -1
+    };
+    (el, ec)
+  | _ -> (startLine, -1)
+  };
+  // LSP ranges have an exclusive end position: `{line: L, character: 0}` ends
+  // at the newline of line `L - 1`, not on line `L`.
+  endLine = if (endChar == 0 && rawEndLine > startLine) {
+    rawEndLine - 1
+  } else {
+    rawEndLine
+  };
+  (startLine, endLine)
+}
+
+private fun collectDocumentSymbol(
+  item: JSON.Value,
+  fileContent: String,
+  containerPrefix: String,
+  out: mutable Vector<SymbolSpan>,
+): void {
+  obj = item match {
+  | JSON.Object(m) -> m
+  | _ -> return void
+  };
+  baseName = obj.maybeGet("name") match {
+  | Some(JSON.String(s)) if (!s.isEmpty()) -> s
+  | _ -> return void
+  };
+  effectivePrefix = if (!containerPrefix.isEmpty()) {
+    containerPrefix
+  } else {
+    obj.maybeGet("containerName") match {
+    | Some(JSON.String(c)) if (!c.isEmpty()) -> c
+    | _ -> ""
+    }
+  };
+  qualifiedName = if (effectivePrefix.isEmpty()) {
+    baseName
+  } else {
+    `${effectivePrefix}::${baseName}`
+  };
+  kind = obj.maybeGet("kind") match {
+  | Some(JSON.IntNumber(k)) -> k
+  | _ ->
+    12 // Function
+  };
+  // Hierarchical DocumentSymbol has `range`, flat SymbolInformation has `location.range`.
+  rangeOpt = obj.maybeGet("range") match {
+  | Some(JSON.Object(r)) -> Some(r)
+  | _ ->
+    obj.maybeGet("location") match {
+    | Some(JSON.Object(loc)) ->
+      loc.maybeGet("range") match {
+      | Some(JSON.Object(r)) -> Some(r)
+      | _ -> None()
+      }
+    | _ -> None()
+    }
+  };
+  rangeOpt match {
+  | Some(r) ->
+    (sLine, eLine) = extractRangeLines(r);
+    out.push(
+      SymbolSpan{
+        name => qualifiedName,
+        kind,
+        startLine => sLine,
+        endLine => eLine,
+        digest => hashLineSpan(fileContent, sLine, eLine),
+      },
+    )
+  | None() -> void
+  };
+  obj.maybeGet("children") match {
+  | Some(JSON.Array(kids)) ->
+    for (kid in kids) {
+      collectDocumentSymbol(kid, fileContent, qualifiedName, out)
+    }
+  | _ -> void
+  }
+}
+
+// Live JSON-RPC 2.0 over stdio client for any LSP server.
+mutable class LspClient private (
+  private proc: mutable Posix.Popen,
+  private writer: mutable IO.File,
+  private reader: mutable IO.File,
+  private readTimeoutMs: Int = 5000,
+  private mutable nextId: Int = 1,
+  private mutable closed: Bool = false,
+  private mutable dead: Bool = false,
+) {
+  static untracked fun spawn(
+    command: Array<String>,
+    readTimeoutMs: Int = 5000,
+  ): Result<mutable LspClient, String> {
+    if (command.isEmpty()) {
+      return Failure("LSP server command is empty")
+    };
+    proc = Posix.Popen::create{
+      args => command,
+      stdin => true,
+      stdout => true,
+    } match {
+    | Success(p) -> p
+    | Failure(err) -> return Failure(`spawn failed for LSP server: ${err}`)
+    };
+    writer = proc.stdin match {
+    | Some(w) -> w
+    | None() ->
+      proc.kill(Posix.SIGKILL());
+      _ = proc.wait();
+      return Failure("LSP server stdin pipe unavailable")
+    };
+    reader = proc.stdout match {
+    | Some(r) -> r
+    | None() ->
+      proc.kill(Posix.SIGKILL());
+      _ = proc.wait();
+      return Failure("LSP server stdout pipe unavailable")
+    };
+    Success(mutable LspClient(proc, writer, reader, readTimeoutMs))
+  }
+
+  private untracked mutable fun sendJson(
+    msg: JSON.Object,
+  ): Result<void, String> {
+    if (this.dead) return Failure("LSP connection is dead");
+    frame = encodeLspFrame(msg.encode());
+    this.writer.write_all(frame.bytes()) match {
+    | Success _ -> Success(void)
+    | Failure(err) ->
+      this.!dead = true;
+      Failure(`LSP write failed: ${err}`)
+    }
+  }
+
+  untracked mutable fun notify(
+    method: String,
+    params: ?JSON.Value = None(),
+  ): Result<void, String> {
+    fields = mutable Map<String, JSON.Value>[
+      "jsonrpc" => JSON.String("2.0"),
+      "method" => JSON.String(method),
+    ];
+    params.each(p -> fields.set("params", p));
+    this.sendJson(JSON.Object(fields.chill()))
+  }
+
+  untracked mutable fun request(
+    method: String,
+    params: ?JSON.Value = None(),
+    timeoutMs: ?Int = None(),
+  ): Result<JSON.Value, String> {
+    id = this.nextId;
+    this.!nextId = id + 1;
+    fields = mutable Map<String, JSON.Value>[
+      "jsonrpc" => JSON.String("2.0"),
+      "id" => JSON.IntNumber(id),
+      "method" => JSON.String(method),
+    ];
+    params.each(p -> fields.set("params", p));
+    this.sendJson(JSON.Object(fields.chill()))?;
+
+    deadlineMs = Time.time_ms() + timeoutMs.default(this.readTimeoutMs);
+    // Read frames until we receive the matching response `id`, replying to
+    // server-initiated requests and skipping notifications.
+    loop {
+      raw = readLspFrame(this.reader, deadlineMs) match {
+      | Success(s) -> s
+      | Failure(err) ->
+        this.!dead = true;
+        return Failure(err)
+      };
+      parsed = try {
+        JSON.decode(raw)
+      } catch {
+      | exn ->
+        this.!dead = true;
+        return Failure(`invalid JSON from LSP server: ${exn.getMessage()}`)
+      };
+      obj = parsed match {
+      | JSON.Object(m) -> m
+      | _ -> continue
+      };
+      if (obj.containsKey("method")) {
+        // Server-initiated request (`method` + `id`): reply with MethodNotFound
+        // so the server never stalls waiting for a client response.
+        obj.maybeGet("id").each(reqId -> {
+          _ = this.sendJson(
+            JSON.Object[
+              "jsonrpc" => JSON.String("2.0"),
+              "id" => reqId,
+              "error" => JSON.Object[
+                "code" => JSON.IntNumber(-32601),
+                "message" => JSON.String(
+                  "Method not supported by skpm LspClient",
+                ),
+              ],
+            ],
+          )
+        });
+        continue
+      };
+      respId = obj.maybeGet("id") match {
+      | Some(JSON.IntNumber(n)) -> n
+      | _ -> continue
+      };
+      if (respId != id) continue;
+      obj.maybeGet("error") match {
+      | Some(errVal) ->
+        return Failure(`LSP error for ${method}: ${errVal.encode()}`)
+      | None() -> return Success(obj.maybeGet("result").default(JSON.Null()))
+      }
+    }
+  }
+
+  untracked mutable fun initialize(
+    rootUri: String,
+  ): Result<JSON.Value, String> {
+    res = this.request(
+      "initialize",
+      Some(
+        JSON.Object[
+          "processId" => JSON.Null(),
+          "rootUri" => JSON.String(rootUri),
+          "capabilities" => JSON.Object[],
+        ],
+      ),
+    )?;
+    this.notify("initialized", Some(JSON.Object[]))?;
+    Success(res)
+  }
+
+  untracked mutable fun didOpen(
+    uri: String,
+    languageId: String,
+    text: String,
+  ): Result<void, String> {
+    this.notify(
+      "textDocument/didOpen",
+      Some(
+        JSON.Object[
+          "textDocument" => JSON.Object[
+            "uri" => JSON.String(uri),
+            "languageId" => JSON.String(languageId),
+            "version" => JSON.IntNumber(1),
+            "text" => JSON.String(text),
+          ],
+        ],
+      ),
+    )
+  }
+
+  untracked mutable fun documentSymbols(
+    uri: String,
+    fileContent: String,
+  ): Result<Array<SymbolSpan>, String> {
+    res = this.request(
+      "textDocument/documentSymbol",
+      Some(
+        JSON.Object["textDocument" => JSON.Object["uri" => JSON.String(uri)]],
+      ),
+    )?;
+    Success(parseLspDocumentSymbols(res, fileContent))
+  }
+
+  private untracked mutable fun pollExit(maxWaitMs: Int): Bool {
+    deadline = Time.time_ms() + maxWaitMs;
+    loop {
+      if (this.proc.poll().isSome()) return true;
+      if (Time.time_ms() >= deadline) return false;
+      Time.sleep_ms(10)
+    }
+  }
+
+  untracked mutable fun close(): void {
+    if (!this.closed) {
+      this.!closed = true;
+      if (!this.dead) {
+        _ = this.request("shutdown", None(), Some(500));
+        _ = this.notify("exit", None())
+      };
+      this.writer.close();
+      this.reader.close();
+      if (!this.pollExit(200)) {
+        this.proc.kill(Posix.SIGTERM());
+        if (!this.pollExit(200)) {
+          this.proc.kill(Posix.SIGKILL());
+          _ = this.proc.wait()
+        }
+      }
+    }
+  }
+}
+
+// Generic LSP-backed `LanguageAdapter`: wraps any ecosystem with an optional
+// `LspServerConfig`. When `lspConfig.enabled == true`, `symbolExtraction` and
+// `lspBacked` are active; when disabled, `reactiveFileDepKeys` degrades
+// cleanly to file-level `F\t<file>` without failing.
+class LspLanguageAdapter(
+  private eco: Ecosystem,
+  private lspConfig: ?LspServerConfig = None(),
+) extends LanguageAdapter {
+  fun ecosystem(): Ecosystem {
+    this.eco
+  }
+
+  fun capabilities(): AdapterCapabilities {
+    lspActive = this.lspConfig match {
+    | Some(cfg) -> cfg.enabled && !cfg.command.isEmpty()
+    | None() -> false
+    };
+    AdapterCapabilities{
+      manifestParse => false,
+      layoutProject => false,
+      symbolExtraction => lspActive,
+      dependencyTracing => lspActive,
+      testExecution => false,
+      lspBacked => lspActive,
+    }
+  }
+
+  untracked fun extractSymbols(
+    filePath: String,
+    content: String,
+  ): Result<Array<SymbolSpan>, String> {
+    cfg = this.lspConfig match {
+    | Some(c) if (c.enabled && !c.command.isEmpty()) -> c
+    | _ -> return Failure(`LSP not enabled for ecosystem '${this.eco}'`)
+    };
+    client = LspClient::spawn(cfg.command, cfg.readTimeoutMs)?;
+    try {
+      _ = client.initialize(pathToFileUri(cfg.rootUri))?;
+      uri = pathToFileUri(filePath);
+      client.didOpen(uri, cfg.languageId, content)?;
+      client.documentSymbols(uri, content)
+    } finally {
+      client.close()
+    }
+  }
+}
+
+module end;
