@@ -746,7 +746,7 @@ private fun relocateWasmObjectPure(
 // Depends ONLY on `objSummaries`, `archiveSummaries`, `archiveSymIndex`, and
 // `config` — never on raw object code/data bytes!
 private fun computeWasmLayoutPure(
-  context: mutable SKStore.Context,
+  rc: mutable SKStore.ReadContext,
   config: LinkConfig,
   objSummaries: SKStore.EHandle<SKStore.SID, WasmObjSummaryFile>,
   archiveSummaries: SKStore.EHandle<SKStore.SID, WasmObjSummaryFile>,
@@ -803,7 +803,7 @@ private fun computeWasmLayoutPure(
 
   directIds = mutable Vector<String>[];
   directMap = mutable UnorderedMap<String, WasmObjSummaryFile>[];
-  for ((key, valsIter) in objSummaries.items(context)) {
+  for ((key, valsIter) in rc.items(objSummaries)) {
     vals = valsIter.collect(Array);
     if (!vals.isEmpty()) {
       directIds.push(key.value);
@@ -864,7 +864,7 @@ private fun computeWasmLayoutPure(
       continue
     };
     checkedUndefs.insert(symName);
-    candidates = archiveSymIndex.getArray(context, SKStore.SID(symName));
+    candidates = rc.getArray(archiveSymIndex, SKStore.SID(symName));
     if (!candidates.isEmpty()) {
       bestOpt: ?DefinedSymFile = None();
       bestKey = (2, Int::max, Int::max, "");
@@ -878,19 +878,17 @@ private fun computeWasmLayoutPure(
       };
       bestOpt.each(def -> {
         if (!activeSet.contains(def.objId)) {
-          archiveSummaries
-            .maybeGet(context, SKStore.SID(def.objId))
-            .each(obj -> {
-              activeIds.push(def.objId);
-              activeSet.insert(def.objId);
-              objById.set(def.objId, obj);
-              addObjectSymbols(obj);
-              for (sym in obj.symbols) {
-                if (sym.isUndefined() && !sym.isWeak() && !sym.name.isEmpty()) {
-                  pendingUndefs.push(sym.name)
-                }
+          rc.maybeGet(archiveSummaries, SKStore.SID(def.objId)).each(obj -> {
+            activeIds.push(def.objId);
+            activeSet.insert(def.objId);
+            objById.set(def.objId, obj);
+            addObjectSymbols(obj);
+            for (sym in obj.symbols) {
+              if (sym.isUndefined() && !sym.isWeak() && !sym.name.isEmpty()) {
+                pendingUndefs.push(sym.name)
               }
-            })
+            }
+          })
         }
       })
     }
@@ -2270,6 +2268,27 @@ private fun computeWasmLayoutPure(
   )
 }
 
+class WasmLinkerBuilder() extends SKStore.GraphBuilder<WasmLinker> {
+  fun build(g: mutable SKStore.GraphContext): WasmLinker {
+    WasmLinker::build(g)
+  }
+}
+
+class WasmLinkerFromDirsBuilder(
+  inputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+  archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+  configDir: SKStore.EHandle<SKStore.SID, LinkConfig>,
+) extends SKStore.GraphBuilder<WasmLinker> {
+  fun build(g: mutable SKStore.GraphContext): WasmLinker {
+    WasmLinker::buildFromDirs(
+      g,
+      this.inputs,
+      this.archiveInputs,
+      this.configDir,
+    )
+  }
+}
+
 class WasmLinker(
   // Direct `.o` inputs (always included in the link unit).
   inputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
@@ -2289,38 +2308,11 @@ class WasmLinker(
   errorsDir: SKStore.EHandle<SKStore.SID, FilinGraphStatus>,
   diskSync: SKStore.EHandle<SKStore.SID, WasmDiskSyncFile>,
 ) extends SKStore.File {
-  static fun openOrCreate(context: mutable SKStore.Context): WasmLinker {
-    context.getPersistent("FILIN_WASM_LINKER") match {
-    | Some(f) -> WasmLinker::type(f)
-    | None() ->
-      l = static::create(context);
-      context.setPersistent("FILIN_WASM_LINKER", l);
-      l
-    }
-  }
-
   static fun create(context: mutable SKStore.Context): WasmLinker {
-    inputs = context.mkdir(
-      SKStore.SID::keyType,
-      ObjectBytesFile::type,
-      SKStore.DirName::create("/filin/inputs/"),
-      Array[],
-    );
-    archiveInputs = context.mkdir(
-      SKStore.SID::keyType,
-      ObjectBytesFile::type,
-      SKStore.DirName::create("/filin/archive_inputs/"),
-      Array[],
-    );
-    configDir = context.mkdir(
-      SKStore.SID::keyType,
-      LinkConfig::type,
-      SKStore.DirName::create("/filin/config/"),
-      Array[],
-    );
-    linker = static::createFromDirs(context, inputs, archiveInputs, configDir);
-    context.update();
-    linker
+    WasmLinkerBuilder().reconcile(context){
+      scopeName => SKStore.DirName::create("/filin_wasm_scope/"),
+      force => true,
+    }
   }
 
   static fun createFromDirs(
@@ -2329,19 +2321,55 @@ class WasmLinker(
     archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
     configDir: SKStore.EHandle<SKStore.SID, LinkConfig>,
   ): WasmLinker {
-    parsed = inputs.map(
+    WasmLinkerFromDirsBuilder(inputs, archiveInputs, configDir).reconcile(
+      context,
+    ){
+      scopeName => SKStore.DirName::create("/filin_wasm_scope/"),
+      settle => false,
+    }
+  }
+
+  static fun build(g: mutable SKStore.GraphContext): WasmLinker {
+    inputs = g.input(
+      SKStore.SID::keyType,
+      ObjectBytesFile::type,
+      SKStore.DirName::create("/filin/inputs/"),
+      Array[],
+    );
+    archiveInputs = g.input(
+      SKStore.SID::keyType,
+      ObjectBytesFile::type,
+      SKStore.DirName::create("/filin/archive_inputs/"),
+      Array[],
+    );
+    configDir = g.input(
+      SKStore.SID::keyType,
+      LinkConfig::type,
+      SKStore.DirName::create("/filin/config/"),
+      Array[],
+    );
+    static::buildFromDirs(g, inputs, archiveInputs, configDir)
+  }
+
+  static fun buildFromDirs(
+    g: mutable SKStore.GraphContext,
+    inputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+    archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+    configDir: SKStore.EHandle<SKStore.SID, LinkConfig>,
+  ): WasmLinker {
+    parsed = g.map(
+      inputs,
       SKStore.SID::keyType,
       WasmParsedResult::castFile,
-      context,
       SKStore.DirName::create("/filin/parsed/"),
-      (_ctx, writer, key, values) ~> {
+      (r, writer, key, values) ~> {
         inp = values.first;
         inp.error match {
         | Some(err) -> writer.set(key, WasmParsedErr(err))
         | None() ->
           res = try {
             raw = if (isLlvmBitcode(inp.bytes)) {
-              cfgOpt = configDir.maybeGet(_ctx, SKStore.SID("config"));
+              cfgOpt = r.maybeGet(configDir, SKStore.SID("config"));
               tripleStr = cfgOpt.map(c -> c.ltoTargetTriple).default("");
               tripleOpt = if (tripleStr.isEmpty()) None() else Some(tripleStr);
               optLevel = cfgOpt.map(c -> c.ltoOptLevel).default("-O2");
@@ -2366,25 +2394,24 @@ class WasmLinker(
         }
       },
     );
-    parsedFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin/feeds/parsed/"),
+    parsedFeed = g.feed(
       parsed,
+      Some(SKStore.DirName::create("/filin/feeds/parsed/")),
       10,
     );
-    archiveParsed = archiveInputs.map(
+    archiveParsed = g.map(
+      archiveInputs,
       SKStore.SID::keyType,
       WasmParsedResult::castFile,
-      context,
       SKStore.DirName::create("/filin/archive_parsed/"),
-      (_ctx, writer, key, values) ~> {
+      (r, writer, key, values) ~> {
         inp = values.first;
         inp.error match {
         | Some(err) -> writer.set(key, WasmParsedErr(err))
         | None() ->
           res = try {
             raw = if (isLlvmBitcode(inp.bytes)) {
-              cfgOpt = configDir.maybeGet(_ctx, SKStore.SID("config"));
+              cfgOpt = r.maybeGet(configDir, SKStore.SID("config"));
               tripleStr = cfgOpt.map(c -> c.ltoTargetTriple).default("");
               tripleOpt = if (tripleStr.isEmpty()) None() else Some(tripleStr);
               optLevel = cfgOpt.map(c -> c.ltoOptLevel).default("-O2");
@@ -2409,12 +2436,12 @@ class WasmLinker(
         }
       },
     );
-    archiveSymIndex = archiveParsed.map(
+    archiveSymIndex = g.map(
+      archiveParsed,
       SKStore.SID::keyType,
       DefinedSymFile::type,
-      context,
       SKStore.DirName::create("/filin/archive_sym_index/"),
-      (_ctx, writer, key, values) ~> {
+      (_r, writer, key, values) ~> {
         values.first match {
         | WasmObjectFile(obj) ->
           for ((si, sym) in obj.symbols.items()) {
@@ -2429,17 +2456,17 @@ class WasmLinker(
         }
       },
     );
-    objSummariesRaw = parsed.map(
+    objSummariesRaw = g.map(
+      parsed,
       SKStore.SID::keyType,
       WasmObjSummaryResult::castFile,
-      context,
       SKStore.DirName::create("/filin/obj_summaries_raw/"),
-      (ctx, writer, key, values) ~> {
+      (r, writer, key, values) ~> {
         values.first match {
         | WasmParsedErr(err) -> writer.set(key, WasmObjSummaryErr(err))
         | WasmObjectFile(obj) ->
-          slack = configDir
-            .maybeGet(ctx, SKStore.SID("config"))
+          slack = r
+            .maybeGet(configDir, SKStore.SID("config"))
             .map(c -> c.slotSlack)
             .default(0);
           res = try {
@@ -2451,29 +2478,29 @@ class WasmLinker(
         }
       },
     );
-    objSummaries = objSummariesRaw.map(
+    objSummaries = g.map(
+      objSummariesRaw,
       SKStore.SID::keyType,
       WasmObjSummaryFile::type,
-      context,
       SKStore.DirName::create("/filin/obj_summaries/"),
-      (_ctx, writer, key, values) ~> {
+      (_r, writer, key, values) ~> {
         values.first match {
         | s @ WasmObjSummaryFile _ -> writer.set(key, s)
         | WasmObjSummaryErr _ -> void
         }
       },
     );
-    archiveSummariesRaw = archiveParsed.map(
+    archiveSummariesRaw = g.map(
+      archiveParsed,
       SKStore.SID::keyType,
       WasmObjSummaryResult::castFile,
-      context,
       SKStore.DirName::create("/filin/archive_summaries_raw/"),
-      (ctx, writer, key, values) ~> {
+      (r, writer, key, values) ~> {
         values.first match {
         | WasmParsedErr(err) -> writer.set(key, WasmObjSummaryErr(err))
         | WasmObjectFile(obj) ->
-          slack = configDir
-            .maybeGet(ctx, SKStore.SID("config"))
+          slack = r
+            .maybeGet(configDir, SKStore.SID("config"))
             .map(c -> c.slotSlack)
             .default(0);
           res = try {
@@ -2485,12 +2512,12 @@ class WasmLinker(
         }
       },
     );
-    archiveSummaries = archiveSummariesRaw.map(
+    archiveSummaries = g.map(
+      archiveSummariesRaw,
       SKStore.SID::keyType,
       WasmObjSummaryFile::type,
-      context,
       SKStore.DirName::create("/filin/archive_summaries/"),
-      (_ctx, writer, key, values) ~> {
+      (_r, writer, key, values) ~> {
         values.first match {
         | s @ WasmObjSummaryFile _ -> writer.set(key, s)
         | WasmObjSummaryErr _ -> void
@@ -2502,15 +2529,14 @@ class WasmLinker(
     // Direct object errors abort the link unconditionally. For lazy archive
     // members, propagate fallback errors (e.g. LLVM bitcode) so the linker
     // falls back to wasm-ld rather than silently emitting undefined imports.
-    inputErrors = SKStore.EHandle::multiMap(
+    inputErrors = g.multiMap(
       SKStore.SID::keyType,
       FilinGraphStatus::castFile,
-      context,
       Array[
         (
           asFileHandle(objSummariesRaw.dirName),
           (
-            (_ctx, writer, key, values) ~> {
+            (_r, writer, key, values) ~> {
               WasmObjSummaryResult::castFile(values.first) match {
               | WasmObjSummaryErr(err) ->
                 writer.set(SKStore.SID(`obj:${key.value}`), err)
@@ -2523,15 +2549,17 @@ class WasmLinker(
         (
           asFileHandle(archiveSummariesRaw.dirName),
           (
-            (_ctx, writer, key, values) ~> {
+            (_r, writer, key, values) ~> {
               WasmObjSummaryResult::castFile(values.first) match {
               | WasmObjSummaryErr(err @ FilinGraphFallback _) ->
                 writer.set(SKStore.SID(`ar:${key.value}`), err)
               | WasmObjSummaryErr(FilinGraphFailed(msg)) ->
-                writer.set(
-                  SKStore.SID(`ar:${key.value}`),
-                  FilinGraphFallback(msg),
-                )
+                err: FilinGraphStatus = if (!key.value.contains("#")) {
+                  FilinGraphFailed(msg)
+                } else {
+                  FilinGraphFallback(msg)
+                };
+                writer.set(SKStore.SID(`ar:${key.value}`), err)
               | _ -> void
               }
             },
@@ -2541,14 +2569,14 @@ class WasmLinker(
       ],
       SKStore.DirName::create("/filin/input_errors/"),
     );
-    layoutDir = configDir.map(
+    layoutDir = g.map(
+      configDir,
       SKStore.SID::keyType,
       WasmLayoutResult::castFile,
-      context,
       SKStore.DirName::create("/filin/layout/"),
-      (ctx, writer, _key, values) ~> {
+      (r, writer, _key, values) ~> {
         firstInputErr: ?FilinGraphStatus = None();
-        for ((_, errs) in inputErrors.items(ctx)) {
+        for ((_, errs) in r.items(inputErrors)) {
           for (e in errs) {
             if (firstInputErr.isNone()) !firstInputErr = Some(e)
           }
@@ -2559,7 +2587,7 @@ class WasmLinker(
           cfg = values.first;
           res = try {
             computeWasmLayoutPure(
-              ctx,
+              r,
               cfg,
               objSummaries,
               archiveSummaries,
@@ -2572,18 +2600,17 @@ class WasmLinker(
         }
       },
     );
-    layoutFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin/feeds/layout/"),
+    layoutFeed = g.feed(
       layoutDir,
+      Some(SKStore.DirName::create("/filin/feeds/layout/")),
       10,
     );
-    perObjPlans = layoutDir.map(
+    perObjPlans = g.map(
+      layoutDir,
       SKStore.SID::keyType,
       WasmPerObjPlanFile::type,
-      context,
       SKStore.DirName::create("/filin/per_obj_plans/"),
-      (_ctx, writer, _key, values) ~> {
+      (_r, writer, _key, values) ~> {
         values.first match {
         | plan @ WasmLayoutPlanFile _ ->
           for ((oid, p) in plan.perObjPlans) {
@@ -2593,18 +2620,17 @@ class WasmLinker(
         }
       },
     );
-    relocated = SKStore.EHandle::multiMap(
+    relocated = g.multiMap(
       SKStore.SID::keyType,
       WasmRelocatedResult::castFile,
-      context,
       Array[
         (
           parsed,
           (
-            (ctx, writer, key, values) ~> {
+            (r, writer, key, values) ~> {
               values.first match {
               | WasmObjectFile(obj) ->
-                perObjPlans.maybeGet(ctx, key).each(plan -> {
+                r.maybeGet(perObjPlans, key).each(plan -> {
                   res = try {
                     relocateWasmObjectPure(obj, plan)
                   } catch {
@@ -2621,10 +2647,10 @@ class WasmLinker(
         (
           archiveParsed,
           (
-            (ctx, writer, key, values) ~> {
+            (r, writer, key, values) ~> {
               values.first match {
               | WasmObjectFile(obj) ->
-                perObjPlans.maybeGet(ctx, key).each(plan -> {
+                r.maybeGet(perObjPlans, key).each(plan -> {
                   res = try {
                     relocateWasmObjectPure(obj, plan)
                   } catch {
@@ -2641,21 +2667,19 @@ class WasmLinker(
       ],
       SKStore.DirName::create("/filin/relocated/"),
     );
-    relocatedFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin/feeds/relocated/"),
+    relocatedFeed = g.feed(
       relocated,
+      Some(SKStore.DirName::create("/filin/feeds/relocated/")),
       10,
     );
-    errorsDir = SKStore.EHandle::multiMap(
+    errorsDir = g.multiMap(
       SKStore.SID::keyType,
       FilinGraphStatus::castFile,
-      context,
       Array[
         (
           asFileHandle(inputErrors.dirName),
           (
-            (_ctx, writer, key, values) ~> {
+            (_r, writer, key, values) ~> {
               writer.set(key, FilinGraphStatus::castFile(values.first))
             },
             None(),
@@ -2664,7 +2688,7 @@ class WasmLinker(
         (
           asFileHandle(layoutDir.dirName),
           (
-            (_ctx, writer, key, values) ~> {
+            (_r, writer, key, values) ~> {
               WasmLayoutResult::castFile(values.first) match {
               | WasmLayoutErr(err) ->
                 writer.set(SKStore.SID(`layout:${key.value}`), err)
@@ -2677,7 +2701,7 @@ class WasmLinker(
         (
           asFileHandle(relocated.dirName),
           (
-            (_ctx, writer, key, values) ~> {
+            (_r, writer, key, values) ~> {
               WasmRelocatedResult::castFile(values.first) match {
               | WasmRelocatedErr(err) ->
                 writer.set(SKStore.SID(`reloc:${key.value}`), err)
@@ -2690,7 +2714,7 @@ class WasmLinker(
       ],
       SKStore.DirName::create("/filin/errors/"),
     );
-    diskSync = context.mkdir(
+    diskSync = g.input(
       SKStore.SID::keyType,
       WasmDiskSyncFile::type,
       SKStore.DirName::create("/filin/disk_sync/"),
@@ -2802,21 +2826,62 @@ class WasmLinker(
     _ = this.putArchiveFileTracked(context, archivePath, wholeArchive)
   }
 
-  private static fun getDiskSync(
+  private fun getDiskSync(
     context: readonly SKStore.Context,
   ): ?WasmDiskSyncFile {
-    context.getPersistent("FILIN_WASM_DISK_SYNC") match {
-    | Some(f @ WasmDiskSyncFile _) -> Some(f)
-    | _ -> None()
-    }
+    this.diskSync.unsafeMaybeGet(context, SKStore.SID("last"))
+  }
+
+  fun diskFeedNames(): Array<SKStore.DirName> {
+    Array[this.layoutFeed.dirName, this.relocatedFeed.dirName]
+  }
+
+  fun flushPostCommit(
+    snap: readonly SKStore.Context,
+    outPath: String,
+    tick: SKStore.Tick,
+  ): (Bool, mutable SKStore.TxContext ~> void) {
+    hadSync = this.getDiskSync(snap).isSome();
+    ctx = snap.mclone();
+    try {
+      this.flushToFile(ctx, outPath)
+    } catch {
+    | exn ->
+      if (hadSync && this.getDiskSync(ctx).isNone()) {
+        throw DiskSyncClearedError(exn)
+      };
+      throw exn
+    };
+    inc = this.lastLinkWasIncremental(ctx);
+    syncOpt = this.getDiskSync(ctx);
+    (
+      inc,
+      tx ~> {
+        this.ackDiskFeeds(tx.unsafeContext(), tick);
+        syncOpt.each(sync -> tx.set(this.diskSync, SKStore.SID("last"), sync))
+      },
+    )
+  }
+
+  private fun ackDiskFeeds(
+    context: mutable SKStore.Context,
+    tick: SKStore.Tick,
+  ): void {
+    this.layoutFeed.ack(context, "disk", tick);
+    this.relocatedFeed.ack(context, "disk", tick);
   }
 
   fun clearDiskSync(context: mutable SKStore.Context): void {
-    context.removePersistent("FILIN_WASM_DISK_SYNC")
+    this.layoutFeed.removeCursor(context, "disk");
+    this.relocatedFeed.removeCursor(context, "disk");
+    this.diskSync.writeArray(context, SKStore.SID("last"), Array[]);
+    if (context.currentArrow().isNone()) {
+      context.update()
+    }
   }
 
-  fun lastLinkWasIncremental(context: mutable SKStore.Context): Bool {
-    static::getDiskSync(context) match {
+  fun lastLinkWasIncremental(context: readonly SKStore.Context): Bool {
+    this.getDiskSync(context) match {
     | Some(st) -> st.wasIncremental
     | None() -> false
     }
@@ -2887,7 +2952,7 @@ class WasmLinker(
     };
     expectedSize = layout.scaffoldBytes.size();
     canonPath = canonicalizePath(outPath);
-    prevSync = static::getDiskSync(context);
+    prevSync = this.getDiskSync(context);
 
     canTryInPlace = prevSync match {
     | Some(st) if (st.outPath == canonPath && st.fileSize == expectedSize) ->
@@ -2900,7 +2965,7 @@ class WasmLinker(
         fs.mtime == st.mtime &&
         fs.ctime == st.ctime
       ) ->
-        this.layoutFeed.changesAfter(context, st.lastDiskTick) match {
+        this.layoutFeed.pending(context, "disk") match {
         | SKStore.FeedDelta(lks, _) -> lks.isEmpty()
         | SKStore.FeedReset _ -> false
         }
@@ -2911,7 +2976,7 @@ class WasmLinker(
 
     if (canTryInPlace) {
       st = prevSync.fromSome();
-      this.relocatedFeed.changesAfter(context, st.lastDiskTick) match {
+      this.relocatedFeed.pending(context, "disk") match {
       | SKStore.FeedDelta(rks, _) ->
         changed = rks.collect(Array);
         newFpOpt: ?Array<UInt8> = None();
@@ -2999,18 +3064,25 @@ class WasmLinker(
           | Some(fs) -> (fs.size, fs.mtime, fs.ctime)
           | None() -> (-1, -1, -1)
           };
-          context.setPersistent(
-            "FILIN_WASM_DISK_SYNC",
-            WasmDiskSyncFile(
-              canonPath,
-              context.getTick(),
-              true,
-              newSz,
-              newMt,
-              newCt,
-              newFp,
-            ),
+          this.diskSync.writeArray(
+            context,
+            SKStore.SID("last"),
+            Array[
+              WasmDiskSyncFile(
+                canonPath,
+                context.getTick(),
+                true,
+                newSz,
+                newMt,
+                newCt,
+                newFp,
+              ),
+            ],
           );
+          if (context.currentArrow().isNone()) {
+            context.update()
+          };
+          this.ackDiskFeeds(context, context.getTick());
           return void
         | None() -> void
         }
@@ -3026,10 +3098,17 @@ class WasmLinker(
     | Some(fs) -> (fs.size, fs.mtime, fs.ctime)
     | None() -> (-1, -1, -1)
     };
-    context.setPersistent(
-      "FILIN_WASM_DISK_SYNC",
-      WasmDiskSyncFile(finalCanon, context.getTick(), false, sz, mt, ct, fp),
-    )
+    this.diskSync.writeArray(
+      context,
+      SKStore.SID("last"),
+      Array[
+        WasmDiskSyncFile(finalCanon, context.getTick(), false, sz, mt, ct, fp),
+      ],
+    );
+    if (context.currentArrow().isNone()) {
+      context.update()
+    };
+    this.ackDiskFeeds(context, context.getTick())
   }
 
   fun linkToFile(

@@ -132,12 +132,6 @@ fun testCliFallbackDetectionAndArgStripping(): void {
   T.expectTrue(
     Filin.checkFallbackFlag(Array["--defsym=bar=0x100", "a.o"]).isNone(),
   );
-  // Runtime-injected `--init <db> --filin-state-active` is NOT an ELF `--init` fallback!
-  T.expectTrue(
-    Filin.checkFallbackFlag(
-      Array["--init", "/tmp/a.db", "--filin-state-active", "a.o"],
-    ).isNone(),
-  );
   // -pie, -shared, and -dylib are handled natively by filin!
   T.expectTrue(Filin.checkFallbackFlag(Array["-pie", "a.o"]).isNone());
   T.expectTrue(Filin.checkFallbackFlag(Array["-shared", "a.o"]).isNone());
@@ -169,13 +163,9 @@ fun testCliFallbackDetectionAndArgStripping(): void {
     ),
   );
 
-  // ELF `--init my_init` must be preserved while runtime `--data <db> --filin-state-active`
-  // and `--slot-slack 512` are stripped!
+  // ELF `--init my_init` must be preserved while filin-only flags are stripped.
   cleaned = Filin.stripFilinOnlyArgs(
     Array[
-      "--data",
-      "/tmp/a.db",
-      "--filin-state-active",
       "--slot-slack",
       "512",
       "--state-db=/tmp/b.db",
@@ -209,54 +199,45 @@ fun testCliFallbackDetectionAndArgStripping(): void {
 }
 
 @test
-fun testCliMetaStoreRacySafeStatAndOpenOrCreate(): void {
-  tmpDir = `/tmp/filin-meta-test-${Time.time_ns()}`;
+fun testFilinServiceFsBytesAndReconcile(): void {
+  tmpDir = `/tmp/filin-fsbytes-test-${Time.time_ns()}`;
   _ = runCmd(Array["mkdir", "-p", tmpDir]);
 
   f1 = `${tmpDir}/a.o`;
   FileSystem.writeTextFile(f1, "hello");
 
-  ctx = SKStore.Context::mcreate{};
-  l1 = Filin.ElfLinker::openOrCreate(ctx);
-  l2 = Filin.ElfLinker::openOrCreate(ctx);
-  T.expectEq(l1.inputs.dirName, l2.inputs.dirName);
+  rt = Filin.filinService(Filin.FormatElf()).open{
+    durability => SKStore.InMemory(),
+  };
+  rt.transaction((tx, h) ~> {
+    tx.set(h.inputSpecs, SKStore.SID(f1), Filin.CliInputSpec::object())
+  });
+  b1 = rt.read((ctx, h) ->
+    h.elf.fromSome().inputs.unsafeMaybeGet(ctx, SKStore.SID(f1)).fromSome()
+      .bytes
+  );
+  T.expectEq(b1.size(), 5);
 
-  meta = Filin.CliMetaStore::openOrCreate(ctx);
-  meta.recordFile(ctx, f1, false, false, Array[], "elf:");
-  ctx.update();
-
-  // Within the 1-second racy window, isStatFresh conservatively returns None().
-  nowSec = Time.time_ms() / 1000;
-  T.expectTrue(
-    meta.isStatFresh(ctx, f1, false, false, nowSec, "elf:").isNone(),
-  );
-  // Once prevRunSec is > 1 second newer than file mtime, stat cache hits!
-  T.expectTrue(
-    meta.isStatFresh(ctx, f1, false, false, nowSec + 5, "elf:").isSome(),
-  );
-  // Different target format prefix does NOT collide!
-  T.expectTrue(
-    meta.isStatFresh(ctx, f1, false, false, nowSec + 5, "wasm:").isNone(),
-  );
-  // Kind mismatch invalidates cache.
-  T.expectTrue(
-    meta.isStatFresh(ctx, f1, true, false, nowSec + 5, "elf:").isNone(),
-  );
-
-  // Thin archives are never short-circuited by isStatFresh.
-  fThin = `${tmpDir}/thin.a`;
-  FileSystem.writeTextFile(fThin, "!<thin>\n");
-  meta.recordFile(ctx, fThin, true, false, Array[], "elf:", None(), true);
-  ctx.update();
-  T.expectTrue(
-    meta.isStatFresh(ctx, fThin, true, false, nowSec + 5, "elf:").isNone(),
-  );
-
-  // File size change invalidates cache even when prevRunSec is far ahead.
+  // Content edit is detected automatically by the registered FsBytesHandle
+  // source on the next transaction without any manual `fs.refresh(tx)` call.
   FileSystem.writeTextFile(f1, "hello world!");
-  T.expectTrue(
-    meta.isStatFresh(ctx, f1, false, false, nowSec + 5, "elf:").isNone(),
+  rt.transaction((_, _) ~> void);
+  b2 = rt.read((ctx, h) ->
+    h.elf.fromSome().inputs.unsafeMaybeGet(ctx, SKStore.SID(f1)).fromSome()
+      .bytes
   );
+  T.expectEq(b2.size(), 12);
+
+  // Removing the input spec removes the derived object and evicts the fs entry.
+  rt.transaction((tx, h) ~> {
+    tx.remove(h.inputSpecs, SKStore.SID(f1))
+  });
+  T.expectTrue(
+    rt.read((ctx, h) ->
+      h.elf.fromSome().inputs.unsafeMaybeGet(ctx, SKStore.SID(f1)).isNone()
+    ),
+  );
+  rt.close();
 
   _ = runCmd(Array["rm", "-rf", tmpDir]);
 }
@@ -419,6 +400,26 @@ fun testCliEndToEndPersistentCacheStaleCleanupAndFallback(): void {
       `${tmpDir}/calc.o`,
     ],
   );
+  T.expectEq("40", runCmd(Array[appPath]));
+
+  // 2b. Delete the output binary while keeping `.filin.db` and re-link with
+  //     identical inputs/flags: filin must regenerate the deleted output!
+  _ = FileSystem.removeFile(appPath);
+  T.expectFalse(FileSystem.exists(appPath));
+  T.expectTrue(FileSystem.exists(`${appPath}.filin.db`));
+  _ = runCmdCapture(
+    Array[
+      "env",
+      "FILIN_NO_FALLBACK=1",
+      "clang++",
+      `-fuse-ld=${filinBin}`,
+      "-o",
+      appPath,
+      `${tmpDir}/main.o`,
+      `${tmpDir}/calc.o`,
+    ],
+  );
+  T.expectTrue(FileSystem.exists(appPath));
   T.expectEq("40", runCmd(Array[appPath]));
 
   // 3. Persistent CLI cache on Wasm32 (`incremental=false` -> edit -> `incremental=true`).

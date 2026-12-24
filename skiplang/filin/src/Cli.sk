@@ -5,13 +5,22 @@
 module Filin;
 
 const kFilinVersion: String = "0.1.0";
-const kFilinCacheSchemaVersion: String = "filin-cache-v3";
+const kFilinCacheSchemaVersion: String = "filin-cache-v4";
 
 // Thrown when an input or option is outside filin's incremental fast path
 // and should be delegated transparently to lld / wasm-ld / ld.
 class FallbackRequestedError(reason: String) extends Exception {
   fun getMessage(): String {
     `filin fallback: ${this.reason}`
+  }
+}
+
+// Wraps an I/O exception thrown after `flushToFile` cleared `diskSync` on a
+// throwaway context clone so the caller can persist `clearDiskSync` before
+// rethrowing `inner`.
+class DiskSyncClearedError(inner: Exception) extends Exception {
+  fun getMessage(): String {
+    this.inner.getMessage()
   }
 }
 
@@ -497,13 +506,6 @@ fun checkFallbackFlag(args: Array<String>): ?String {
     a = args[i];
     if (a == "--") {
       return None()
-    } else if (
-      (a == "--data" || a == "--init") &&
-      i + 2 < args.size() &&
-      args[i + 2] == "--filin-state-active"
-    ) {
-      !i = i + 3;
-      continue
     } else if (a == "-bundle") {
       return Some(`Mach-O bundle flag '${a}'`)
     } else if (a == "-r" || a == "--relocatable") {
@@ -736,17 +738,7 @@ fun stripFilinOnlyArgs(args: Array<String>): Array<String> {
       !afterDoubleDash = true;
       out.push(a);
       !i = i + 1
-    } else if (
-      (a == "--data" || a == "--init") &&
-      i + 2 < args.size() &&
-      args[i + 2] == "--filin-state-active"
-    ) {
-      !i = i + 3
-    } else if (
-      a == "--filin-state-active" ||
-      a == "--no-cache" ||
-      a == "--filin-verbose"
-    ) {
+    } else if (a == "--no-cache" || a == "--filin-verbose") {
       !i = i + 1
     } else if (a == "--state-db" || a == "--slot-slack" || a == "--capacity") {
       !i = i + 2
@@ -1008,179 +1000,6 @@ fun execFallbackLinker(
     }
   };
   Posix.execvp(Array[linkerBin].concat(cleanFlat))
-}
-
-/*****************************************************************************/
-/* Persistent CLI file-stat cache (stored in SKStore state.db). */
-/*****************************************************************************/
-
-class CliFileMeta(
-  size: Int,
-  mtime: Int,
-  ctime: Int,
-  isArchive: Bool,
-  wholeArchive: Bool,
-  memberIds: Array<String>,
-  isThinArchive: Bool = false,
-) extends SKStore.File
-
-class CliLastRunFile(lastRunSec: Int) extends SKStore.File
-
-class CliMetaStore(
-  files: SKStore.EHandle<SKStore.SID, CliFileMeta>,
-  lastRun: SKStore.EHandle<SKStore.IID, CliLastRunFile>,
-) extends SKStore.File {
-  static fun openOrCreate(context: mutable SKStore.Context): CliMetaStore {
-    context.getPersistent("FILIN_CLI_META") match {
-    | Some(f) -> CliMetaStore::type(f)
-    | None() ->
-      files = context.mkdir(
-        SKStore.SID::keyType,
-        CliFileMeta::type,
-        SKStore.DirName::create("/filin_cli/file_meta/"),
-        Array[],
-      );
-      lastRun = context.mkdir(
-        SKStore.IID::keyType,
-        CliLastRunFile::type,
-        SKStore.DirName::create("/filin_cli/last_run/"),
-        Array[
-          (SKStore.IID(0), CliLastRunFile(0)),
-          (SKStore.IID(1), CliLastRunFile(0)),
-          (SKStore.IID(2), CliLastRunFile(0)),
-        ],
-      );
-      s = CliMetaStore(files, lastRun);
-      context.setPersistent("FILIN_CLI_META", s);
-      s
-    }
-  }
-
-  private static fun formatKey(
-    formatPrefix: String,
-    path: String,
-  ): SKStore.SID {
-    SKStore.SID(`${formatPrefix}${path}`)
-  }
-
-  fun lastRunSec(context: mutable SKStore.Context, slot: Int = 0): Int {
-    this.lastRun.maybeGet(context, SKStore.IID(slot)) match {
-    | Some(f) -> f.lastRunSec
-    | None() -> 0
-    }
-  }
-
-  fun setLastRunSec(
-    context: mutable SKStore.Context,
-    sec: Int,
-    slot: Int = 0,
-  ): void {
-    this.lastRun.writeArray(
-      context,
-      SKStore.IID(slot),
-      Array[CliLastRunFile(sec)],
-    )
-  }
-
-  fun maybeGetMeta(
-    context: mutable SKStore.Context,
-    path: String,
-    formatPrefix: String = "",
-  ): ?CliFileMeta {
-    this.files.maybeGet(context, static::formatKey(formatPrefix, path))
-  }
-
-  // Capture file stat BEFORE reading bytes to avoid read-then-stat races.
-  static fun statSnapshot(path: String): (Int, Int, Int) {
-    FileSystem.stat(path) match {
-    | Some(st) -> (st.size, st.mtime, st.ctime)
-    | None() -> (-1, -1, -1)
-    }
-  }
-
-  // Racy-safe stat check: an input is guaranteed unchanged without reading
-  // disk bytes iff it is NOT a thin archive (whose external `.o` members can
-  // change without updating the `.a`'s stat), its (size, mtime, ctime, kind,
-  // wholeArchive) match, AND its mtime is strictly older than both
-  // `prevRunSec - 1` and `nowSec - 1` (avoiding 1-second mtime races).
-  fun isStatFresh(
-    context: mutable SKStore.Context,
-    path: String,
-    isArchive: Bool,
-    wholeArchive: Bool,
-    prevRunSec: Int,
-    formatPrefix: String = "",
-  ): ?CliFileMeta {
-    this.files.maybeGet(context, static::formatKey(formatPrefix, path)) match {
-    | None() -> None()
-    | Some(prev) ->
-      if (
-        prev.isThinArchive ||
-        prev.isArchive != isArchive ||
-        prev.wholeArchive != wholeArchive
-      ) {
-        return None()
-      };
-      FileSystem.stat(path) match {
-      | None() -> None()
-      | Some(st) ->
-        if (
-          st.size == prev.size &&
-          st.mtime == prev.mtime &&
-          st.ctime == prev.ctime &&
-          prevRunSec > 0 &&
-          st.mtime < prevRunSec - 1
-        ) {
-          Some(prev)
-        } else {
-          None()
-        }
-      }
-    }
-  }
-
-  fun recordFile(
-    context: mutable SKStore.Context,
-    path: String,
-    isArchive: Bool,
-    wholeArchive: Bool,
-    memberIds: Array<String>,
-    formatPrefix: String = "",
-    preStat: ?(Int, Int, Int) = None(),
-    isThinArchive: Bool = false,
-  ): void {
-    (sz, mt, ct) = preStat match {
-    | Some(triple) -> triple
-    | None() -> static::statSnapshot(path)
-    };
-    this.files.writeArray(
-      context,
-      static::formatKey(formatPrefix, path),
-      Array[
-        CliFileMeta(
-          sz,
-          mt,
-          ct,
-          isArchive,
-          wholeArchive,
-          memberIds,
-          isThinArchive,
-        ),
-      ],
-    )
-  }
-
-  fun removeFile(
-    context: mutable SKStore.Context,
-    path: String,
-    formatPrefix: String = "",
-  ): void {
-    this.files.writeArray(
-      context,
-      static::formatKey(formatPrefix, path),
-      Array[],
-    )
-  }
 }
 
 module end;

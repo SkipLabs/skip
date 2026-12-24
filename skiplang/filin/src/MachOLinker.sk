@@ -965,14 +965,14 @@ private fun machoRelocUsesGot(cpuType: Int, rType: Int): Bool {
 }
 
 private fun loadMachODepExports(
-  ctx: mutable SKStore.Context,
+  rc: mutable SKStore.ReadContext,
   depObjIds: Array<String>,
   objExports: SKStore.EHandle<SKStore.SID, MachOObjExportsFile>,
 ): (Array<MachOObjExportsFile>, mutable UnorderedMap<String, Int>) {
   expFiles = mutable Vector<MachOObjExportsFile>[];
   symIndex = mutable UnorderedMap<String, Int>[];
   for (depId in depObjIds) {
-    objExports.maybeGet(ctx, SKStore.SID(depId)).each(ef -> {
+    rc.maybeGet(objExports, SKStore.SID(depId)).each(ef -> {
       fi = expFiles.size();
       expFiles.push(ef);
       fiShift = fi.shl(32);
@@ -986,7 +986,7 @@ private fun loadMachODepExports(
 
 // 100% reactive per-object Mach-O relocator invoked inside SKStore `relocated`!
 private fun relocateMachOObjectReactive(
-  ctx: mutable SKStore.Context,
+  rc: mutable SKStore.ReadContext,
   rawBytes: Array<UInt8>,
   obj: MachOObject,
   layout: MachOSecLayoutFile,
@@ -995,7 +995,7 @@ private fun relocateMachOObjectReactive(
   baseAddr = layout.baseAddr;
   dataVaddr = layout.dataVaddr;
   tlsBaseVaddr = layout.tlsBaseVaddr;
-  (expFiles, symIndex) = loadMachODepExports(ctx, layout.depObjIds, objExports);
+  (expFiles, symIndex) = loadMachODepExports(rc, layout.depObjIds, objExports);
 
   nSyms = obj.symbols.size();
   extPacked = Array::mfill(nSyms, -2);
@@ -2564,7 +2564,7 @@ private fun computeMachOObjExportsPure(
 // Pure global Mach-O 64-bit layout computation driven solely by SKStore
 // object summaries, archive summaries, archiveSymIndex, and config.
 private fun computeMachOLayoutPure(
-  context: mutable SKStore.Context,
+  rc: mutable SKStore.ReadContext,
   config: MachOLinkConfig,
   objSummaries: SKStore.EHandle<SKStore.SID, MachOObjSummaryFile>,
   archiveSummaries: SKStore.EHandle<SKStore.SID, MachOObjSummaryFile>,
@@ -2590,7 +2590,7 @@ private fun computeMachOLayoutPure(
 
   // 1. Collect direct `.o` summaries in deterministic CLI order + external defs + COMMON.
   directList = mutable Vector<(String, MachOObjSummaryFile)>[];
-  for ((key, valsIter) in objSummaries.items(context)) {
+  for ((key, valsIter) in rc.items(objSummaries)) {
     vals = valsIter.collect(Array);
     if (!vals.isEmpty()) {
       directList.push((key.value, vals[0]))
@@ -2664,7 +2664,7 @@ private fun computeMachOLayoutPure(
       continue
     };
     checkedUndefs.insert(symName);
-    candidates = archiveSymIndex.getArray(context, SKStore.SID(symName));
+    candidates = rc.getArray(archiveSymIndex, SKStore.SID(symName));
     if (!candidates.isEmpty()) {
       best = candidates[0];
       bestK = candidateKey(best);
@@ -2677,7 +2677,7 @@ private fun computeMachOLayoutPure(
         }
       };
       if (!activeSet.contains(best.objId)) {
-        archiveSummaries.maybeGet(context, SKStore.SID(best.objId)).each(s -> {
+        rc.maybeGet(archiveSummaries, SKStore.SID(best.objId)).each(s -> {
           activeIds.push(best.objId);
           activeSet.insert(best.objId);
           objById.set(best.objId, s);
@@ -3488,7 +3488,7 @@ private fun exportTrieFlagsForExp(expFlags: Int): Int {
 // `LC_DYLD_EXPORTS_TRIE` builder driven purely by SKStore `layoutDir`,
 // `fixupsDir`, and the exact `objExports` referenced by entry/GOT/dylib!
 private fun buildMachOImageMetaPure(
-  context: mutable SKStore.Context,
+  rc: mutable SKStore.ReadContext,
   config: MachOLinkConfig,
   layout: MachOLayoutPlanFile,
   objExports: SKStore.EHandle<SKStore.SID, MachOObjExportsFile>,
@@ -3503,7 +3503,7 @@ private fun buildMachOImageMetaPure(
     layout.entryObjId match {
     | None() -> linkError(`entry symbol '${config.entry}' not found`)
     | Some(eid) ->
-      ef = objExports.get(context, SKStore.SID(eid));
+      ef = rc.get(objExports, SKStore.SID(eid));
       lookupExportInfo(ef, config.entry) match {
       | Some(pair) -> pair
       | None() -> linkError(`entry symbol '${config.entry}' not found`)
@@ -3562,7 +3562,7 @@ private fun buildMachOImageMetaPure(
     absGotWrites.push((slot, absVal))
   };
   for ((slot, defObjId, symName) in layout.globalGotSpecs) {
-    objExports.maybeGet(context, SKStore.SID(defObjId)).flatMap(ef ->
+    rc.maybeGet(objExports, SKStore.SID(defObjId)).flatMap(ef ->
       lookupExportInfo(ef, symName)
     ) match {
     | Some((v, fl)) ->
@@ -3577,7 +3577,7 @@ private fun buildMachOImageMetaPure(
     }
   };
   for (oid in layout.objectIds) {
-    fixupsDir.maybeGet(context, SKStore.SID(oid)).each(ff -> {
+    rc.maybeGet(fixupsDir, SKStore.SID(oid)).each(ff -> {
       for (f in ff.fixups) allFixups.push(f)
     })
   };
@@ -4312,6 +4312,27 @@ private fun machoWriteFullAtomic(outPath: String, bytes: Array<UInt8>): void {
   machoAtomicRename(tmpPath, outPath)
 }
 
+class MachOLinkerBuilder() extends SKStore.GraphBuilder<MachOLinker> {
+  fun build(g: mutable SKStore.GraphContext): MachOLinker {
+    MachOLinker::build(g)
+  }
+}
+
+class MachOLinkerFromDirsBuilder(
+  inputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+  archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+  configDir: SKStore.EHandle<SKStore.SID, MachOLinkConfig>,
+) extends SKStore.GraphBuilder<MachOLinker> {
+  fun build(g: mutable SKStore.GraphContext): MachOLinker {
+    MachOLinker::buildFromDirs(
+      g,
+      this.inputs,
+      this.archiveInputs,
+      this.configDir,
+    )
+  }
+}
+
 class MachOLinker(
   inputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
   archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
@@ -4329,38 +4350,11 @@ class MachOLinker(
   errorsDir: SKStore.EHandle<SKStore.SID, FilinGraphStatus>,
   diskSync: SKStore.EHandle<SKStore.SID, MachODiskSyncFile>,
 ) extends SKStore.File {
-  static fun openOrCreate(context: mutable SKStore.Context): MachOLinker {
-    context.getPersistent("FILIN_MACHO_LINKER") match {
-    | Some(f) -> MachOLinker::type(f)
-    | None() ->
-      l = static::create(context);
-      context.setPersistent("FILIN_MACHO_LINKER", l);
-      l
-    }
-  }
-
   static fun create(context: mutable SKStore.Context): MachOLinker {
-    inputs = context.mkdir(
-      SKStore.SID::keyType,
-      ObjectBytesFile::type,
-      SKStore.DirName::create("/filin_macho/inputs/"),
-      Array[],
-    );
-    archiveInputs = context.mkdir(
-      SKStore.SID::keyType,
-      ObjectBytesFile::type,
-      SKStore.DirName::create("/filin_macho/archive_inputs/"),
-      Array[],
-    );
-    configDir = context.mkdir(
-      SKStore.SID::keyType,
-      MachOLinkConfig::type,
-      SKStore.DirName::create("/filin_macho/config/"),
-      Array[],
-    );
-    linker = static::createFromDirs(context, inputs, archiveInputs, configDir);
-    context.update();
-    linker
+    MachOLinkerBuilder().reconcile(context){
+      scopeName => SKStore.DirName::create("/filin_macho_scope/"),
+      force => true,
+    }
   }
 
   static fun createFromDirs(
@@ -4369,19 +4363,55 @@ class MachOLinker(
     archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
     configDir: SKStore.EHandle<SKStore.SID, MachOLinkConfig>,
   ): MachOLinker {
-    parsed = inputs.map(
+    MachOLinkerFromDirsBuilder(inputs, archiveInputs, configDir).reconcile(
+      context,
+    ){
+      scopeName => SKStore.DirName::create("/filin_macho_scope/"),
+      settle => false,
+    }
+  }
+
+  static fun build(g: mutable SKStore.GraphContext): MachOLinker {
+    inputs = g.input(
+      SKStore.SID::keyType,
+      ObjectBytesFile::type,
+      SKStore.DirName::create("/filin_macho/inputs/"),
+      Array[],
+    );
+    archiveInputs = g.input(
+      SKStore.SID::keyType,
+      ObjectBytesFile::type,
+      SKStore.DirName::create("/filin_macho/archive_inputs/"),
+      Array[],
+    );
+    configDir = g.input(
+      SKStore.SID::keyType,
+      MachOLinkConfig::type,
+      SKStore.DirName::create("/filin_macho/config/"),
+      Array[],
+    );
+    static::buildFromDirs(g, inputs, archiveInputs, configDir)
+  }
+
+  static fun buildFromDirs(
+    g: mutable SKStore.GraphContext,
+    inputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+    archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+    configDir: SKStore.EHandle<SKStore.SID, MachOLinkConfig>,
+  ): MachOLinker {
+    parsed = g.map(
+      inputs,
       SKStore.SID::keyType,
       MachOParsedResult::castFile,
-      context,
       SKStore.DirName::create("/filin_macho/parsed/"),
-      (_ctx, writer, key, values) ~> {
+      (rc, writer, key, values) ~> {
         inp = values.first;
         inp.error match {
         | Some(err) -> writer.set(key, MachOParsedErr(err))
         | None() ->
           res = try {
             raw = if (isLlvmBitcode(inp.bytes)) {
-              cfgOpt = configDir.maybeGet(_ctx, SKStore.SID("config"));
+              cfgOpt = rc.maybeGet(configDir, SKStore.SID("config"));
               tripleStr = cfgOpt.map(c -> c.ltoTargetTriple).default("");
               tripleOpt = if (tripleStr.isEmpty()) None() else Some(tripleStr);
               optLevel = cfgOpt.map(c -> c.ltoOptLevel).default("-O2");
@@ -4406,25 +4436,24 @@ class MachOLinker(
         }
       },
     );
-    parsedFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin_macho/feeds/parsed/"),
+    parsedFeed = g.feed(
       parsed,
+      Some(SKStore.DirName::create("/filin_macho/feeds/parsed/")),
       10,
     );
-    archiveParsed = archiveInputs.map(
+    archiveParsed = g.map(
+      archiveInputs,
       SKStore.SID::keyType,
       MachOParsedResult::castFile,
-      context,
       SKStore.DirName::create("/filin_macho/archive_parsed/"),
-      (_ctx, writer, key, values) ~> {
+      (rc, writer, key, values) ~> {
         inp = values.first;
         inp.error match {
         | Some(err) -> writer.set(key, MachOParsedErr(err))
         | None() ->
           res = try {
             raw = if (isLlvmBitcode(inp.bytes)) {
-              cfgOpt = configDir.maybeGet(_ctx, SKStore.SID("config"));
+              cfgOpt = rc.maybeGet(configDir, SKStore.SID("config"));
               tripleStr = cfgOpt.map(c -> c.ltoTargetTriple).default("");
               tripleOpt = if (tripleStr.isEmpty()) None() else Some(tripleStr);
               optLevel = cfgOpt.map(c -> c.ltoOptLevel).default("-O2");
@@ -4449,12 +4478,12 @@ class MachOLinker(
         }
       },
     );
-    archiveSymIndex = archiveParsed.map(
+    archiveSymIndex = g.map(
+      archiveParsed,
       SKStore.SID::keyType,
       MachODefinedSymFile::type,
-      context,
       SKStore.DirName::create("/filin_macho/archive_sym_index/"),
-      (_ctx, writer, key, values) ~> {
+      (_rc, writer, key, values) ~> {
         values.first match {
         | MachOObjectFile(obj, _) ->
           for ((si, sym) in obj.symbols.items()) {
@@ -4478,16 +4507,16 @@ class MachOLinker(
         }
       },
     );
-    objSummaries = parsed.map(
+    objSummaries = g.map(
+      parsed,
       SKStore.SID::keyType,
       MachOObjSummaryFile::type,
-      context,
       SKStore.DirName::create("/filin_macho/obj_summaries/"),
-      (ctx, writer, key, values) ~> {
+      (rc, writer, key, values) ~> {
         values.first match {
         | ef @ MachOObjectFile _ ->
-          slack = configDir
-            .maybeGet(ctx, SKStore.SID("config"))
+          slack = rc
+            .maybeGet(configDir, SKStore.SID("config"))
             .map(c -> c.slotSlack)
             .default(256);
           writer.set(key, summarizeMachOObject(ef, slack))
@@ -4495,16 +4524,16 @@ class MachOLinker(
         }
       },
     );
-    archiveSummaries = archiveParsed.map(
+    archiveSummaries = g.map(
+      archiveParsed,
       SKStore.SID::keyType,
       MachOObjSummaryFile::type,
-      context,
       SKStore.DirName::create("/filin_macho/archive_summaries/"),
-      (ctx, writer, key, values) ~> {
+      (rc, writer, key, values) ~> {
         values.first match {
         | ef @ MachOObjectFile _ ->
-          slack = configDir
-            .maybeGet(ctx, SKStore.SID("config"))
+          slack = rc
+            .maybeGet(configDir, SKStore.SID("config"))
             .map(c -> c.slotSlack)
             .default(256);
           writer.set(key, summarizeMachOObject(ef, slack))
@@ -4517,15 +4546,14 @@ class MachOLinker(
     // Direct object errors abort the link unconditionally. For lazy archive
     // members, propagate fallback errors (e.g. LLVM bitcode) so the linker
     // falls back to ld64.lld rather than silently dropping required symbols.
-    parseErrors = SKStore.EHandle::multiMap(
+    parseErrors = g.multiMap(
       SKStore.SID::keyType,
       FilinGraphStatus::castFile,
-      context,
       Array[
         (
           asFileHandle(parsed.dirName),
           (
-            (_ctx, writer, key, values) ~> {
+            (_rc, writer, key, values) ~> {
               MachOParsedResult::castFile(values.first) match {
               | MachOParsedErr(err) ->
                 writer.set(SKStore.SID(`obj:${key.value}`), err)
@@ -4538,15 +4566,17 @@ class MachOLinker(
         (
           asFileHandle(archiveParsed.dirName),
           (
-            (_ctx, writer, key, values) ~> {
+            (_rc, writer, key, values) ~> {
               MachOParsedResult::castFile(values.first) match {
               | MachOParsedErr(err @ FilinGraphFallback _) ->
                 writer.set(SKStore.SID(`ar:${key.value}`), err)
               | MachOParsedErr(FilinGraphFailed(msg)) ->
-                writer.set(
-                  SKStore.SID(`ar:${key.value}`),
-                  FilinGraphFallback(msg),
-                )
+                err: FilinGraphStatus = if (!key.value.contains("#")) {
+                  FilinGraphFailed(msg)
+                } else {
+                  FilinGraphFallback(msg)
+                };
+                writer.set(SKStore.SID(`ar:${key.value}`), err)
               | _ -> void
               }
             },
@@ -4556,14 +4586,14 @@ class MachOLinker(
       ],
       SKStore.DirName::create("/filin_macho/parse_errors/"),
     );
-    layoutDir = configDir.map(
+    layoutDir = g.map(
+      configDir,
       SKStore.SID::keyType,
       MachOLayoutResult::castFile,
-      context,
       SKStore.DirName::create("/filin_macho/layout/"),
-      (ctx, writer, _key, values) ~> {
+      (rc, writer, _key, values) ~> {
         firstParseErr: ?FilinGraphStatus = None();
-        for ((_, errs) in parseErrors.items(ctx)) {
+        for ((_, errs) in rc.items(parseErrors)) {
           for (e in errs) {
             if (firstParseErr.isNone()) !firstParseErr = Some(e)
           }
@@ -4573,7 +4603,7 @@ class MachOLinker(
         | None() ->
           res = try {
             computeMachOLayoutPure(
-              ctx,
+              rc,
               values.first,
               objSummaries,
               archiveSummaries,
@@ -4586,12 +4616,12 @@ class MachOLinker(
         }
       },
     );
-    secLayouts = layoutDir.map(
+    secLayouts = g.map(
+      layoutDir,
       SKStore.SID::keyType,
       MachOSecLayoutFile::type,
-      context,
       SKStore.DirName::create("/filin_macho/sec_layouts/"),
-      (_ctx, writer, _key, values) ~> {
+      (_rc, writer, _key, values) ~> {
         values.first match {
         | plan @ MachOLayoutPlanFile _ ->
           for ((oid, sl) in plan.secLayouts) {
@@ -4601,18 +4631,17 @@ class MachOLinker(
         }
       },
     );
-    objExports = SKStore.EHandle::multiMap(
+    objExports = g.multiMap(
       SKStore.SID::keyType,
       MachOObjExportsFile::type,
-      context,
       Array[
         (
           asFileHandle(parsed.dirName),
           (
-            (ctx, writer, key, values) ~> {
+            (rc, writer, key, values) ~> {
               MachOParsedResult::castFile(values.first) match {
               | ef @ MachOObjectFile _ ->
-                secLayouts.maybeGet(ctx, key).each(sl ->
+                rc.maybeGet(secLayouts, key).each(sl ->
                   writer.set(key, computeMachOObjExportsPure(ef.obj, sl))
                 )
               | MachOParsedErr _ -> void
@@ -4624,10 +4653,10 @@ class MachOLinker(
         (
           asFileHandle(archiveParsed.dirName),
           (
-            (ctx, writer, key, values) ~> {
+            (rc, writer, key, values) ~> {
               MachOParsedResult::castFile(values.first) match {
               | ef @ MachOObjectFile _ ->
-                secLayouts.maybeGet(ctx, key).each(sl ->
+                rc.maybeGet(secLayouts, key).each(sl ->
                   writer.set(key, computeMachOObjExportsPure(ef.obj, sl))
                 )
               | MachOParsedErr _ -> void
@@ -4639,7 +4668,7 @@ class MachOLinker(
         (
           asFileHandle(layoutDir.dirName),
           (
-            (_ctx, writer, _key, values) ~> {
+            (_rc, writer, _key, values) ~> {
               MachOLayoutResult::castFile(values.first) match {
               | plan @ MachOLayoutPlanFile _ ->
                 writer.set(SKStore.SID("__dyn__"), plan.dynExports);
@@ -4658,27 +4687,25 @@ class MachOLinker(
       ],
       SKStore.DirName::create("/filin_macho/obj_exports/"),
     );
-    objExportsFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin_macho/feeds/obj_exports/"),
+    objExportsFeed = g.feed(
       objExports,
+      Some(SKStore.DirName::create("/filin_macho/feeds/obj_exports/")),
       10,
     );
-    relocated = SKStore.EHandle::multiMap(
+    relocated = g.multiMap(
       SKStore.SID::keyType,
       MachORelocatedResult::castFile,
-      context,
       Array[
         (
           parsed,
           (
-            (ctx, writer, key, values) ~> {
+            (rc, writer, key, values) ~> {
               values.first match {
               | ef @ MachOObjectFile _ ->
-                secLayouts.maybeGet(ctx, key).each(layout -> {
+                rc.maybeGet(secLayouts, key).each(layout -> {
                   res = try {
                     relocateMachOObjectReactive(
-                      ctx,
+                      rc,
                       ef.rawBytes,
                       ef.obj,
                       layout,
@@ -4698,13 +4725,13 @@ class MachOLinker(
         (
           archiveParsed,
           (
-            (ctx, writer, key, values) ~> {
+            (rc, writer, key, values) ~> {
               values.first match {
               | ef @ MachOObjectFile _ ->
-                secLayouts.maybeGet(ctx, key).each(layout -> {
+                rc.maybeGet(secLayouts, key).each(layout -> {
                   res = try {
                     relocateMachOObjectReactive(
-                      ctx,
+                      rc,
                       ef.rawBytes,
                       ef.obj,
                       layout,
@@ -4724,18 +4751,17 @@ class MachOLinker(
       ],
       SKStore.DirName::create("/filin_macho/relocated/"),
     );
-    relocatedFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin_macho/feeds/relocated/"),
+    relocatedFeed = g.feed(
       relocated,
+      Some(SKStore.DirName::create("/filin_macho/feeds/relocated/")),
       10,
     );
-    fixupsDir = relocated.map(
+    fixupsDir = g.map(
+      relocated,
       SKStore.SID::keyType,
       MachOFixupsFile::type,
-      context,
       SKStore.DirName::create("/filin_macho/fixups/"),
-      (_ctx, writer, key, values) ~> {
+      (_rc, writer, key, values) ~> {
         values.first match {
         | ro @ MachORelocatedObjectFile _ ->
           writer.set(key, MachOFixupsFile(ro.dataFixups))
@@ -4743,19 +4769,19 @@ class MachOLinker(
         }
       },
     );
-    imageMetaDir = layoutDir.map(
+    imageMetaDir = g.map(
+      layoutDir,
       SKStore.SID::keyType,
       MachOImageMetaResult::castFile,
-      context,
       SKStore.DirName::create("/filin_macho/image_meta/"),
-      (ctx, writer, _key, values) ~> {
+      (rc, writer, _key, values) ~> {
         values.first match {
         | MachOLayoutErr(err) ->
           writer.set(SKStore.SID("meta"), MachOImageMetaErr(err))
         | plan @ MachOLayoutPlanFile _ ->
-          cfg = configDir.get(ctx, SKStore.SID("config"));
+          cfg = rc.get(configDir, SKStore.SID("config"));
           res = try {
-            buildMachOImageMetaPure(ctx, cfg, plan, objExports, fixupsDir)
+            buildMachOImageMetaPure(rc, cfg, plan, objExports, fixupsDir)
           } catch {
           | exn -> MachOImageMetaErr(filinStatusFromExn(exn))
           };
@@ -4763,21 +4789,19 @@ class MachOLinker(
         }
       },
     );
-    imageMetaFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin_macho/feeds/image_meta/"),
+    imageMetaFeed = g.feed(
       imageMetaDir,
+      Some(SKStore.DirName::create("/filin_macho/feeds/image_meta/")),
       10,
     );
-    errorsDir = SKStore.EHandle::multiMap(
+    errorsDir = g.multiMap(
       SKStore.SID::keyType,
       FilinGraphStatus::castFile,
-      context,
       Array[
         (
           asFileHandle(parseErrors.dirName),
           (
-            (_ctx, writer, key, values) ~> {
+            (_rc, writer, key, values) ~> {
               writer.set(key, FilinGraphStatus::castFile(values.first))
             },
             None(),
@@ -4786,7 +4810,7 @@ class MachOLinker(
         (
           asFileHandle(layoutDir.dirName),
           (
-            (_ctx, writer, key, values) ~> {
+            (_rc, writer, key, values) ~> {
               MachOLayoutResult::castFile(values.first) match {
               | MachOLayoutErr(err) ->
                 writer.set(SKStore.SID(`layout:${key.value}`), err)
@@ -4799,7 +4823,7 @@ class MachOLinker(
         (
           asFileHandle(relocated.dirName),
           (
-            (_ctx, writer, key, values) ~> {
+            (_rc, writer, key, values) ~> {
               MachORelocatedResult::castFile(values.first) match {
               | MachORelocatedErr(err) ->
                 writer.set(SKStore.SID(`reloc:${key.value}`), err)
@@ -4812,7 +4836,7 @@ class MachOLinker(
         (
           asFileHandle(imageMetaDir.dirName),
           (
-            (_ctx, writer, key, values) ~> {
+            (_rc, writer, key, values) ~> {
               MachOImageMetaResult::castFile(values.first) match {
               | MachOImageMetaErr(err) ->
                 writer.set(SKStore.SID(`meta:${key.value}`), err)
@@ -4825,7 +4849,7 @@ class MachOLinker(
       ],
       SKStore.DirName::create("/filin_macho/errors/"),
     );
-    diskSync = context.mkdir(
+    diskSync = g.input(
       SKStore.SID::keyType,
       MachODiskSyncFile::type,
       SKStore.DirName::create("/filin_macho/disk_sync/"),
@@ -4935,21 +4959,68 @@ class MachOLinker(
     _ = this.putArchiveFileTracked(context, archivePath, wholeArchive)
   }
 
-  private static fun getDiskSync(
+  private fun getDiskSync(
     context: readonly SKStore.Context,
   ): ?MachODiskSyncFile {
-    context.getPersistent("FILIN_MACHO_DISK_SYNC") match {
-    | Some(f @ MachODiskSyncFile _) -> Some(f)
-    | _ -> None()
-    }
+    this.diskSync.unsafeMaybeGet(context, SKStore.SID("last"))
+  }
+
+  fun diskFeedNames(): Array<SKStore.DirName> {
+    Array[
+      this.imageMetaFeed.dirName,
+      this.relocatedFeed.dirName,
+      this.objExportsFeed.dirName,
+    ]
+  }
+
+  fun flushPostCommit(
+    snap: readonly SKStore.Context,
+    outPath: String,
+    tick: SKStore.Tick,
+  ): (Bool, mutable SKStore.TxContext ~> void) {
+    hadSync = this.getDiskSync(snap).isSome();
+    ctx = snap.mclone();
+    try {
+      this.flushToFile(ctx, outPath)
+    } catch {
+    | exn ->
+      if (hadSync && this.getDiskSync(ctx).isNone()) {
+        throw DiskSyncClearedError(exn)
+      };
+      throw exn
+    };
+    inc = this.lastLinkWasIncremental(ctx);
+    syncOpt = this.getDiskSync(ctx);
+    (
+      inc,
+      tx ~> {
+        this.ackDiskFeeds(tx.unsafeContext(), tick);
+        syncOpt.each(sync -> tx.set(this.diskSync, SKStore.SID("last"), sync))
+      },
+    )
+  }
+
+  private fun ackDiskFeeds(
+    context: mutable SKStore.Context,
+    tick: SKStore.Tick,
+  ): void {
+    this.imageMetaFeed.ack(context, "disk", tick);
+    this.relocatedFeed.ack(context, "disk", tick);
+    this.objExportsFeed.ack(context, "disk", tick);
   }
 
   fun clearDiskSync(ctx: mutable SKStore.Context): void {
-    ctx.removePersistent("FILIN_MACHO_DISK_SYNC")
+    this.imageMetaFeed.removeCursor(ctx, "disk");
+    this.relocatedFeed.removeCursor(ctx, "disk");
+    this.objExportsFeed.removeCursor(ctx, "disk");
+    this.diskSync.writeArray(ctx, SKStore.SID("last"), Array[]);
+    if (ctx.currentArrow().isNone()) {
+      ctx.update()
+    }
   }
 
-  fun lastLinkWasIncremental(context: mutable SKStore.Context): Bool {
-    static::getDiskSync(context).map(c -> c.wasIncremental).default(false)
+  fun lastLinkWasIncremental(context: readonly SKStore.Context): Bool {
+    this.getDiskSync(context).map(c -> c.wasIncremental).default(false)
   }
 
   private fun getRelocatedOk(
@@ -5060,18 +5131,25 @@ class MachOLinker(
     | None() -> (-1, -1, -1)
     };
     fp = computeMachOFileFingerprint(outPath, sz).default(Array<UInt8>[]);
-    context.setPersistent(
-      "FILIN_MACHO_DISK_SYNC",
-      MachODiskSyncFile(
-        canonOut,
-        sz,
-        mt,
-        ct,
-        fp,
-        context.getTick(),
-        wasIncremental,
-      ),
-    )
+    this.diskSync.writeArray(
+      context,
+      SKStore.SID("last"),
+      Array[
+        MachODiskSyncFile(
+          canonOut,
+          sz,
+          mt,
+          ct,
+          fp,
+          context.getTick(),
+          wasIncremental,
+        ),
+      ],
+    );
+    if (context.currentArrow().isNone()) {
+      context.update()
+    };
+    this.ackDiskFeeds(context, context.getTick())
   }
 
   private fun assembleFullImage(
@@ -5184,7 +5262,7 @@ class MachOLinker(
       linkError("missing Mach-O image meta")
     };
     canonOut = canonicalizeMachOPath(outPath);
-    prevSync = static::getDiskSync(context);
+    prevSync = this.getDiskSync(context);
     canPatchInPlace = prevSync match {
     | Some(st) if (st.outPath == canonOut && FileSystem.exists(outPath)) ->
       // Check `(size, mtime, ctime)` + content fingerprint before patching
@@ -5204,7 +5282,7 @@ class MachOLinker(
         | None() -> false
         });
       if (fpMatches) {
-        this.imageMetaFeed.changesAfter(context, st.lastDiskTick) match {
+        this.imageMetaFeed.pending(context, "disk") match {
         | SKStore.FeedDelta(mks, _) -> mks.isEmpty()
         | SKStore.FeedReset _ -> false
         }
@@ -5215,9 +5293,8 @@ class MachOLinker(
     };
 
     if (canPatchInPlace) {
-      st = prevSync.fromSome();
-      relocRes = this.relocatedFeed.changesAfter(context, st.lastDiskTick);
-      expRes = this.objExportsFeed.changesAfter(context, st.lastDiskTick);
+      relocRes = this.relocatedFeed.pending(context, "disk");
+      expRes = this.objExportsFeed.pending(context, "disk");
       (relocRes, expRes) match {
       | (SKStore.FeedDelta(rks, _), SKStore.FeedDelta(eks, _)) ->
         relocChanged = rks.collect(Array);

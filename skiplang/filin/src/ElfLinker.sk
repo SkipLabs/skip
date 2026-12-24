@@ -1802,14 +1802,14 @@ private fun lookupLocalGot(
 
 // Build a flat lookup index over a set of `ElfObjExportsFile` dependencies.
 private fun loadDepExports(
-  ctx: mutable SKStore.Context,
+  ctx: mutable SKStore.ReadContext,
   depObjIds: Array<String>,
   objExports: SKStore.EHandle<SKStore.SID, ElfObjExportsFile>,
 ): (Array<ElfObjExportsFile>, mutable UnorderedMap<String, Int>) {
   expFiles = Vector::mcreate(depObjIds.size());
   totalNames = 0;
   for (depId in depObjIds) {
-    objExports.maybeGet(ctx, SKStore.SID(depId)).each(ef -> {
+    ctx.maybeGet(objExports, SKStore.SID(depId)).each(ef -> {
       expFiles.push(ef);
       !totalNames = totalNames + ef.names.size()
     })
@@ -1829,7 +1829,7 @@ private fun loadDepExports(
 // Reads `secLayouts[objId]` and ONLY the `objExports[depObjId]` of the defining
 // objects that `objId` actually imports from -> O(|deps|) SKStore edges!
 private fun relocateElfObjectReactive(
-  ctx: mutable SKStore.Context,
+  ctx: mutable SKStore.ReadContext,
   rawBytes: Array<UInt8>,
   obj: ElfObject,
   layout: ElfSecLayoutFile,
@@ -2647,15 +2647,15 @@ private fun collectEhProtectedSections(
 }
 
 private fun lookupParsedElfObject(
-  context: mutable SKStore.Context,
+  context: mutable SKStore.ReadContext,
   parsed: SKStore.EHandle<SKStore.SID, ElfParsedResult>,
   archiveParsed: SKStore.EHandle<SKStore.SID, ElfParsedResult>,
   objId: String,
 ): ?ElfObjectFile {
-  parsed.maybeGet(context, SKStore.SID(objId)) match {
+  context.maybeGet(parsed, SKStore.SID(objId)) match {
   | Some(ef @ ElfObjectFile _) -> Some(ef)
   | _ ->
-    archiveParsed.maybeGet(context, SKStore.SID(objId)) match {
+    context.maybeGet(archiveParsed, SKStore.SID(objId)) match {
     | Some(ef @ ElfObjectFile _) -> Some(ef)
     | _ -> None()
     }
@@ -3571,7 +3571,7 @@ private fun isElfObjPackEnabled(config: ElfLinkConfig): Bool {
 }
 
 private fun collectExternalEhProtectedSecs(
-  context: mutable SKStore.Context,
+  context: mutable SKStore.ReadContext,
   obj: ElfObjSummaryFile,
   ehExternalFdeTargetsDir: SKStore.EHandle<SKStore.SID, SKStore.VoidFile>,
 ): UnorderedSet<Int> {
@@ -3580,7 +3580,7 @@ private fun collectExternalEhProtectedSecs(
     shndx = d.i2;
     if (shndx > 0 && shndx < obj.sections.size()) {
       if (
-        ehExternalFdeTargetsDir.maybeGet(context, SKStore.SID(d.i1)).isSome()
+        context.maybeGet(ehExternalFdeTargetsDir, SKStore.SID(d.i1)).isSome()
       ) {
         out.insert(shndx)
       }
@@ -3590,7 +3590,7 @@ private fun collectExternalEhProtectedSecs(
 }
 
 private fun buildObjLocalPackPure(
-  context: mutable SKStore.Context,
+  context: mutable SKStore.ReadContext,
   config: ElfLinkConfig,
   obj: ElfObjSummaryFile,
   liveMask: Array<Bool>,
@@ -3623,8 +3623,8 @@ private fun buildObjLocalPackPure(
   };
   checkExactIcf = (si: Int, canonOid: String, canonSidx: Int) -> {
     (
-      icfSecPayloadsDir.maybeGet(context, ELKSec(obj.id, si)),
-      icfSecPayloadsDir.maybeGet(context, ELKSec(canonOid, canonSidx)),
+      context.maybeGet(icfSecPayloadsDir, ELKSec(obj.id, si)),
+      context.maybeGet(icfSecPayloadsDir, ELKSec(canonOid, canonSidx)),
     ) match {
     | (Some(pA), Some(pB)) ->
       pA.isExec == pB.isExec &&
@@ -3649,7 +3649,7 @@ private fun buildObjLocalPackPure(
     isFolded = false;
     if (config.icfAll && !extEhProtectedSecs.contains(si)) {
       sec.icfKey.each(k -> {
-        icfWinnersDir.maybeGet(context, SKStore.SID(k.toStringHex())).each(w -> {
+        context.maybeGet(icfWinnersDir, SKStore.SID(k.toStringHex())).each(w -> {
           if (
             (w.objId != obj.id || w.secIdx != si) &&
             checkExactIcf(si, w.objId, w.secIdx)
@@ -3686,7 +3686,7 @@ private fun buildObjLocalPackPure(
     isFolded = false;
     if (config.icfAll && !extEhProtectedSecs.contains(si)) {
       sec.icfKey.each(k -> {
-        icfWinnersDir.maybeGet(context, SKStore.SID(k.toStringHex())).each(w -> {
+        context.maybeGet(icfWinnersDir, SKStore.SID(k.toStringHex())).each(w -> {
           if (
             (w.objId != obj.id || w.secIdx != si) &&
             checkExactIcf(si, w.objId, w.secIdx)
@@ -3721,7 +3721,7 @@ private fun buildObjLocalPackPure(
 }
 
 private fun buildObjLayoutInputPure(
-  context: mutable SKStore.Context,
+  context: mutable SKStore.ReadContext,
   config: ElfLinkConfig,
   activeObj: ElfActiveObjFile,
   obj: ElfObjSummaryFile,
@@ -3739,7 +3739,7 @@ private fun buildObjLayoutInputPure(
   >[];
   for ((srcSec, nm, isWeak, rf) in obj.extRefEdges) {
     if (srcSec < 0 || srcSec >= liveMask.size() || !liveMask[srcSec]) continue;
-    globalDefDir.maybeGet(context, SKStore.SID(nm)) match {
+    context.maybeGet(globalDefDir, SKStore.SID(nm)) match {
     | Some(def @ ElfGlobalDefWinner _) ->
       isPreemptible =
         config.shared &&
@@ -3793,7 +3793,7 @@ private fun buildObjLayoutInputPure(
       defInfo: ?(String, Int) = if (isLocal) {
         None()
       } else {
-        globalDefDir.maybeGet(context, SKStore.SID(nm)) match {
+        context.maybeGet(globalDefDir, SKStore.SID(nm)) match {
         | Some(def @ ElfGlobalDefWinner _) -> Some((def.objId, def.shndx))
         | _ -> None()
         }
@@ -3830,7 +3830,7 @@ private fun buildObjLayoutInputPure(
     };
     wantShared = elfSymExportedToDynsym(config, nm, vis);
     if (wantShared || isCom) {
-      globalDefDir.maybeGet(context, SKStore.SID(nm)) match {
+      context.maybeGet(globalDefDir, SKStore.SID(nm)) match {
       | Some(w @ ElfGlobalDefWinner _) if (w.objId == obj.id) ->
         if (
           wantShared &&
@@ -3919,7 +3919,7 @@ private fun buildObjLayoutInputPure(
 }
 
 private fun buildObjSecLayoutPure(
-  context: mutable SKStore.Context,
+  context: mutable SKStore.ReadContext,
   activeObj: ElfActiveObjFile,
   obj: ElfObjSummaryFile,
   base: ElfSecBaseLayoutFile,
@@ -3945,7 +3945,7 @@ private fun buildObjSecLayoutPure(
     ) {
       continue
     };
-    globalDefDir.maybeGet(context, SKStore.SID(nm)) match {
+    context.maybeGet(globalDefDir, SKStore.SID(nm)) match {
     | Some(def @ ElfGlobalDefWinner _) -> deps.insert(def.objId)
     | _ ->
       if (
@@ -3972,10 +3972,10 @@ private fun buildObjSecLayoutPure(
       continue
     };
     if (seenWin.contains(nm)) continue;
-    globalDefDir.maybeGet(context, SKStore.SID(nm)) match {
+    context.maybeGet(globalDefDir, SKStore.SID(nm)) match {
     | Some(w @ ElfGlobalDefWinner _) if (w.objId == obj.id) ->
       seenWin.insert(nm);
-      symLayoutAttrsDir.maybeGet(context, SKStore.SID(nm)) match {
+      context.maybeGet(symLayoutAttrsDir, SKStore.SID(nm)) match {
       | Some(a) ->
         winners.push(
           (
@@ -4005,18 +4005,18 @@ private fun buildObjSecLayoutPure(
   ) = localPackOpt match {
   | Some(lp) if (base.useObjPack && lp.active) ->
     (myRxOff, myRxCap, myRoOff, myRoCap) = if (base.useSlotAlloc) {
-      slotAllocByObjDir.maybeGet(context, SKStore.SID(obj.id)) match {
+      context.maybeGet(slotAllocByObjDir, SKStore.SID(obj.id)) match {
       | Some(al) -> (al.rxOff, al.rxCap, al.roOff, al.roCap)
       | None() ->
-        myPrefix = objPackSlotScan.prefixBefore(
-          context,
+        myPrefix = context.prefixBefore(
+          objPackSlotScan,
           ElfCliRankKey(activeObj.cliRank),
         );
         (myPrefix.rxBytes, lp.rxSlot, myPrefix.roBytes, lp.roSlot)
       }
     } else {
-      myPrefix = objPackSlotScan.prefixBefore(
-        context,
+      myPrefix = context.prefixBefore(
+        objPackSlotScan,
         ElfCliRankKey(activeObj.cliRank),
       );
       (myPrefix.rxBytes, lp.rxSlot, myPrefix.roBytes, lp.roSlot)
@@ -4031,9 +4031,9 @@ private fun buildObjSecLayoutPure(
       m = mutable UnorderedMap<Int, Int>[];
       for ((si, canonOid, canonSidx) in lp.foldedTargets) {
         (
-          secBaseLayoutsDir.maybeGet(context, SKStore.SID(canonOid)),
-          objLocalPackDir.maybeGet(context, SKStore.SID(canonOid)),
-          activeObjsById.maybeGet(context, SKStore.SID(canonOid)),
+          context.maybeGet(secBaseLayoutsDir, SKStore.SID(canonOid)),
+          context.maybeGet(objLocalPackDir, SKStore.SID(canonOid)),
+          context.maybeGet(activeObjsById, SKStore.SID(canonOid)),
         ) match {
         | (
           Some(cBase),
@@ -4041,18 +4041,18 @@ private fun buildObjSecLayoutPure(
           Some(cAo),
         ) if (canonSidx >= 0 && canonSidx < cPack.secKind.size()) ->
           (cRxOff, cRoOff) = if (cBase.useSlotAlloc) {
-            slotAllocByObjDir.maybeGet(context, SKStore.SID(canonOid)) match {
+            context.maybeGet(slotAllocByObjDir, SKStore.SID(canonOid)) match {
             | Some(cal) -> (cal.rxOff, cal.roOff)
             | None() ->
-              cPrefix = objPackSlotScan.prefixBefore(
-                context,
+              cPrefix = context.prefixBefore(
+                objPackSlotScan,
                 ElfCliRankKey(cAo.cliRank),
               );
               (cPrefix.rxBytes, cPrefix.roBytes)
             }
           } else {
-            cPrefix = objPackSlotScan.prefixBefore(
-              context,
+            cPrefix = context.prefixBefore(
+              objPackSlotScan,
               ElfCliRankKey(cAo.cliRank),
             );
             (cPrefix.rxBytes, cPrefix.roBytes)
@@ -4168,7 +4168,7 @@ private fun buildObjSecLayoutPure(
 }
 
 private fun buildObjWinnersPure(
-  context: mutable SKStore.Context,
+  context: mutable SKStore.ReadContext,
   obj: ElfObjSummaryFile,
   discMask: Array<Bool>,
   globalDefDir: SKStore.EHandle<SKStore.SID, ElfGlobalDefResult>,
@@ -4187,7 +4187,7 @@ private fun buildObjWinnersPure(
       continue
     };
     if (seen.contains(nm)) continue;
-    globalDefDir.maybeGet(context, SKStore.SID(nm)) match {
+    context.maybeGet(globalDefDir, SKStore.SID(nm)) match {
     | Some(w @ ElfGlobalDefWinner _) if (w.objId == obj.id && w.symIdx == si) ->
       seen.insert(nm);
       vec.push((nm, si, w.isCom, if (w.isCom) w.size else -1))
@@ -4201,7 +4201,7 @@ private fun buildObjWinnersPure(
 // per-object `ElfObjLayoutInputFile`s (cut off in O(1) when defined symbols
 // are added/renamed inside quantized slots!).
 private fun computeElfLayoutFromInputs(
-  context: mutable SKStore.Context,
+  context: mutable SKStore.ReadContext,
   config: ElfLinkConfig,
   objLayoutInputs: SKStore.EHandle<SKStore.SID, ElfObjLayoutInputFile>,
   globalDefDir: SKStore.EHandle<SKStore.SID, ElfGlobalDefResult>,
@@ -4252,7 +4252,7 @@ private fun computeElfLayoutFromInputs(
   };
 
   rawObjs = mutable Vector<ElfObjLayoutInputFile>[];
-  for ((_, valsIter) in objLayoutInputs.items(context)) {
+  for ((_, valsIter) in context.items(objLayoutInputs)) {
     for (v in valsIter) rawObjs.push(v)
   };
   if (rawObjs.isEmpty()) linkError("no ELF input objects");
@@ -4265,7 +4265,7 @@ private fun computeElfLayoutFromInputs(
     | DefSymUnsupportedExpr(expr) ->
       throw FallbackRequestedError(`unsupported --defsym expression '${expr}'`)
     | DefSymAlias(canonRhs, _) ->
-      globalDefDir.maybeGet(context, SKStore.SID(canonRhs)) match {
+      context.maybeGet(globalDefDir, SKStore.SID(canonRhs)) match {
       | Some(ElfGlobalDefWinner _) -> void
       | _ ->
         throw FallbackRequestedError(
@@ -4312,7 +4312,7 @@ private fun computeElfLayoutFromInputs(
   };
   for (obj in objects) {
     for ((_, nm) in obj.ifuncRefs) {
-      globalDefDir.maybeGet(context, SKStore.SID(nm)) match {
+      context.maybeGet(globalDefDir, SKStore.SID(nm)) match {
       | Some(def @ ElfGlobalDefWinner _) ->
         if (def.symType == kSTT_GNU_IFUNC) {
           recordIfunc(nm, def.objId, def.vis)
@@ -4356,7 +4356,7 @@ private fun computeElfLayoutFromInputs(
   };
   if (config.shared) {
     for ((symName, _) in effDefSyms) {
-      globalDefDir.maybeGet(context, SKStore.SID(symName)) match {
+      context.maybeGet(globalDefDir, SKStore.SID(symName)) match {
       | Some(
         def @ ElfGlobalDefWinner _,
       ) if (
@@ -4370,8 +4370,8 @@ private fun computeElfLayoutFromInputs(
     }
   };
 
-  entryObjId: ?String = globalDefDir.maybeGet(
-    context,
+  entryObjId: ?String = context.maybeGet(
+    globalDefDir,
     SKStore.SID(config.entry),
   ) match {
   | Some(def @ ElfGlobalDefWinner _) ->
@@ -4499,7 +4499,7 @@ private fun computeElfLayoutFromInputs(
       ) {
         continue
       };
-      globalDefDir.maybeGet(context, SKStore.SID(symName)) match {
+      context.maybeGet(globalDefDir, SKStore.SID(symName)) match {
       | Some(
         def @ ElfGlobalDefWinner _,
       ) if (
@@ -5232,12 +5232,12 @@ private fun computeElfLayoutFromInputs(
   useObjPackAny = isElfObjPackEnabled(config);
   useSlotAllocAny = config.useSlotAlloc && useObjPackAny;
   slotAllocMetaOpt = if (useSlotAllocAny) {
-    slotAllocMetaDir.maybeGet(context, SKStore.SID("meta"))
+    context.maybeGet(slotAllocMetaDir, SKStore.SID("meta"))
   } else {
     None()
   };
   packTot = if (useObjPackAny && slotAllocMetaOpt.isNone()) {
-    objPackSlotScan.total(context)
+    context.prefixTotal(objPackSlotScan)
   } else {
     ElfPackSlotMeasure::empty()
   };
@@ -5408,7 +5408,7 @@ private fun computeElfLayoutFromInputs(
   rwCursor = rwStart;
 
   initSymSpec = config.initSym.flatMap(snm ->
-    globalDefDir.maybeGet(context, SKStore.SID(snm)) match {
+    context.maybeGet(globalDefDir, SKStore.SID(snm)) match {
     | Some(
       w @ ElfGlobalDefWinner _,
     ) if (w.shndx != kSHN_ABS || w.alignVal != 0) ->
@@ -5417,7 +5417,7 @@ private fun computeElfLayoutFromInputs(
     }
   );
   finiSymSpec = config.finiSym.flatMap(snm ->
-    globalDefDir.maybeGet(context, SKStore.SID(snm)) match {
+    context.maybeGet(globalDefDir, SKStore.SID(snm)) match {
     | Some(
       w @ ElfGlobalDefWinner _,
     ) if (w.shndx != kSHN_ABS || w.alignVal != 0) ->
@@ -5741,7 +5741,7 @@ private fun computeElfLayoutFromInputs(
   dynTlsOffs = mutable Vector<Int>[];
   dynFlags = mutable Vector<Int>[];
   for ((nm, vaddr) in syntheticsVec) {
-    if (globalDefDir.maybeGet(context, SKStore.SID(nm)).isNone()) {
+    if (context.maybeGet(globalDefDir, SKStore.SID(nm)).isNone()) {
       gotAddr = gotSlotByGlobal
         .maybeGet(nm)
         .map(s -> gotAddrStart + s * 8)
@@ -6251,7 +6251,7 @@ private fun computeSparseTemplateDigest(
 // Pure ELF64 header, Phdrs, `.interp`, `.hash`, `.dynsym`, `.dynstr`,
 // `.rela.dyn`, `.rela.plt`, `.plt`, `.dynamic`, and `.got` builder driven purely by SKStore!
 private fun buildElfImageMetaPure(
-  context: mutable SKStore.Context,
+  context: mutable SKStore.ReadContext,
   config: ElfLinkConfig,
   layout: ElfImageLayoutFile,
   objExports: SKStore.EHandle<SKStore.SID, ElfObjExportsFile>,
@@ -6265,7 +6265,7 @@ private fun buildElfImageMetaPure(
       linkError(`entry symbol '${config.entry}' not found`)
     }
   | Some(eid) ->
-    ef = objExports.get(context, SKStore.SID(eid));
+    ef = context.get(objExports, SKStore.SID(eid));
     lookupElfExportVaddr(ef, config.entry) match {
     | Some(v) -> v
     | None() ->
@@ -6287,7 +6287,7 @@ private fun buildElfImageMetaPure(
     }
   };
   for ((slot, oid, shndx, val0, needsRel) in layout.localGotSecSpecs) {
-    vOpt = secLayouts.maybeGet(context, SKStore.SID(oid)).flatMap(sl ->
+    vOpt = context.maybeGet(secLayouts, SKStore.SID(oid)).flatMap(sl ->
       if (shndx >= 0 && shndx < sl.secVaddrs.size()) {
         Some(sl.secVaddrs[shndx] + val0)
       } else {
@@ -6302,7 +6302,7 @@ private fun buildElfImageMetaPure(
     }
   };
   for ((slot, defObjId, nm, needsRel) in layout.globalGotSpecs) {
-    vOpt = objExports.maybeGet(context, SKStore.SID(defObjId)).flatMap(ef ->
+    vOpt = context.maybeGet(objExports, SKStore.SID(defObjId)).flatMap(ef ->
       lookupElfExportAddr(ef, nm)
     );
     v = vOpt.default(0);
@@ -6313,16 +6313,16 @@ private fun buildElfImageMetaPure(
     }
   };
   for ((slot, defObjId, nm) in layout.globalGotTpSpecs) {
-    tp = objExports
-      .maybeGet(context, SKStore.SID(defObjId))
+    tp = context
+      .maybeGet(objExports, SKStore.SID(defObjId))
       .map(ef -> lookupElfExportTpOff(ef, nm))
       .default(0);
     patchU64LE(gotBytes, slot * 8, tp)
   };
   for (p in layout.localRelRelas) relRelas.push(p);
   for ((placeVaddr, defObjId, nm, addend) in layout.globalRelRelaSpecs) {
-    objExports
-      .maybeGet(context, SKStore.SID(defObjId))
+    context
+      .maybeGet(objExports, SKStore.SID(defObjId))
       .flatMap(ef -> lookupElfExportAddr(ef, nm))
       .each(tv -> relRelas.push((placeVaddr, tv + addend)))
   };
@@ -6537,7 +6537,7 @@ private fun buildElfImageMetaPure(
       sz,
       nameOff,
     ) in layout.exportedDynSyms) {
-      expOpt = objExports.maybeGet(context, SKStore.SID(oid));
+      expOpt = context.maybeGet(objExports, SKStore.SID(oid));
       // For STT_TLS symbols, `st_value` MUST be PT_TLS-relative offset (not vaddr, #13)!
       stVal = if (symType == kSTT_TLS) {
         expOpt.map(ef -> lookupElfExportTlsOff(ef, nm)).default(0)
@@ -6593,8 +6593,8 @@ private fun buildElfImageMetaPure(
       rw.writeU64LE(addend)
     };
     for ((gotTpSlotVaddr, defObjId, nm) in layout.globalTpOff64Specs) {
-      tlsOff = objExports
-        .maybeGet(context, SKStore.SID(defObjId))
+      tlsOff = context
+        .maybeGet(objExports, SKStore.SID(defObjId))
         .map(ef -> lookupElfExportTlsOff(ef, nm))
         .default(0);
       rw.writeU64LE(gotTpSlotVaddr);
@@ -6618,8 +6618,8 @@ private fun buildElfImageMetaPure(
       defObjId,
       symName,
     ) in layout.ifuncSpecs) {
-      resolverVaddr = objExports
-        .maybeGet(context, SKStore.SID(defObjId))
+      resolverVaddr = context
+        .maybeGet(objExports, SKStore.SID(defObjId))
         .flatMap(ef -> lookupElfExportVaddr(ef, symName))
         .default(0);
       rw.writeU64LE(igotSlotVaddr);
@@ -6687,16 +6687,16 @@ private fun buildElfImageMetaPure(
     };
     effInitVaddr = layout.initSymSpec match {
     | Some((oid, snm)) ->
-      objExports
-        .maybeGet(context, SKStore.SID(oid))
+      context
+        .maybeGet(objExports, SKStore.SID(oid))
         .flatMap(ef -> lookupElfExportVaddr(ef, snm))
         .default(layout.initVaddr)
     | None() -> layout.initVaddr
     };
     effFiniVaddr = layout.finiSymSpec match {
     | Some((oid, snm)) ->
-      objExports
-        .maybeGet(context, SKStore.SID(oid))
+      context
+        .maybeGet(objExports, SKStore.SID(oid))
         .flatMap(ef -> lookupElfExportVaddr(ef, snm))
         .default(layout.finiVaddr)
     | None() -> layout.finiVaddr
@@ -6956,7 +6956,7 @@ private fun computeElfTailShndxMeta(
 // only re-encode that single object; the other N-1 objects hit SKStore O(1)
 // equality cutoff!
 private fun computeElfObjSymChunk(
-  ctx: mutable SKStore.Context,
+  ctx: mutable SKStore.ReadContext,
   obj: ElfObjTailInputFile,
   sl: ElfSecLayoutFile,
   expOpt: ?ElfObjExportsFile,
@@ -7052,7 +7052,7 @@ private fun computeElfObjSymChunk(
             | Some(m) -> m
             | None() ->
               m = UnorderedMap<String, (Int, Int, Int)>::mcreate(0);
-              objExports.maybeGet(ctx, SKStore.SID("__dyn__")).each(dexp -> {
+              ctx.maybeGet(objExports, SKStore.SID("__dyn__")).each(dexp -> {
                 for ((i, nm) in dexp.names.items()) {
                   if (dexp.flags[i].and(kExpDefined) != 0) {
                     m.set(nm, (dexp.vaddrs[i], dexp.tlsOffs[i], dexp.flags[i]))
@@ -7167,7 +7167,7 @@ private fun extractDebugObjInput(
 }
 
 private fun buildMergedDebugPure(
-  context: mutable SKStore.Context,
+  context: mutable SKStore.ReadContext,
   dl: ElfDebugLayoutFile,
   debugObjInputs: SKStore.EHandle<SKStore.SID, ElfDebugObjInputFile>,
   objTailInputs: SKStore.EHandle<SKStore.SID, ElfObjTailInputFile>,
@@ -7178,7 +7178,7 @@ private fun buildMergedDebugPure(
 ): ElfMergedDebugFile {
   debugObjs = mutable Vector<ElfDebugObjInputFile>[];
   for (id in dl.objectIds) {
-    debugObjInputs.maybeGet(context, SKStore.SID(id)).each(d ->
+    context.maybeGet(debugObjInputs, SKStore.SID(id)).each(d ->
       debugObjs.push(d)
     )
   };
@@ -7196,16 +7196,16 @@ private fun buildMergedDebugPure(
   ownerIds = mutable UnorderedSet<String>[];
 
   for (dobj in debugObjs) {
-    slOpt = secLayouts.maybeGet(context, SKStore.SID(dobj.objId));
+    slOpt = context.maybeGet(secLayouts, SKStore.SID(dobj.objId));
     sl = slOpt match {
     | Some(s) -> s
     | None() -> continue
     };
     if (!sl.liveSecMask.any(b -> b)) continue;
     tiOpt = if (dobj.isArchive) {
-      archiveTailInputs.maybeGet(context, SKStore.SID(dobj.objId))
+      context.maybeGet(archiveTailInputs, SKStore.SID(dobj.objId))
     } else {
-      objTailInputs.maybeGet(context, SKStore.SID(dobj.objId))
+      context.maybeGet(objTailInputs, SKStore.SID(dobj.objId))
     };
     ti = tiOpt match {
     | Some(t) -> t
@@ -7240,7 +7240,7 @@ private fun buildMergedDebugPure(
     };
     for (nm in dobj.extRefSyms) {
       if (!needSymOwner.containsKey(nm)) {
-        debugSymOwners.maybeGet(context, SKStore.SID(nm)).each(own -> {
+        context.maybeGet(debugSymOwners, SKStore.SID(nm)).each(own -> {
           needSymOwner.set(nm, own.objId);
           ownerIds.insert(own.objId)
         })
@@ -7256,7 +7256,7 @@ private fun buildMergedDebugPure(
   );
   globalTlsOffByName = mutable UnorderedMap<String, Int>[];
   for (oid in ownerIds) {
-    objExports.maybeGet(context, SKStore.SID(oid)).each(exp -> {
+    context.maybeGet(objExports, SKStore.SID(oid)).each(exp -> {
       for ((i, nm) in exp.names.items()) {
         if (exp.flags[i].and(kExpDefined) != 0) {
           needSymOwner.maybeGet(nm) match {
@@ -7271,7 +7271,7 @@ private fun buildMergedDebugPure(
       }
     })
   };
-  objExports.maybeGet(context, SKStore.SID("__dyn__")).each(exp -> {
+  context.maybeGet(objExports, SKStore.SID("__dyn__")).each(exp -> {
     for ((i, nm) in exp.names.items()) {
       if (
         exp.flags[i].and(kExpDefined) != 0 &&
@@ -7327,6 +7327,22 @@ private fun patchElfEhPhdrSize(
   if (ehPhdrFileOff >= 0 && ehPhdrFileOff + 16 <= img.size()) {
     patchU64LE(img, ehPhdrFileOff, actualSize);
     patchU64LE(img, ehPhdrFileOff + 8, actualSize)
+  }
+}
+
+class ElfLinkerBuilder() extends SKStore.GraphBuilder<ElfLinker> {
+  fun build(g: mutable SKStore.GraphContext): ElfLinker {
+    ElfLinker::build(g)
+  }
+}
+
+class ElfLinkerFromDirsBuilder(
+  inputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+  archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+  configDir: SKStore.EHandle<SKStore.SID, ElfLinkConfig>,
+) extends SKStore.GraphBuilder<ElfLinker> {
+  fun build(g: mutable SKStore.GraphContext): ElfLinker {
+    ElfLinker::buildFromDirs(g, this.inputs, this.archiveInputs, this.configDir)
   }
 }
 
@@ -7387,38 +7403,11 @@ class ElfLinker(
   slotFreeHolesDir: SKStore.EHandle<SKStore.IID, SKStore.IntFile>,
   slotFreeHolesFeed: SKStore.FeedHandle<SKStore.IID, SKStore.IntFile>,
 ) extends SKStore.File {
-  static fun openOrCreate(context: mutable SKStore.Context): ElfLinker {
-    context.getPersistent("FILIN_ELF_LINKER") match {
-    | Some(f) -> ElfLinker::type(f)
-    | None() ->
-      l = static::create(context);
-      context.setPersistent("FILIN_ELF_LINKER", l);
-      l
-    }
-  }
-
   static fun create(context: mutable SKStore.Context): ElfLinker {
-    inputs = context.mkdir(
-      SKStore.SID::keyType,
-      ObjectBytesFile::type,
-      SKStore.DirName::create("/filin_elf/inputs/"),
-      Array[],
-    );
-    archiveInputs = context.mkdir(
-      SKStore.SID::keyType,
-      ObjectBytesFile::type,
-      SKStore.DirName::create("/filin_elf/archive_inputs/"),
-      Array[],
-    );
-    configDir = context.mkdir(
-      SKStore.SID::keyType,
-      ElfLinkConfig::type,
-      SKStore.DirName::create("/filin_elf/config/"),
-      Array[],
-    );
-    linker = static::createFromDirs(context, inputs, archiveInputs, configDir);
-    context.update();
-    linker
+    ElfLinkerBuilder().reconcile(context){
+      scopeName => SKStore.DirName::create("/filin_elf_scope/"),
+      force => true,
+    }
   }
 
   static fun createFromDirs(
@@ -7427,10 +7416,46 @@ class ElfLinker(
     archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
     configDir: SKStore.EHandle<SKStore.SID, ElfLinkConfig>,
   ): ElfLinker {
-    parsed = inputs.map(
+    ElfLinkerFromDirsBuilder(inputs, archiveInputs, configDir).reconcile(
+      context,
+    ){
+      scopeName => SKStore.DirName::create("/filin_elf_scope/"),
+      settle => false,
+    }
+  }
+
+  static fun build(g: mutable SKStore.GraphContext): ElfLinker {
+    inputs = g.input(
+      SKStore.SID::keyType,
+      ObjectBytesFile::type,
+      SKStore.DirName::create("/filin_elf/inputs/"),
+      Array[],
+    );
+    archiveInputs = g.input(
+      SKStore.SID::keyType,
+      ObjectBytesFile::type,
+      SKStore.DirName::create("/filin_elf/archive_inputs/"),
+      Array[],
+    );
+    configDir = g.input(
+      SKStore.SID::keyType,
+      ElfLinkConfig::type,
+      SKStore.DirName::create("/filin_elf/config/"),
+      Array[],
+    );
+    static::buildFromDirs(g, inputs, archiveInputs, configDir)
+  }
+
+  static fun buildFromDirs(
+    g: mutable SKStore.GraphContext,
+    inputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+    archiveInputs: SKStore.EHandle<SKStore.SID, ObjectBytesFile>,
+    configDir: SKStore.EHandle<SKStore.SID, ElfLinkConfig>,
+  ): ElfLinker {
+    parsed = g.map(
+      inputs,
       SKStore.SID::keyType,
       ElfParsedResult::castFile,
-      context,
       SKStore.DirName::create("/filin_elf/parsed/"),
       (_ctx, writer, key, values) ~> {
         inp = values.first;
@@ -7439,7 +7464,7 @@ class ElfLinker(
         | None() ->
           res = try {
             raw = if (isLlvmBitcode(inp.bytes)) {
-              cfgOpt = configDir.maybeGet(_ctx, SKStore.SID("config"));
+              cfgOpt = _ctx.maybeGet(configDir, SKStore.SID("config"));
               pic = cfgOpt.map(c -> c.pie || c.shared).default(false);
               tripleStr = cfgOpt.map(c -> c.ltoTargetTriple).default("");
               tripleOpt = if (tripleStr.isEmpty()) None() else Some(tripleStr);
@@ -7465,16 +7490,15 @@ class ElfLinker(
         }
       },
     );
-    parsedFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin_elf/feeds/parsed/"),
+    parsedFeed = g.feed(
       parsed,
+      Some(SKStore.DirName::create("/filin_elf/feeds/parsed/")),
       10,
     );
-    archiveParsed = archiveInputs.map(
+    archiveParsed = g.map(
+      archiveInputs,
       SKStore.SID::keyType,
       ElfParsedResult::castFile,
-      context,
       SKStore.DirName::create("/filin_elf/archive_parsed/"),
       (_ctx, writer, key, values) ~> {
         inp = values.first;
@@ -7483,7 +7507,7 @@ class ElfLinker(
         | None() ->
           res = try {
             raw = if (isLlvmBitcode(inp.bytes)) {
-              cfgOpt = configDir.maybeGet(_ctx, SKStore.SID("config"));
+              cfgOpt = _ctx.maybeGet(configDir, SKStore.SID("config"));
               pic = cfgOpt.map(c -> c.pie || c.shared).default(false);
               tripleStr = cfgOpt.map(c -> c.ltoTargetTriple).default("");
               tripleOpt = if (tripleStr.isEmpty()) None() else Some(tripleStr);
@@ -7509,16 +7533,15 @@ class ElfLinker(
         }
       },
     );
-    archiveParsedFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin_elf/feeds/archive_parsed/"),
+    archiveParsedFeed = g.feed(
       archiveParsed,
+      Some(SKStore.DirName::create("/filin_elf/feeds/archive_parsed/")),
       10,
     );
-    archiveSymIndex = archiveParsed.map(
+    archiveSymIndex = g.map(
+      archiveParsed,
       SKStore.SID::keyType,
       ElfDefinedSymFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/archive_sym_index/"),
       (_ctx, writer, key, values) ~> {
         values.first match {
@@ -7535,15 +7558,15 @@ class ElfLinker(
         }
       },
     );
-    objSummaries = parsed.map(
+    objSummaries = g.map(
+      parsed,
       SKStore.SID::keyType,
       ElfObjSummaryFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/obj_summaries/"),
       (ctx, writer, key, values) ~> {
         values.first match {
         | ef @ ElfObjectFile _ ->
-          cfgOpt = configDir.maybeGet(ctx, SKStore.SID("config"));
+          cfgOpt = ctx.maybeGet(configDir, SKStore.SID("config"));
           slack = cfgOpt.map(c -> c.slotSlack).default(256);
           isDyn = cfgOpt
             .map(c -> !c.neededLibs.isEmpty() || c.pie || c.shared)
@@ -7572,15 +7595,15 @@ class ElfLinker(
         }
       },
     );
-    archiveSummaries = archiveParsed.map(
+    archiveSummaries = g.map(
+      archiveParsed,
       SKStore.SID::keyType,
       ElfObjSummaryFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/archive_summaries/"),
       (ctx, writer, key, values) ~> {
         values.first match {
         | ef @ ElfObjectFile _ ->
-          cfgOpt = configDir.maybeGet(ctx, SKStore.SID("config"));
+          cfgOpt = ctx.maybeGet(configDir, SKStore.SID("config"));
           slack = cfgOpt.map(c -> c.slotSlack).default(256);
           isDyn = cfgOpt
             .map(c -> !c.neededLibs.isEmpty() || c.pie || c.shared)
@@ -7614,10 +7637,9 @@ class ElfLinker(
     // Direct object errors abort the link unconditionally. For lazy archive
     // members, propagate fallback errors (e.g. LLVM bitcode) so the linker
     // falls back to lld rather than silently emitting undefined symbols.
-    parseErrors = SKStore.EHandle::multiMap(
+    parseErrors = g.multiMap(
       SKStore.SID::keyType,
       FilinGraphStatus::castFile,
-      context,
       Array[
         (
           asFileHandle(parsed.dirName),
@@ -7640,10 +7662,12 @@ class ElfLinker(
               | ElfParsedErr(err @ FilinGraphFallback _) ->
                 writer.set(SKStore.SID(`ar:${key.value}`), err)
               | ElfParsedErr(FilinGraphFailed(msg)) ->
-                writer.set(
-                  SKStore.SID(`ar:${key.value}`),
-                  FilinGraphFallback(msg),
-                )
+                err: FilinGraphStatus = if (!key.value.contains("#")) {
+                  FilinGraphFailed(msg)
+                } else {
+                  FilinGraphFallback(msg)
+                };
+                writer.set(SKStore.SID(`ar:${key.value}`), err)
               | _ -> void
               }
             },
@@ -7655,10 +7679,10 @@ class ElfLinker(
     );
     // Sub-DAG A: O(1) per-symbol global resolution + incremental lazy archive
     // extraction (`activeObjsFp`) + incremental `--gc-sections` (`liveSecsFp`)!
-    orderRankDir = configDir.map(
+    orderRankDir = g.map(
+      configDir,
       SKStore.SID::keyType,
       ElfOrderRankFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/order_rank/"),
       (_ctx, writer, _key, values) ~> {
         m = mutable Map<String, Int>[];
@@ -7669,26 +7693,26 @@ class ElfLinker(
       },
     );
     // Stable set of direct object IDs (edits to existing `.o`s cut off in O(1)).
-    directObjSet = objSummaries.map(
+    directObjSet = g.map(
+      objSummaries,
       SKStore.SID::keyType,
       SKStore.VoidFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/direct_obj_set/"),
       (_ctx, writer, key, _values) ~> writer.set(key, SKStore.VoidFile()),
     );
     // Pre-compute COMDAT winners among direct objects so discarded COMDAT
     // sections never suppress lazy archive extraction in `activeObjsFp` or
     // `activeArchiveKeepDir`.
-    directComdatWinnersDir = objSummaries.mapReduce(
+    directComdatWinnersDir = g.mapReduce(
+      objSummaries,
       SKStore.SID::keyType,
       ElfComdatWinnerFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/direct_comdat_winners/"),
       (ctx, writer, key, values) ~> {
         s = values.first;
         if (s.comdats.isEmpty()) return void;
-        ranks = orderRankDir
-          .maybeGet(ctx, SKStore.SID("ranks"))
+        ranks = ctx
+          .maybeGet(orderRankDir, SKStore.SID("ranks"))
           .map(f -> f.ranks)
           .default(Map[]);
         cliRank = objectCliRankMap(key.value, ranks);
@@ -7737,10 +7761,10 @@ class ElfLinker(
         },
       },
     );
-    directDiscardedSecsDir = objSummaries.map(
+    directDiscardedSecsDir = g.map(
+      objSummaries,
       SKStore.SID::keyType,
       ElfBoolMaskFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/direct_discarded_secs/"),
       (ctx, writer, key, values) ~> {
         s = values.first;
@@ -7748,7 +7772,7 @@ class ElfLinker(
         mask = Array::mfill(s.sections.size(), false);
         anyDiscarded = false;
         for ((sig, members) in s.comdats) {
-          directComdatWinnersDir.maybeGet(ctx, SKStore.SID(sig)).each(w -> {
+          ctx.maybeGet(directComdatWinnersDir, SKStore.SID(sig)).each(w -> {
             if (w.objId != key.value) {
               for (si in members) {
                 if (si >= 0 && si < mask.size()) {
@@ -7762,14 +7786,14 @@ class ElfLinker(
         if (anyDiscarded) writer.set(key, ElfBoolMaskFile(mask.chill()))
       },
     );
-    directGlobalSymPresence = objSummaries.map(
+    directGlobalSymPresence = g.map(
+      objSummaries,
       SKStore.SID::keyType,
       SKStore.VoidFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/direct_global_sym_presence/"),
       (ctx, writer, key, values) ~> {
-        discMask = directDiscardedSecsDir
-          .maybeGet(ctx, key)
+        discMask = ctx
+          .maybeGet(directDiscardedSecsDir, key)
           .map(f -> f.mask)
           .default(Array[]);
         for (def in values.first.extDefs) {
@@ -7787,10 +7811,10 @@ class ElfLinker(
         }
       },
     );
-    directStrongUndefs = objSummaries.map(
+    directStrongUndefs = g.map(
+      objSummaries,
       SKStore.SID::keyType,
       SKStore.VoidFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/direct_strong_undefs/"),
       (_ctx, writer, _key, values) ~> {
         for ((nm, isWeak) in values.first.undefs) {
@@ -7798,40 +7822,42 @@ class ElfLinker(
         }
       },
     );
-    getActiveSummary = (ctx: mutable SKStore.Context, ao: ElfActiveObjFile) ~>
+    getActiveSummary = (
+      ctx: mutable SKStore.ReadContext,
+      ao: ElfActiveObjFile,
+    ) ~>
       if (ao.isArchive) {
-        archiveSummaries.maybeGet(ctx, SKStore.SID(ao.id))
+        ctx.maybeGet(archiveSummaries, SKStore.SID(ao.id))
       } else {
-        objSummaries.maybeGet(ctx, SKStore.SID(ao.id))
+        ctx.maybeGet(objSummaries, SKStore.SID(ao.id))
       };
 
-    activeObjsFp = SKStore.FixpointDir::create(
+    activeObjsFp = g.fixpoint(
       ElfActiveKey::castKey,
       ElfActiveObjFile::type,
-      context,
       configDir,
       SKStore.DirName::create("/filin_elf/active_objs/"),
       (_rk, _vals) ~> Array[(EAKRoot() : ElfActiveKey)],
       (ctx, key) ~> {
-        cfgOpt = configDir.maybeGet(ctx, SKStore.SID("config"));
-        ranks = orderRankDir
-          .maybeGet(ctx, SKStore.SID("ranks"))
+        cfgOpt = ctx.maybeGet(configDir, SKStore.SID("config"));
+        ranks = ctx
+          .maybeGet(orderRankDir, SKStore.SID("ranks"))
           .map(f -> f.ranks)
           .default(Map[]);
         key match {
         | EAKRoot() ->
           edges = mutable Vector<ElfActiveKey>[];
-          for ((k, _) in directObjSet.items(ctx)) {
+          for ((k, _) in ctx.items(directObjSet)) {
             edges.push(EAKObj(k.value))
           };
           cfgOpt.each(cfg -> {
             if (
               !cfg.shared &&
-              directGlobalSymPresence
-                .maybeGet(ctx, SKStore.SID(cfg.entry))
+              ctx
+                .maybeGet(directGlobalSymPresence, SKStore.SID(cfg.entry))
                 .isNone()
             ) {
-              cands = archiveSymIndex.getArray(ctx, SKStore.SID(cfg.entry));
+              cands = ctx.getArray(archiveSymIndex, SKStore.SID(cfg.entry));
               bestArchiveCandidate(cands, ranks).each(def ->
                 edges.push(EAKObj(def.objId))
               )
@@ -7841,11 +7867,11 @@ class ElfLinker(
               resolveDefSymRhs(effDs, dsName, dsRhs) match {
               | DefSymAlias(canonRhs, _) ->
                 if (
-                  directGlobalSymPresence
-                    .maybeGet(ctx, SKStore.SID(canonRhs))
+                  ctx
+                    .maybeGet(directGlobalSymPresence, SKStore.SID(canonRhs))
                     .isNone()
                 ) {
-                  cands = archiveSymIndex.getArray(ctx, SKStore.SID(canonRhs));
+                  cands = ctx.getArray(archiveSymIndex, SKStore.SID(canonRhs));
                   bestArchiveCandidate(cands, ranks).each(def ->
                     edges.push(EAKObj(def.objId))
                   )
@@ -7856,9 +7882,9 @@ class ElfLinker(
           });
           SKStore.FixpointStep(Array[], edges.toArray())
         | EAKObj(oid) ->
-          (sumOpt, isAr) = objSummaries.maybeGet(ctx, SKStore.SID(oid)) match {
+          (sumOpt, isAr) = ctx.maybeGet(objSummaries, SKStore.SID(oid)) match {
           | Some(s) -> (Some(s), false)
-          | None() -> (archiveSummaries.maybeGet(ctx, SKStore.SID(oid)), true)
+          | None() -> (ctx.maybeGet(archiveSummaries, SKStore.SID(oid)), true)
           };
           sumOpt match {
           | None() -> SKStore.FixpointStep(Array[], Array[])
@@ -7874,9 +7900,9 @@ class ElfLinker(
               if (
                 !isWeak &&
                 !defSymLhs.contains(nm) &&
-                directGlobalSymPresence.maybeGet(ctx, SKStore.SID(nm)).isNone()
+                ctx.maybeGet(directGlobalSymPresence, SKStore.SID(nm)).isNone()
               ) {
-                cands = archiveSymIndex.getArray(ctx, SKStore.SID(nm));
+                cands = ctx.getArray(archiveSymIndex, SKStore.SID(nm));
                 bestArchiveCandidate(cands, ranks).each(def -> {
                   if (def.objId != oid) edges.push(EAKObj(def.objId))
                 })
@@ -7894,25 +7920,25 @@ class ElfLinker(
     // define the same strong symbol (e.g. A defines {foo,bar}, C needs bar,
     // B also defines bar with better rank). Standard lazy extraction only
     // extracts a member when `nm` is not already defined by an active object.
-    activeArchiveIds = activeObjsFp.map(
+    activeArchiveIds = g.map(
+      activeObjsFp,
       SKStore.SID::keyType,
       ElfActiveObjFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/active_archive_ids/"),
       (_ctx, writer, _key, values) ~> {
         ao = values.first;
         if (ao.isArchive) writer.set(SKStore.SID(ao.id), ao)
       },
     );
-    activeArchiveKeepDir = configDir.map(
+    activeArchiveKeepDir = g.map(
+      configDir,
       SKStore.SID::keyType,
       SKStore.BoolFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/active_archive_keep/"),
       (ctx, writer, _key, values) ~> {
         cfg = values.first;
         arList = mutable Vector<ElfActiveObjFile>[];
-        for ((_, vals) in activeArchiveIds.items(ctx)) {
+        for ((_, vals) in ctx.items(activeArchiveIds)) {
           for (v in vals) arList.push(v)
         };
         if (arList.isEmpty()) return void;
@@ -7921,7 +7947,7 @@ class ElfLinker(
         seenArSyms = mutable UnorderedSet<String>[];
         hasArDup = false;
         for (ao in arList) {
-          archiveSummaries.maybeGet(ctx, SKStore.SID(ao.id)).each(s -> {
+          ctx.maybeGet(archiveSummaries, SKStore.SID(ao.id)).each(s -> {
             for (d in s.extDefs) {
               if (!seenArSyms.maybeInsert(d.i1)) !hasArDup = true
             }
@@ -7938,8 +7964,8 @@ class ElfLinker(
         // definitions (strong and weak), independent of undef iteration order:
         // at each step pick the candidate member with minimum CLI rank among
         // all currently unresolved strong references.
-        ranks = orderRankDir
-          .maybeGet(ctx, SKStore.SID("ranks"))
+        ranks = ctx
+          .maybeGet(orderRankDir, SKStore.SID("ranks"))
           .map(f -> f.ranks)
           .default(Map[]);
         definedAr = mutable UnorderedSet<String>[];
@@ -7952,7 +7978,7 @@ class ElfLinker(
         defSymLhs = mutable UnorderedSet<String>[];
         for ((dsName, _) in effDs) defSymLhs.insert(dsName);
         isDefined = (nm: String) ->
-          directGlobalSymPresence.maybeGet(ctx, SKStore.SID(nm)).isSome() ||
+          ctx.maybeGet(directGlobalSymPresence, SKStore.SID(nm)).isSome() ||
             definedAr.contains(nm) ||
             defSymLhs.contains(nm);
         unresolved = mutable UnorderedSet<String>[];
@@ -7969,19 +7995,19 @@ class ElfLinker(
           | _ -> void
           }
         };
-        for ((k, _) in directStrongUndefs.items(ctx)) {
+        for ((k, _) in ctx.items(directStrongUndefs)) {
           allStrongUndefs.insert(k.value);
           if (!isDefined(k.value)) unresolved.insert(k.value)
         };
         recomputeDefinedAr = () -> {
           definedAr.clear();
           for (sid in selectedAr) {
-            archiveSummaries.maybeGet(ctx, SKStore.SID(sid)).each(s -> {
+            ctx.maybeGet(archiveSummaries, SKStore.SID(sid)).each(s -> {
               arDisc = mutable UnorderedSet<Int>[];
               for ((sig, members) in s.comdats) {
                 lost =
-                  directComdatWinnersDir
-                    .maybeGet(ctx, SKStore.SID(sig))
+                  ctx
+                    .maybeGet(directComdatWinnersDir, SKStore.SID(sig))
                     .isSome() ||
                   (selectedArComdats.maybeGet(sig) match {
                   | Some((_, winId)) -> winId != sid
@@ -8013,7 +8039,7 @@ class ElfLinker(
               toDrop.push(u);
               continue
             };
-            cands = archiveSymIndex.getArray(ctx, SKStore.SID(u));
+            cands = ctx.getArray(archiveSymIndex, SKStore.SID(u));
             bestArchiveCandidate(cands, ranks) match {
             | Some(def) ->
               if (!selectedAr.contains(def.objId)) {
@@ -8032,13 +8058,13 @@ class ElfLinker(
           | Some(objId) ->
             selectedAr.insert(objId);
             curRk = objectCliRankMap(objId, ranks);
-            archiveSummaries.maybeGet(ctx, SKStore.SID(objId)).each(s -> {
+            ctx.maybeGet(archiveSummaries, SKStore.SID(objId)).each(s -> {
               evictedPrev = false;
               arDisc = mutable UnorderedSet<Int>[];
               for ((sig, members) in s.comdats) {
                 if (
-                  directComdatWinnersDir
-                    .maybeGet(ctx, SKStore.SID(sig))
+                  ctx
+                    .maybeGet(directComdatWinnersDir, SKStore.SID(sig))
                     .isSome()
                 ) {
                   for (si in members) arDisc.insert(si)
@@ -8081,25 +8107,25 @@ class ElfLinker(
         }
       },
     );
-    activeObjsById = activeObjsFp.map(
+    activeObjsById = g.map(
+      activeObjsFp,
       SKStore.SID::keyType,
       ElfActiveObjFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/active_objs_by_id/"),
       (ctx, writer, _key, values) ~> {
         ao = values.first;
         if (
           !ao.isArchive ||
-          activeArchiveKeepDir.maybeGet(ctx, SKStore.SID(ao.id)).isSome()
+          ctx.maybeGet(activeArchiveKeepDir, SKStore.SID(ao.id)).isSome()
         ) {
           writer.set(SKStore.SID(ao.id), ao)
         }
       },
     );
-    comdatWinnersDir = activeObjsById.mapReduce(
+    comdatWinnersDir = g.mapReduce(
+      activeObjsById,
       SKStore.SID::keyType,
       ElfComdatWinnerFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/comdat_winners/"),
       (ctx, writer, _key, values) ~> {
         ao = values.first;
@@ -8157,17 +8183,17 @@ class ElfLinker(
         },
       },
     );
-    discardedSecsDir = activeObjsById.map(
+    discardedSecsDir = g.map(
+      activeObjsById,
       SKStore.SID::keyType,
       ElfBoolMaskFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/discarded_secs/"),
       (ctx, writer, key, values) ~> {
         ao = values.first;
         getActiveSummary(ctx, ao).each(s -> {
           mask = Array::mfill(s.sections.size(), false);
           for ((sig, members) in s.comdats) {
-            comdatWinnersDir.maybeGet(ctx, SKStore.SID(sig)).each(w -> {
+            ctx.maybeGet(comdatWinnersDir, SKStore.SID(sig)).each(w -> {
               if (w.objId != ao.id) {
                 for (si in members) {
                   if (si >= 0 && si < mask.size()) mask![si] = true
@@ -8179,16 +8205,16 @@ class ElfLinker(
         })
       },
     );
-    rawGlobalDefDir = activeObjsById.mapReduce(
+    rawGlobalDefDir = g.mapReduce(
+      activeObjsById,
       SKStore.SID::keyType,
       ElfGlobalCandFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/raw_global_defs/"),
       (ctx, writer, key, values) ~> {
         ao = values.first;
         getActiveSummary(ctx, ao).each(s -> {
-          discMask = discardedSecsDir
-            .maybeGet(ctx, key)
+          discMask = ctx
+            .maybeGet(discardedSecsDir, key)
             .map(f -> f.mask)
             .default(Array[]);
           for (def in s.extDefs) {
@@ -8259,10 +8285,10 @@ class ElfLinker(
         },
       },
     );
-    globalDefErrors = rawGlobalDefDir.map(
+    globalDefErrors = g.map(
+      rawGlobalDefDir,
       SKStore.SID::keyType,
       FilinGraphStatus::castFile,
-      context,
       SKStore.DirName::create("/filin_elf/global_def_errors/"),
       (_ctx, writer, key, values) ~> {
         values.first match {
@@ -8279,16 +8305,16 @@ class ElfLinker(
         }
       },
     );
-    cIdSecsByName = activeObjsById.map(
+    cIdSecsByName = g.map(
+      activeObjsById,
       SKStore.SID::keyType,
       ElfObjSecRefFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/cid_secs_by_name/"),
       (ctx, writer, key, values) ~> {
         ao = values.first;
         getActiveSummary(ctx, ao).each(s -> {
-          discMask = discardedSecsDir
-            .maybeGet(ctx, key)
+          discMask = ctx
+            .maybeGet(discardedSecsDir, key)
             .map(f -> f.mask)
             .default(Array[]);
           byName = mutable UnorderedMap<
@@ -8313,10 +8339,10 @@ class ElfLinker(
         })
       },
     );
-    defSymDefsDir = configDir.map(
+    defSymDefsDir = g.map(
+      configDir,
       SKStore.SID::keyType,
       ElfGlobalDefResult::castFile,
-      context,
       SKStore.DirName::create("/filin_elf/defsym_defs/"),
       (ctx, writer, _key, values) ~> {
         cfg = values.first;
@@ -8340,7 +8366,7 @@ class ElfLinker(
               ),
             )
           | DefSymAlias(canonRhs, _) ->
-            rawGlobalDefDir.maybeGet(ctx, SKStore.SID(canonRhs)) match {
+            ctx.maybeGet(rawGlobalDefDir, SKStore.SID(canonRhs)) match {
             | Some(w @ ElfGlobalDefWinner _) ->
               writer.set(
                 SKStore.SID(symName),
@@ -8366,17 +8392,16 @@ class ElfLinker(
         }
       },
     );
-    globalDefDir = SKStore.EHandle::multiMap(
+    globalDefDir = g.multiMap(
       SKStore.SID::keyType,
       ElfGlobalDefResult::castFile,
-      context,
       Array[
         (
           asFileHandle(rawGlobalDefDir.dirName),
           (
             (ctx, writer, key, values) ~> {
-              overridden = configDir
-                .maybeGet(ctx, SKStore.SID("config"))
+              overridden = ctx
+                .maybeGet(configDir, SKStore.SID("config"))
                 .map(cfg -> {
                   found = false;
                   for ((dsName, _) in cfg.defSyms) {
@@ -8407,16 +8432,16 @@ class ElfLinker(
       ],
       SKStore.DirName::create("/filin_elf/global_defs/"),
     );
-    gcRootSecsDir = activeObjsById.map(
+    gcRootSecsDir = g.map(
+      activeObjsById,
       SKStore.SID::keyType,
       ElfObjSecRefFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/gc_root_secs/"),
       (ctx, writer, key, values) ~> {
         ao = values.first;
         getActiveSummary(ctx, ao).each(s -> {
-          discMask = discardedSecsDir
-            .maybeGet(ctx, key)
+          discMask = ctx
+            .maybeGet(discardedSecsDir, key)
             .map(f -> f.mask)
             .default(Array[]);
           for (sec in s.sections) {
@@ -8433,13 +8458,13 @@ class ElfLinker(
         })
       },
     );
-    sharedExportRootsDir = globalDefDir.map(
+    sharedExportRootsDir = g.map(
+      globalDefDir,
       SKStore.SID::keyType,
       ElfObjSecRefFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/shared_export_roots/"),
       (ctx, writer, key, values) ~> {
-        configDir.maybeGet(ctx, SKStore.SID("config")).each(cfg -> {
+        ctx.maybeGet(configDir, SKStore.SID("config")).each(cfg -> {
           if (elfHasCustomDynExports(cfg)) {
             values.first match {
             | w @ ElfGlobalDefWinner _ ->
@@ -8451,7 +8476,7 @@ class ElfLinker(
                 if (w.objId == "__defsym__") {
                   resolveDefSymName(cfg.defSyms, key.value) match {
                   | Some(DefSymAlias(canonRhs, _)) ->
-                    rawGlobalDefDir.maybeGet(ctx, SKStore.SID(canonRhs)) match {
+                    ctx.maybeGet(rawGlobalDefDir, SKStore.SID(canonRhs)) match {
                     | Some(
                       tw @ ElfGlobalDefWinner _,
                     ) if (!tw.isCom && tw.shndx != kSHN_ABS) ->
@@ -8470,15 +8495,14 @@ class ElfLinker(
         })
       },
     );
-    liveSecsFp = SKStore.FixpointDir::create(
+    liveSecsFp = g.fixpoint(
       ElfLiveKey::castKey,
       SKStore.VoidFile::type,
-      context,
       configDir,
       SKStore.DirName::create("/filin_elf/live_secs/"),
       (_rk, _vals) ~> Array[(ELKRoot() : ElfLiveKey)],
       (ctx, key) ~> {
-        cfgOpt = configDir.maybeGet(ctx, SKStore.SID("config"));
+        cfgOpt = ctx.maybeGet(configDir, SKStore.SID("config"));
         cfgOpt match {
         | None() -> SKStore.FixpointStep(Array[], Array[])
         | Some(cfg) ->
@@ -8486,25 +8510,25 @@ class ElfLinker(
           | ELKRoot() ->
             edges = mutable Vector<ElfLiveKey>[];
             if (!cfg.gcSections) {
-              for ((ok, _) in activeObjsById.items(ctx)) {
+              for ((ok, _) in ctx.items(activeObjsById)) {
                 edges.push(ELKObj(ok.value))
               }
             } else {
               if (elfHasCustomDynExports(cfg)) {
-                for ((_, rs) in sharedExportRootsDir.items(ctx)) {
+                for ((_, rs) in ctx.items(sharedExportRootsDir)) {
                   for (r in rs) edges.push(ELKSec(r.objId, r.secIdx))
                 }
               };
               addDefRoot = (snm: String) -> {
-                globalDefDir.maybeGet(ctx, SKStore.SID(snm)) match {
+                ctx.maybeGet(globalDefDir, SKStore.SID(snm)) match {
                 | Some(
                   w @ ElfGlobalDefWinner _,
                 ) if (!w.isCom && w.shndx != kSHN_ABS) ->
                   if (w.objId == "__defsym__") {
                     resolveDefSymName(cfg.defSyms, snm) match {
                     | Some(DefSymAlias(canonRhs, _)) ->
-                      rawGlobalDefDir.maybeGet(
-                        ctx,
+                      ctx.maybeGet(
+                        rawGlobalDefDir,
                         SKStore.SID(canonRhs),
                       ) match {
                       | Some(
@@ -8526,17 +8550,17 @@ class ElfLinker(
               };
               cfg.initSym.each(addDefRoot);
               cfg.finiSym.each(addDefRoot);
-              for ((_, rs) in gcRootSecsDir.items(ctx)) {
+              for ((_, rs) in ctx.items(gcRootSecsDir)) {
                 for (r in rs) edges.push(ELKSec(r.objId, r.secIdx))
               }
             };
             SKStore.FixpointStep(Array[], edges.toArray())
           | ELKObj(oid) ->
             edges = mutable Vector<ElfLiveKey>[];
-            activeObjsById.maybeGet(ctx, SKStore.SID(oid)).each(ao -> {
+            ctx.maybeGet(activeObjsById, SKStore.SID(oid)).each(ao -> {
               getActiveSummary(ctx, ao).each(s -> {
-                discMask = discardedSecsDir
-                  .maybeGet(ctx, SKStore.SID(oid))
+                discMask = ctx
+                  .maybeGet(discardedSecsDir, SKStore.SID(oid))
                   .map(f -> f.mask)
                   .default(Array[]);
                 for (sec in s.sections) {
@@ -8559,14 +8583,14 @@ class ElfLinker(
             });
             SKStore.FixpointStep(Array[], edges.toArray())
           | ELKSec(oid, sidx) ->
-            activeObjsById.maybeGet(ctx, SKStore.SID(oid)) match {
+            ctx.maybeGet(activeObjsById, SKStore.SID(oid)) match {
             | None() -> SKStore.FixpointStep(Array[], Array[])
             | Some(ao) ->
               getActiveSummary(ctx, ao) match {
               | None() -> SKStore.FixpointStep(Array[], Array[])
               | Some(s) ->
-                discMask = discardedSecsDir
-                  .maybeGet(ctx, SKStore.SID(oid))
+                discMask = ctx
+                  .maybeGet(discardedSecsDir, SKStore.SID(oid))
                   .map(f -> f.mask)
                   .default(Array[]);
                 if (
@@ -8596,15 +8620,15 @@ class ElfLinker(
                     };
                     for ((src, nm, _, _) in s.extRefEdges) {
                       if (src != sidx) continue;
-                      globalDefDir.maybeGet(ctx, SKStore.SID(nm)) match {
+                      ctx.maybeGet(globalDefDir, SKStore.SID(nm)) match {
                       | Some(
                         def @ ElfGlobalDefWinner _,
                       ) if (!def.isCom && def.shndx != kSHN_ABS) ->
                         if (def.objId == "__defsym__") {
                           resolveDefSymName(cfg.defSyms, nm) match {
                           | Some(DefSymAlias(canonRhs, _)) ->
-                            rawGlobalDefDir.maybeGet(
-                              ctx,
+                            ctx.maybeGet(
+                              rawGlobalDefDir,
                               SKStore.SID(canonRhs),
                             ) match {
                             | Some(
@@ -8624,8 +8648,8 @@ class ElfLinker(
                         if (nm.startsWith("__start_")) {
                           cn = nm.stripPrefix("__start_");
                           if (isCIdentifier(cn)) {
-                            for (r in cIdSecsByName.getArray(
-                              ctx,
+                            for (r in ctx.getArray(
+                              cIdSecsByName,
                               SKStore.SID(cn),
                             )) {
                               edges.push(ELKSec(r.objId, r.secIdx))
@@ -8634,8 +8658,8 @@ class ElfLinker(
                         } else if (nm.startsWith("__stop_")) {
                           cn = nm.stripPrefix("__stop_");
                           if (isCIdentifier(cn)) {
-                            for (r in cIdSecsByName.getArray(
-                              ctx,
+                            for (r in ctx.getArray(
+                              cIdSecsByName,
                               SKStore.SID(cn),
                             )) {
                               edges.push(ELKSec(r.objId, r.secIdx))
@@ -8656,10 +8680,10 @@ class ElfLinker(
         }
       },
     );
-    liveSecIndicesByObj = liveSecsFp.map(
+    liveSecIndicesByObj = g.map(
+      liveSecsFp,
       SKStore.SID::keyType,
       SKStore.IntFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/live_sec_indices_by_obj/"),
       (_ctx, writer, key, _values) ~> {
         key match {
@@ -8669,16 +8693,16 @@ class ElfLinker(
         }
       },
     );
-    liveSecMaskByObj = activeObjsById.map(
+    liveSecMaskByObj = g.map(
+      activeObjsById,
       SKStore.SID::keyType,
       ElfBoolMaskFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/live_sec_mask_by_obj/"),
       (ctx, writer, key, values) ~> {
         ao = values.first;
         getActiveSummary(ctx, ao).each(s -> {
           mask = Array::mfill(s.sections.size(), false);
-          for (f in liveSecIndicesByObj.getArray(ctx, key)) {
+          for (f in ctx.getArray(liveSecIndicesByObj, key)) {
             if (f.value >= 0 && f.value < mask.size()) mask![f.value] = true
           };
           writer.set(key, ElfBoolMaskFile(mask.chill()))
@@ -8686,15 +8710,15 @@ class ElfLinker(
       },
     );
 
-    ehExternalFdeTargetsDir = activeObjsById.map(
+    ehExternalFdeTargetsDir = g.map(
+      activeObjsById,
       SKStore.SID::keyType,
       SKStore.VoidFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/icf_protected_syms/"),
       (ctx, writer, _key, values) ~> {
         ao = values.first;
         (
-          configDir.maybeGet(ctx, SKStore.SID("config")),
+          ctx.maybeGet(configDir, SKStore.SID("config")),
           getActiveSummary(ctx, ao),
         ) match {
         | (Some(cfg), Some(s)) if (cfg.icfAll) ->
@@ -8711,20 +8735,20 @@ class ElfLinker(
       },
     );
 
-    icfWinnersDir = activeObjsById.mapReduce(
+    icfWinnersDir = g.mapReduce(
+      activeObjsById,
       SKStore.SID::keyType,
       ElfIcfWinnerFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/icf_winners/"),
       (ctx, writer, key, values) ~> {
         ao = values.first;
         (
-          configDir.maybeGet(ctx, SKStore.SID("config")),
+          ctx.maybeGet(configDir, SKStore.SID("config")),
           getActiveSummary(ctx, ao),
         ) match {
         | (Some(cfg), Some(s)) if (cfg.icfAll && isElfObjPackEnabled(cfg)) ->
-          liveMask = liveSecMaskByObj
-            .maybeGet(ctx, key)
+          liveMask = ctx
+            .maybeGet(liveSecMaskByObj, key)
             .map(f -> f.mask)
             .default(Array[]);
           isDynamic = !cfg.neededLibs.isEmpty() || cfg.pie || cfg.shared;
@@ -8825,20 +8849,20 @@ class ElfLinker(
         },
       },
     );
-    icfSecPayloadsDir = activeObjsById.map(
+    icfSecPayloadsDir = g.map(
+      activeObjsById,
       ElfLiveKey::castKey,
       ElfIcfSecPayloadFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/icf_sec_payloads/"),
       (ctx, writer, key, values) ~> {
         ao = values.first;
         (
-          configDir.maybeGet(ctx, SKStore.SID("config")),
+          ctx.maybeGet(configDir, SKStore.SID("config")),
           getActiveSummary(ctx, ao),
         ) match {
         | (Some(cfg), Some(s)) if (cfg.icfAll && isElfObjPackEnabled(cfg)) ->
-          liveMask = liveSecMaskByObj
-            .maybeGet(ctx, key)
+          liveMask = ctx
+            .maybeGet(liveSecMaskByObj, key)
             .map(f -> f.mask)
             .default(Array[]);
           efOpt: ?ElfObjectFile = None();
@@ -8850,8 +8874,8 @@ class ElfLinker(
             | Some(k) -> k
             | None() -> continue
             };
-            hasColl = icfWinnersDir
-              .maybeGet(ctx, SKStore.SID(icfK.toStringHex()))
+            hasColl = ctx
+              .maybeGet(icfWinnersDir, SKStore.SID(icfK.toStringHex()))
               .map(w -> w.hasCollision)
               .default(false);
             if (!hasColl) continue;
@@ -8880,20 +8904,20 @@ class ElfLinker(
         }
       },
     );
-    objLocalPackDir = activeObjsById.map(
+    objLocalPackDir = g.map(
+      activeObjsById,
       SKStore.SID::keyType,
       ElfObjLocalPackFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/obj_local_pack/"),
       (ctx, writer, key, values) ~> {
         ao = values.first;
         (
-          configDir.maybeGet(ctx, SKStore.SID("config")),
+          ctx.maybeGet(configDir, SKStore.SID("config")),
           getActiveSummary(ctx, ao),
         ) match {
         | (Some(cfg), Some(s)) ->
-          liveMask = liveSecMaskByObj
-            .maybeGet(ctx, key)
+          liveMask = ctx
+            .maybeGet(liveSecMaskByObj, key)
             .map(f -> f.mask)
             .default(Array::fill(s.sections.size(), false));
           writer.set(
@@ -8912,20 +8936,19 @@ class ElfLinker(
         }
       },
     );
-    orderedObjPackDir = activeObjsById.map(
+    orderedObjPackDir = g.map(
+      activeObjsById,
       ElfCliRankKey::castKey,
       ElfObjLocalPackFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/ordered_obj_pack/"),
       (ctx, writer, key, values) ~> {
         ao = values.first;
-        objLocalPackDir.maybeGet(ctx, key).each(lp ->
+        ctx.maybeGet(objLocalPackDir, key).each(lp ->
           if (lp.active) writer.set(ElfCliRankKey(ao.cliRank), lp)
         )
       },
     );
-    objPackSlotScan = SKStore.PrefixScanDir::create(
-      context,
+    objPackSlotScan = g.prefixScan(
       orderedObjPackDir,
       SKStore.DirName::create("/filin_elf/obj_pack_slot_scan/"),
       ElfPackSlotMeasure::monoid(),
@@ -8938,13 +8961,13 @@ class ElfLinker(
     //   without moving sibling objects, returning `state` unchanged when edits
     //   fit within existing capacities (total SKStore cutoff) and returning
     //   `None()` to trigger automatic compaction when dead bytes exceed 25%.
-    slotAllocStateDir = orderedObjPackDir.mapReduce(
+    slotAllocStateDir = g.mapReduce(
+      orderedObjPackDir,
       SKStore.SID::keyType,
       ElfSlotAllocState::castFile,
-      context,
       SKStore.DirName::create("/filin_elf/slot_alloc_state/"),
       (ctx, writer, key, values) ~> {
-        configDir.maybeGet(ctx, SKStore.SID("config")) match {
+        ctx.maybeGet(configDir, SKStore.SID("config")) match {
         | Some(cfg) if (cfg.useSlotAlloc && isElfObjPackEnabled(cfg)) ->
           lp = values.first;
           if (lp.active && !lp.objId.isEmpty()) {
@@ -9140,10 +9163,10 @@ class ElfLinker(
         },
       },
     );
-    slotAllocMetaDir = slotAllocStateDir.map(
+    slotAllocMetaDir = g.map(
+      slotAllocStateDir,
       SKStore.SID::keyType,
       ElfSlotAllocMetaFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/slot_alloc_meta/"),
       (_ctx, writer, key, values) ~> {
         values.first match {
@@ -9156,10 +9179,10 @@ class ElfLinker(
         }
       },
     );
-    slotAllocByObjDir = slotAllocStateDir.map(
+    slotAllocByObjDir = g.map(
+      slotAllocStateDir,
       SKStore.SID::keyType,
       ElfObjSlotAllocFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/slot_alloc_by_obj/"),
       (_ctx, writer, _key, values) ~> {
         values.first match {
@@ -9171,10 +9194,10 @@ class ElfLinker(
         }
       },
     );
-    slotFreeHolesDir = slotAllocMetaDir.map(
+    slotFreeHolesDir = g.map(
+      slotAllocMetaDir,
       SKStore.IID::keyType,
       SKStore.IntFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/slot_free_holes/"),
       (_ctx, writer, _key, values) ~> {
         sm = values.first;
@@ -9183,37 +9206,36 @@ class ElfLinker(
         }
       },
     );
-    slotFreeHolesFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin_elf/feeds/slot_free_holes/"),
+    slotFreeHolesFeed = g.feed(
       slotFreeHolesDir,
+      Some(SKStore.DirName::create("/filin_elf/feeds/slot_free_holes/")),
       10,
     );
 
     // Sub-DAG B: filtered per-object layout inputs -> `layoutDir` (0 ms cutoff
     // when adding/renaming defined symbols inside quantized slots!).
-    objLayoutInputs = activeObjsById.map(
+    objLayoutInputs = g.map(
+      activeObjsById,
       SKStore.SID::keyType,
       ElfObjLayoutInputFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/obj_layout_inputs/"),
       (ctx, writer, key, values) ~> {
         ao = values.first;
         (
-          configDir.maybeGet(ctx, SKStore.SID("config")),
+          ctx.maybeGet(configDir, SKStore.SID("config")),
           getActiveSummary(ctx, ao),
         ) match {
         | (Some(cfg), Some(s)) ->
-          discMask = discardedSecsDir
-            .maybeGet(ctx, key)
+          discMask = ctx
+            .maybeGet(discardedSecsDir, key)
             .map(f -> f.mask)
             .default(Array::fill(s.sections.size(), false));
-          liveMask = liveSecMaskByObj
-            .maybeGet(ctx, key)
+          liveMask = ctx
+            .maybeGet(liveSecMaskByObj, key)
             .map(f -> f.mask)
             .default(Array::fill(s.sections.size(), false));
-          localPack = objLocalPackDir
-            .maybeGet(ctx, key)
+          localPack = ctx
+            .maybeGet(objLocalPackDir, key)
             .default(
               ElfObjLocalPackFile(
                 false,
@@ -9243,20 +9265,20 @@ class ElfLinker(
         }
       },
     );
-    layoutDir = configDir.map(
+    layoutDir = g.map(
+      configDir,
       SKStore.SID::keyType,
       ElfLayoutResult::castFile,
-      context,
       SKStore.DirName::create("/filin_elf/layout/"),
       (ctx, writer, _key, values) ~> {
         firstErr: ?FilinGraphStatus = None();
-        for ((_, errs) in parseErrors.items(ctx)) {
+        for ((_, errs) in ctx.items(parseErrors)) {
           for (e in errs) {
             if (firstErr.isNone()) !firstErr = Some(e)
           }
         };
         if (firstErr.isNone()) {
-          for ((_, errs) in globalDefErrors.items(ctx)) {
+          for ((_, errs) in ctx.items(globalDefErrors)) {
             for (e in errs) {
               if (firstErr.isNone()) !firstErr = Some(e)
             }
@@ -9283,16 +9305,15 @@ class ElfLinker(
         }
       },
     );
-    layoutFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin_elf/feeds/layout/"),
+    layoutFeed = g.feed(
       layoutDir,
+      Some(SKStore.DirName::create("/filin_elf/feeds/layout/")),
       10,
     );
-    secBaseLayoutsDir = layoutDir.map(
+    secBaseLayoutsDir = g.map(
+      layoutDir,
       SKStore.SID::keyType,
       ElfSecBaseLayoutFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/sec_base_layouts/"),
       (_ctx, writer, _key, values) ~> {
         values.first match {
@@ -9304,10 +9325,10 @@ class ElfLinker(
         }
       },
     );
-    symLayoutAttrsDir = layoutDir.map(
+    symLayoutAttrsDir = g.map(
+      layoutDir,
       SKStore.SID::keyType,
       ElfSymLayoutAttrFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/sym_layout_attrs/"),
       (_ctx, writer, _key, values) ~> {
         values.first match {
@@ -9321,19 +9342,19 @@ class ElfLinker(
     );
     // Sub-DAG C: O(1) per-object `secLayouts` (computes `depObjIds` and
     // `winnerSyms` directly from `globalDefDir` without waking other objects!).
-    secLayouts = activeObjsById.map(
+    secLayouts = g.map(
+      activeObjsById,
       SKStore.SID::keyType,
       ElfSecLayoutFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/sec_layouts/"),
       (ctx, writer, key, values) ~> {
         ao = values.first;
         (
           getActiveSummary(ctx, ao),
-          secBaseLayoutsDir.maybeGet(ctx, key),
+          ctx.maybeGet(secBaseLayoutsDir, key),
         ) match {
         | (Some(s), Some(bl)) ->
-          localPackOpt = objLocalPackDir.maybeGet(ctx, key);
+          localPackOpt = ctx.maybeGet(objLocalPackDir, key);
           writer.set(
             key,
             buildObjSecLayoutPure(
@@ -9355,10 +9376,9 @@ class ElfLinker(
         }
       },
     );
-    objExports = SKStore.EHandle::multiMap(
+    objExports = g.multiMap(
       SKStore.SID::keyType,
       ElfObjExportsFile::type,
-      context,
       Array[
         (
           asFileHandle(parsed.dirName),
@@ -9366,7 +9386,7 @@ class ElfLinker(
             (ctx, writer, key, values) ~> {
               ElfParsedResult::castFile(values.first) match {
               | ef @ ElfObjectFile _ ->
-                secLayouts.maybeGet(ctx, key).each(sl ->
+                ctx.maybeGet(secLayouts, key).each(sl ->
                   writer.set(key, computeElfObjExportsPure(ef.obj, sl))
                 )
               | ElfParsedErr _ -> void
@@ -9381,7 +9401,7 @@ class ElfLinker(
             (ctx, writer, key, values) ~> {
               ElfParsedResult::castFile(values.first) match {
               | ef @ ElfObjectFile _ ->
-                secLayouts.maybeGet(ctx, key).each(sl ->
+                ctx.maybeGet(secLayouts, key).each(sl ->
                   writer.set(key, computeElfObjExportsPure(ef.obj, sl))
                 )
               | ElfParsedErr _ -> void
@@ -9419,7 +9439,7 @@ class ElfLinker(
               flags = mutable Vector<Int>[];
               effDs = effectiveDefSyms(cfg.defSyms);
               for ((symName, rhs) in effDs) {
-                symAttr = symLayoutAttrsDir.maybeGet(ctx, SKStore.SID(symName));
+                symAttr = ctx.maybeGet(symLayoutAttrsDir, SKStore.SID(symName));
                 ga = symAttr.map(a -> a.gotAddr).default(0);
                 gta = symAttr.map(a -> a.gotTpAddr).default(0);
                 pv = symAttr.map(a -> a.pltVaddr).default(0);
@@ -9436,10 +9456,10 @@ class ElfLinker(
                   tlsOffs.push(0);
                   flags.push(fl)
                 | DefSymAlias(canonRhs, symOffset) ->
-                  rawGlobalDefDir.maybeGet(ctx, SKStore.SID(canonRhs)) match {
+                  ctx.maybeGet(rawGlobalDefDir, SKStore.SID(canonRhs)) match {
                   | Some(w @ ElfGlobalDefWinner _) ->
-                    rhsAttr = symLayoutAttrsDir.maybeGet(
-                      ctx,
+                    rhsAttr = ctx.maybeGet(
+                      symLayoutAttrsDir,
                       SKStore.SID(canonRhs),
                     );
                     effGa = if (ga != 0 || symOffset != 0) {
@@ -9505,7 +9525,7 @@ class ElfLinker(
                       } else {
                         0
                       };
-                      secLayouts.maybeGet(ctx, SKStore.SID(w.objId)).each(sl -> {
+                      ctx.maybeGet(secLayouts, SKStore.SID(w.objId)).each(sl -> {
                         if (w.shndx >= 0 && w.shndx < sl.secVaddrs.size()) {
                           v = sl.secVaddrs[w.shndx] + symOff + symOffset;
                           tOff = if (isTls && w.shndx < sl.secTlsOffs.size()) {
@@ -9554,10 +9574,9 @@ class ElfLinker(
       ],
       SKStore.DirName::create("/filin_elf/obj_exports/"),
     );
-    relocated = SKStore.EHandle::multiMap(
+    relocated = g.multiMap(
       SKStore.SID::keyType,
       ElfRelocatedResult::castFile,
-      context,
       Array[
         (
           parsed,
@@ -9565,10 +9584,10 @@ class ElfLinker(
             (ctx, writer, key, values) ~> {
               values.first match {
               | ef @ ElfObjectFile _ ->
-                secLayouts.maybeGet(ctx, key).each(layout -> {
+                ctx.maybeGet(secLayouts, key).each(layout -> {
                   res = try {
-                    wrapSyms = configDir
-                      .maybeGet(ctx, SKStore.SID("config"))
+                    wrapSyms = ctx
+                      .maybeGet(configDir, SKStore.SID("config"))
                       .map(c -> c.wrapSyms)
                       .default(Array[]);
                     relocateElfObjectReactive(
@@ -9596,10 +9615,10 @@ class ElfLinker(
             (ctx, writer, key, values) ~> {
               values.first match {
               | ef @ ElfObjectFile _ ->
-                secLayouts.maybeGet(ctx, key).each(layout -> {
+                ctx.maybeGet(secLayouts, key).each(layout -> {
                   res = try {
-                    wrapSyms = configDir
-                      .maybeGet(ctx, SKStore.SID("config"))
+                    wrapSyms = ctx
+                      .maybeGet(configDir, SKStore.SID("config"))
                       .map(c -> c.wrapSyms)
                       .default(Array[]);
                     relocateElfObjectReactive(
@@ -9624,19 +9643,18 @@ class ElfLinker(
       ],
       SKStore.DirName::create("/filin_elf/relocated/"),
     );
-    relocatedFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin_elf/feeds/relocated/"),
+    relocatedFeed = g.feed(
       relocated,
+      Some(SKStore.DirName::create("/filin_elf/feeds/relocated/")),
       10,
     );
     // Fine-grained layout projections: non-layout symbol renames (e.g.
     // `sk.str.<hash>`) change `globalWinners` without changing `imageLayoutDir`
     // or `ehLayoutDir`, cutting off `imageMetaDir` and `ehFrameHdrDir` in O(1)!
-    imageLayoutDir = layoutDir.map(
+    imageLayoutDir = g.map(
+      layoutDir,
       SKStore.SID::keyType,
       ElfImageLayoutResult::castFile,
-      context,
       SKStore.DirName::create("/filin_elf/image_layout/"),
       (_ctx, writer, _key, values) ~> {
         values.first match {
@@ -9646,10 +9664,10 @@ class ElfLinker(
         }
       },
     );
-    ehLayoutDir = imageLayoutDir.map(
+    ehLayoutDir = g.map(
+      imageLayoutDir,
       SKStore.SID::keyType,
       ElfEhLayoutResult::castFile,
-      context,
       SKStore.DirName::create("/filin_elf/eh_layout/"),
       (_ctx, writer, _key, values) ~> {
         values.first match {
@@ -9671,10 +9689,10 @@ class ElfLinker(
       },
     );
     // Object CLI rank map (`objId -> rank`) driving O(log N) `PrefixScanDir`s.
-    debugLayoutDir = imageLayoutDir.map(
+    debugLayoutDir = g.map(
+      imageLayoutDir,
       SKStore.SID::keyType,
       ElfDebugLayoutFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/debug_layout/"),
       (_ctx, writer, _key, values) ~> {
         values.first match {
@@ -9687,10 +9705,10 @@ class ElfLinker(
         }
       },
     );
-    objOrderDir = debugLayoutDir.map(
+    objOrderDir = g.map(
+      debugLayoutDir,
       SKStore.SID::keyType,
       SKStore.IntFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/obj_order/"),
       (_ctx, writer, _key, values) ~> {
         for ((rank, oid) in values.first.objectIds.items()) {
@@ -9698,23 +9716,22 @@ class ElfLinker(
         }
       },
     );
-    orderedRelocated = relocated.map(
+    orderedRelocated = g.map(
+      relocated,
       SKStore.IID::keyType,
       ElfRelocatedObjectFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/ordered_relocated/"),
       (ctx, writer, key, values) ~> {
         values.first match {
         | ro @ ElfRelocatedObjectFile _ ->
-          objOrderDir.maybeGet(ctx, key).each(rf ->
+          ctx.maybeGet(objOrderDir, key).each(rf ->
             writer.set(SKStore.IID(rf.value), ro)
           )
         | ElfRelocatedErr _ -> void
         }
       },
     );
-    relocDigestScan = SKStore.PrefixScanDir::create(
-      context,
+    relocDigestScan = g.prefixScan(
       orderedRelocated,
       SKStore.DirName::create("/filin_elf/reloc_digest_scan/"),
       ElfXorDigest::monoid(),
@@ -9722,10 +9739,10 @@ class ElfLinker(
     );
     // Per-object `.eh_frame` FDE parser + O(log N) `PrefixScanDir`:
     // editing 1 `.o` never re-parses or re-sorts unaffected objects!
-    ehFrameDir = relocated.map(
+    ehFrameDir = g.map(
+      relocated,
       SKStore.SID::keyType,
       ElfEhFrameFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/eh_frames/"),
       (ctx, writer, key, values) ~> {
         values.first match {
@@ -9742,7 +9759,7 @@ class ElfLinker(
           // `initPc` entries while preserving FDEs adjacent to empty `.text` sections.
           foldedVaddrs = mutable UnorderedSet<Int>[];
           nonFoldedVaddrs = mutable UnorderedSet<Int>[];
-          secLayouts.maybeGet(ctx, key).each(sl -> {
+          ctx.maybeGet(secLayouts, key).each(sl -> {
             for ((si, live) in sl.liveSecMask.items()) {
               if (!live) continue;
               va = sl.secVaddrs[si];
@@ -9768,15 +9785,15 @@ class ElfLinker(
         }
       },
     );
-    orderedEhFrames = ehFrameDir.map(
+    orderedEhFrames = g.map(
+      ehFrameDir,
       SKStore.IID::keyType,
       ElfOrderedEhFrameFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/ordered_eh_frames/"),
       (ctx, writer, key, values) ~> {
         (
-          objOrderDir.maybeGet(ctx, key),
-          ehLayoutDir.maybeGet(ctx, SKStore.SID("eh")),
+          ctx.maybeGet(objOrderDir, key),
+          ctx.maybeGet(ehLayoutDir, SKStore.SID("eh")),
         ) match {
         | (Some(rf), Some(eh @ ElfEhLayoutFile _)) ->
           liveFdes = if (eh.hasEhFrame) {
@@ -9800,14 +9817,12 @@ class ElfLinker(
         }
       },
     );
-    orderedEhFramesFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin_elf/feeds/ordered_eh_frames/"),
+    orderedEhFramesFeed = g.feed(
       orderedEhFrames,
+      Some(SKStore.DirName::create("/filin_elf/feeds/ordered_eh_frames/")),
       10,
     );
-    ehFrameScan = SKStore.PrefixScanDir::create(
-      context,
+    ehFrameScan = g.prefixScan(
       orderedEhFrames,
       SKStore.DirName::create("/filin_elf/eh_frame_scan/"),
       ElfEhScanMeasure::monoid(),
@@ -9832,16 +9847,16 @@ class ElfLinker(
         }
       },
     );
-    ehMetaDir = ehLayoutDir.map(
+    ehMetaDir = g.map(
+      ehLayoutDir,
       SKStore.SID::keyType,
       ElfEhMetaFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/eh_meta/"),
       (ctx, writer, _key, values) ~> {
         values.first match {
         | eh @ ElfEhLayoutFile _ ->
           if (eh.hasEhFrame) {
-            tot = ehFrameScan.total(ctx);
+            tot = ctx.prefixTotal(ehFrameScan);
             writer.set(
               SKStore.SID("eh_meta"),
               ElfEhMetaFile(tot.fdeCount, tot.isOrdered, tot.countLayoutDigest),
@@ -9856,23 +9871,22 @@ class ElfLinker(
         }
       },
     );
-    ehMetaFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin_elf/feeds/eh_meta/"),
+    ehMetaFeed = g.feed(
       ehMetaDir,
+      Some(SKStore.DirName::create("/filin_elf/feeds/eh_meta/")),
       10,
     );
-    imageMetaDir = imageLayoutDir.map(
+    imageMetaDir = g.map(
+      imageLayoutDir,
       SKStore.SID::keyType,
       ElfImageMetaResult::castFile,
-      context,
       SKStore.DirName::create("/filin_elf/image_meta/"),
       (ctx, writer, _key, values) ~> {
         values.first match {
         | ElfImageLayoutErr(err) ->
           writer.set(SKStore.SID("meta"), ElfImageMetaErr(err))
         | img @ ElfImageLayoutFile _ ->
-          cfg = configDir.get(ctx, SKStore.SID("config"));
+          cfg = ctx.get(configDir, SKStore.SID("config"));
           res = try {
             buildElfImageMetaPure(ctx, cfg, img, objExports, secLayouts)
           } catch {
@@ -9882,16 +9896,15 @@ class ElfLinker(
         }
       },
     );
-    imageMetaFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin_elf/feeds/image_meta/"),
+    imageMetaFeed = g.feed(
       imageMetaDir,
+      Some(SKStore.DirName::create("/filin_elf/feeds/image_meta/")),
       10,
     );
-    objTailInputs = parsed.map(
+    objTailInputs = g.map(
+      parsed,
       SKStore.SID::keyType,
       ElfObjTailInputFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/obj_tail_inputs/"),
       (_ctx, writer, key, values) ~> {
         values.first match {
@@ -9900,10 +9913,10 @@ class ElfLinker(
         }
       },
     );
-    archiveTailInputs = archiveParsed.map(
+    archiveTailInputs = g.map(
+      archiveParsed,
       SKStore.SID::keyType,
       ElfObjTailInputFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/archive_tail_inputs/"),
       (_ctx, writer, key, values) ~> {
         values.first match {
@@ -9914,26 +9927,26 @@ class ElfLinker(
     );
     // O(1) per-object global winners directly from `globalDefDir` (zero O(N)
     // scan over all 45,000 symbols!).
-    globalWinnersByObj = activeObjsById.map(
+    globalWinnersByObj = g.map(
+      activeObjsById,
       SKStore.SID::keyType,
       ElfObjWinnersFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/global_winners_by_obj/"),
       (ctx, writer, key, values) ~> {
         ao = values.first;
         getActiveSummary(ctx, ao).each(s -> {
-          discMask = discardedSecsDir
-            .maybeGet(ctx, key)
+          discMask = ctx
+            .maybeGet(discardedSecsDir, key)
             .map(f -> f.mask)
             .default(Array[]);
           writer.set(key, buildObjWinnersPure(ctx, s, discMask, globalDefDir))
         })
       },
     );
-    tailShndxMetaDir = imageMetaDir.map(
+    tailShndxMetaDir = g.map(
+      imageMetaDir,
       SKStore.SID::keyType,
       ElfTailShndxMetaFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/tail_shndx_meta/"),
       (_ctx, writer, _key, values) ~> {
         values.first match {
@@ -9943,18 +9956,17 @@ class ElfLinker(
         }
       },
     );
-    objSymChunks = SKStore.EHandle::multiMap(
+    objSymChunks = g.multiMap(
       SKStore.SID::keyType,
       ElfObjSymChunkFile::type,
-      context,
       Array[
         (
           objTailInputs,
           (
             (ctx, writer, key, values) ~> {
               (
-                secLayouts.maybeGet(ctx, key),
-                tailShndxMetaDir.maybeGet(ctx, SKStore.SID("shndx")),
+                ctx.maybeGet(secLayouts, key),
+                ctx.maybeGet(tailShndxMetaDir, SKStore.SID("shndx")),
               ) match {
               | (Some(sl), Some(sm)) ->
                 writer.set(
@@ -9963,9 +9975,9 @@ class ElfLinker(
                     ctx,
                     values.first,
                     sl,
-                    objExports.maybeGet(ctx, key),
+                    ctx.maybeGet(objExports, key),
                     objExports,
-                    globalWinnersByObj.maybeGet(ctx, key),
+                    ctx.maybeGet(globalWinnersByObj, key),
                     sm,
                   ),
                 )
@@ -9980,8 +9992,8 @@ class ElfLinker(
           (
             (ctx, writer, key, values) ~> {
               (
-                secLayouts.maybeGet(ctx, key),
-                tailShndxMetaDir.maybeGet(ctx, SKStore.SID("shndx")),
+                ctx.maybeGet(secLayouts, key),
+                ctx.maybeGet(tailShndxMetaDir, SKStore.SID("shndx")),
               ) match {
               | (Some(sl), Some(sm)) ->
                 writer.set(
@@ -9990,9 +10002,9 @@ class ElfLinker(
                     ctx,
                     values.first,
                     sl,
-                    objExports.maybeGet(ctx, key),
+                    ctx.maybeGet(objExports, key),
                     objExports,
-                    globalWinnersByObj.maybeGet(ctx, key),
+                    ctx.maybeGet(globalWinnersByObj, key),
                     sm,
                   ),
                 )
@@ -10008,10 +10020,9 @@ class ElfLinker(
     // Reactive `.debug_*` pipeline: only objects that actually carry `.debug_*`
     // sections (e.g. C runtime `.o`s) enter `debugObjInputs`, so edits to the
     // vast majority of objects without `.debug_*` cut off `mergedDebugDir` in O(1)!
-    debugObjInputs = SKStore.EHandle::multiMap(
+    debugObjInputs = g.multiMap(
       SKStore.SID::keyType,
       ElfDebugObjInputFile::type,
-      context,
       Array[
         (
           objTailInputs,
@@ -10038,10 +10049,10 @@ class ElfLinker(
       ],
       SKStore.DirName::create("/filin_elf/debug_obj_inputs/"),
     );
-    debugRefSyms = debugObjInputs.map(
+    debugRefSyms = g.map(
+      debugObjInputs,
       SKStore.SID::keyType,
       SKStore.IntFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/debug_ref_syms/"),
       (_ctx, writer, _key, values) ~> {
         for (nm in values.first.extRefSyms) {
@@ -10049,23 +10060,23 @@ class ElfLinker(
         }
       },
     );
-    debugSymOwners = debugRefSyms.map(
+    debugSymOwners = g.map(
+      debugRefSyms,
       SKStore.SID::keyType,
       ElfDebugSymOwnerFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/debug_sym_owners/"),
       (ctx, writer, key, _values) ~> {
-        globalDefDir.maybeGet(ctx, key) match {
+        ctx.maybeGet(globalDefDir, key) match {
         | Some(w @ ElfGlobalDefWinner _) ->
           writer.set(key, ElfDebugSymOwnerFile(w.objId))
         | _ -> void
         }
       },
     );
-    mergedDebugDir = debugLayoutDir.map(
+    mergedDebugDir = g.map(
+      debugLayoutDir,
       SKStore.SID::keyType,
       ElfMergedDebugResult::castFile,
-      context,
       SKStore.DirName::create("/filin_elf/merged_debug/"),
       (ctx, writer, key, values) ~> {
         res: ElfMergedDebugResult = try {
@@ -10084,14 +10095,11 @@ class ElfLinker(
         };
         writer.set(key, res)
       },
-      None(),
-      true,
-      SKStore.DSTransient(),
-    );
-    mergedDebugMetaDir = mergedDebugDir.map(
+    ){storage => Some(SKStore.DSTransient())};
+    mergedDebugMetaDir = g.map(
+      mergedDebugDir,
       SKStore.SID::keyType,
       ElfMergedDebugMetaFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/merged_debug_meta/"),
       (_ctx, writer, key, values) ~> {
         values.first match {
@@ -10110,25 +10118,23 @@ class ElfLinker(
     // Ordered per-object `.symtab`/`.strtab` chunks + O(log N) `PrefixScanDir`s:
     // body edits that preserve symbol counts & string lengths cut off
     // `tailLayoutDir` in O(1) and pwrite only that object's slice in place!
-    orderedSymChunks = objSymChunks.map(
+    orderedSymChunks = g.map(
+      objSymChunks,
       SKStore.IID::keyType,
       ElfObjSymChunkFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/ordered_sym_chunks/"),
       (ctx, writer, key, values) ~> {
-        objOrderDir.maybeGet(ctx, key).each(rf ->
+        ctx.maybeGet(objOrderDir, key).each(rf ->
           writer.set(SKStore.IID(rf.value), values.first)
         )
       },
     );
-    orderedSymChunksFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin_elf/feeds/ordered_sym_chunks/"),
+    orderedSymChunksFeed = g.feed(
       orderedSymChunks,
+      Some(SKStore.DirName::create("/filin_elf/feeds/ordered_sym_chunks/")),
       10,
     );
-    symSizeScan = SKStore.PrefixScanDir::create(
-      context,
+    symSizeScan = g.prefixScan(
       orderedSymChunks,
       SKStore.DirName::create("/filin_elf/sym_size_scan/"),
       ElfSymSizeMeasure::monoid(),
@@ -10150,25 +10156,24 @@ class ElfLinker(
         )
       },
     );
-    symDigestScan = SKStore.PrefixScanDir::create(
-      context,
+    symDigestScan = g.prefixScan(
       orderedSymChunks,
       SKStore.DirName::create("/filin_elf/sym_digest_scan/"),
       ElfXorDigest::monoid(),
       (k, ch) ~> ElfXorDigest::keyed(k.value, ch.chunkDigest),
     );
-    tailLayoutDir = imageMetaDir.map(
+    tailLayoutDir = g.map(
+      imageMetaDir,
       SKStore.SID::keyType,
       ElfTailLayoutFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/tail_layout/"),
       (ctx, writer, key, values) ~> {
         values.first match {
         | ElfImageMetaErr _ -> void
         | meta @ ElfImageMetaFile _ ->
-          symTot = symSizeScan.total(ctx);
-          mergedDebugMeta = mergedDebugMetaDir
-            .maybeGet(ctx, SKStore.SID("debug"))
+          symTot = ctx.prefixTotal(symSizeScan);
+          mergedDebugMeta = ctx
+            .maybeGet(mergedDebugMetaDir, SKStore.SID("debug"))
             .default(ElfMergedDebugMetaFile(Array[], sha256(Array[])));
           writer.set(
             key,
@@ -10182,22 +10187,21 @@ class ElfLinker(
         }
       },
     );
-    tailLayoutFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin_elf/feeds/tail_layout/"),
+    tailLayoutFeed = g.feed(
       tailLayoutDir,
+      Some(SKStore.DirName::create("/filin_elf/feeds/tail_layout/")),
       10,
     );
-    tailMetaDir = tailLayoutDir.map(
+    tailMetaDir = g.map(
+      tailLayoutDir,
       SKStore.SID::keyType,
       ElfTailMetaFile::type,
-      context,
       SKStore.DirName::create("/filin_elf/tail_meta/"),
       (ctx, writer, key, values) ~> {
         tl = values.first;
         dw = mutable BinWriter();
         dw.writeBytes(tl.headerDigest);
-        symDigestScan.total(ctx).writeTo(dw);
+        ctx.prefixTotal(symDigestScan).writeTo(dw);
         writer.set(
           key,
           ElfTailMetaFile(
@@ -10209,16 +10213,14 @@ class ElfLinker(
         )
       },
     );
-    tailMetaFeed = SKStore.FeedHandle::create(
-      context,
-      SKStore.DirName::create("/filin_elf/feeds/tail_meta/"),
+    tailMetaFeed = g.feed(
       tailMetaDir,
+      Some(SKStore.DirName::create("/filin_elf/feeds/tail_meta/")),
       10,
     );
-    errorsDir = SKStore.EHandle::multiMap(
+    errorsDir = g.multiMap(
       SKStore.SID::keyType,
       FilinGraphStatus::castFile,
-      context,
       Array[
         (
           asFileHandle(parseErrors.dirName),
@@ -10284,7 +10286,7 @@ class ElfLinker(
       ],
       SKStore.DirName::create("/filin_elf/errors/"),
     );
-    diskSync = context.mkdir(
+    diskSync = g.input(
       SKStore.SID::keyType,
       ElfDiskSyncFile::type,
       SKStore.DirName::create("/filin_elf/disk_sync/"),
@@ -10438,21 +10440,97 @@ class ElfLinker(
     _ = this.putArchiveFileTracked(context, archivePath, wholeArchive)
   }
 
-  private static fun getDiskSync(
-    context: readonly SKStore.Context,
-  ): ?ElfDiskSyncFile {
-    context.getPersistent("FILIN_ELF_DISK_SYNC") match {
-    | Some(f @ ElfDiskSyncFile _) -> Some(f)
-    | _ -> None()
-    }
+  private fun getDiskSync(context: readonly SKStore.Context): ?ElfDiskSyncFile {
+    this.diskSync.unsafeMaybeGet(context, SKStore.SID("last"))
+  }
+
+  fun diskFeedNames(): Array<SKStore.DirName> {
+    Array[
+      this.imageMetaFeed.dirName,
+      this.relocatedFeed.dirName,
+      this.ehMetaFeed.dirName,
+      this.orderedEhFramesFeed.dirName,
+      this.tailLayoutFeed.dirName,
+      this.orderedSymChunksFeed.dirName,
+      this.slotFreeHolesFeed.dirName,
+    ]
+  }
+
+  fun flushPostCommit(
+    snap: readonly SKStore.Context,
+    outPath: String,
+    tick: SKStore.Tick,
+  ): (Bool, mutable SKStore.TxContext ~> void) {
+    hadSync = this.getDiskSync(snap).isSome();
+    ctx = snap.mclone();
+    try {
+      this.flushToFile(ctx, outPath)
+    } catch {
+    | exn ->
+      if (hadSync && this.getDiskSync(ctx).isNone()) {
+        throw DiskSyncClearedError(exn)
+      };
+      throw exn
+    };
+    inc = this.lastLinkWasIncremental(ctx);
+    syncOpt = this.getDiskSync(ctx);
+    (
+      inc,
+      tx ~> {
+        this.ackDiskFeeds(tx.unsafeContext(), tick);
+        syncOpt.each(sync -> tx.set(this.diskSync, SKStore.SID("last"), sync))
+      },
+    )
+  }
+
+  private fun ackDiskFeeds(
+    context: mutable SKStore.Context,
+    tick: SKStore.Tick,
+  ): void {
+    this.imageMetaFeed.ack(context, "disk", tick);
+    this.relocatedFeed.ack(context, "disk", tick);
+    this.ehMetaFeed.ack(context, "disk", tick);
+    this.orderedEhFramesFeed.ack(context, "disk", tick);
+    this.tailLayoutFeed.ack(context, "disk", tick);
+    this.orderedSymChunksFeed.ack(context, "disk", tick);
+    this.slotFreeHolesFeed.ack(context, "disk", tick);
+  }
+
+  private fun recordDiskSync(
+    context: mutable SKStore.Context,
+    outPath: String,
+    canonOut: String,
+    wasIncremental: Bool,
+  ): void {
+    recordDiskSyncState(
+      this.diskSync,
+      context,
+      outPath,
+      canonOut,
+      wasIncremental,
+    );
+    if (context.currentArrow().isNone()) {
+      context.update()
+    };
+    this.ackDiskFeeds(context, context.getTick())
   }
 
   fun clearDiskSync(ctx: mutable SKStore.Context): void {
-    ctx.removePersistent("FILIN_ELF_DISK_SYNC")
+    this.imageMetaFeed.removeCursor(ctx, "disk");
+    this.relocatedFeed.removeCursor(ctx, "disk");
+    this.ehMetaFeed.removeCursor(ctx, "disk");
+    this.orderedEhFramesFeed.removeCursor(ctx, "disk");
+    this.tailLayoutFeed.removeCursor(ctx, "disk");
+    this.orderedSymChunksFeed.removeCursor(ctx, "disk");
+    this.slotFreeHolesFeed.removeCursor(ctx, "disk");
+    this.diskSync.writeArray(ctx, SKStore.SID("last"), Array[]);
+    if (ctx.currentArrow().isNone()) {
+      ctx.update()
+    }
   }
 
-  fun lastLinkWasIncremental(context: mutable SKStore.Context): Bool {
-    static::getDiskSync(context).map(c -> c.wasIncremental).default(false)
+  fun lastLinkWasIncremental(context: readonly SKStore.Context): Bool {
+    this.getDiskSync(context).map(c -> c.wasIncremental).default(false)
   }
 
   private fun getRelocatedOk(
@@ -10638,7 +10716,7 @@ class ElfLinker(
       linkError("missing ELF image meta")
     };
     canonOut = canonicalizeOutPath(outPath);
-    prevSync = static::getDiskSync(context);
+    prevSync = this.getDiskSync(context);
 
     // Never mutate `-shared` `.so` files in-place via pwrite (#1)!
     canPatchInPlace = if (config.shared) {
@@ -10672,7 +10750,7 @@ class ElfLinker(
           if (!fpMatches) {
             false
           } else {
-            this.imageMetaFeed.changesAfter(context, st.lastDiskTick) match {
+            this.imageMetaFeed.pending(context, "disk") match {
             | SKStore.FeedDelta(mks, _) -> mks.isEmpty()
             | SKStore.FeedReset _ -> false
             }
@@ -10684,19 +10762,16 @@ class ElfLinker(
 
     if (canPatchInPlace) {
       st = prevSync.fromSome();
-      this.relocatedFeed.changesAfter(context, st.lastDiskTick) match {
+      this.relocatedFeed.pending(context, "disk") match {
       | SKStore.FeedDelta(rks, _) ->
         relocChanged = rks.collect(Array);
-        ehLayoutChanged = this.ehMetaFeed.changesAfter(
-          context,
-          st.lastDiskTick,
-        ) match {
+        ehLayoutChanged = this.ehMetaFeed.pending(context, "disk") match {
         | SKStore.FeedDelta(eks, _) -> !eks.isEmpty()
         | SKStore.FeedReset _ -> true
         };
-        (ehObjReset, ehObjChanged) = this.orderedEhFramesFeed.changesAfter(
+        (ehObjReset, ehObjChanged) = this.orderedEhFramesFeed.pending(
           context,
-          st.lastDiskTick,
+          "disk",
         ) match {
         | SKStore.FeedDelta(eks, _) -> (false, eks.collect(Array))
         | SKStore.FeedReset _ -> (true, Array[])
@@ -10704,16 +10779,13 @@ class ElfLinker(
         ehFullRebuild = ehLayoutChanged || ehObjReset;
         ehAnyChanged = ehFullRebuild || !ehObjChanged.isEmpty();
 
-        tailLayoutChanged = this.tailLayoutFeed.changesAfter(
-          context,
-          st.lastDiskTick,
-        ) match {
+        tailLayoutChanged = this.tailLayoutFeed.pending(context, "disk") match {
         | SKStore.FeedDelta(tks, _) -> !tks.isEmpty()
         | SKStore.FeedReset _ -> true
         };
-        (symReset, symChunksChanged) = this.orderedSymChunksFeed.changesAfter(
+        (symReset, symChunksChanged) = this.orderedSymChunksFeed.pending(
           context,
-          st.lastDiskTick,
+          "disk",
         ) match {
         | SKStore.FeedDelta(sks, _) -> (false, sks.collect(Array))
         | SKStore.FeedReset _ -> (true, Array[])
@@ -10734,7 +10806,7 @@ class ElfLinker(
             (meta.hasEhFrame && ehAnyChanged) ||
             tailAnyChanged;
           if (!anyChanged) {
-            recordDiskSyncState(context, outPath, canonOut, true);
+            this.recordDiskSync(context, outPath, canonOut, true);
             return void
           };
           tailMeta = this.tailMetaDir.get(context, SKStore.SID("meta"));
@@ -10757,9 +10829,9 @@ class ElfLinker(
             try {
               // Zero only newly freed or resized free-list holes from
               // `slotFreeHolesFeed` (O(|delta|): zero work on normal edits).
-              (holesReset, holesChanged) = this.slotFreeHolesFeed.changesAfter(
+              (holesReset, holesChanged) = this.slotFreeHolesFeed.pending(
                 context,
-                st.lastDiskTick,
+                "disk",
               ) match {
               | SKStore.FeedDelta(hks, _) -> (false, hks.collect(Array))
               | SKStore.FeedReset _ -> (true, Array[])
@@ -11024,7 +11096,7 @@ class ElfLinker(
               this.clearDiskSync(context);
               throw exn
             };
-            recordDiskSyncState(context, outPath, canonOut, true);
+            this.recordDiskSync(context, outPath, canonOut, true);
             return void
           }
         }
@@ -11034,7 +11106,7 @@ class ElfLinker(
 
     (img, tailBytes) = this.assembleFullImageParts(context, layout, meta);
     elfWriteFilePartsAtomic(outPath, img, tailBytes);
-    recordDiskSyncState(context, outPath, canonOut, false)
+    this.recordDiskSync(context, outPath, canonOut, false)
   }
 
   fun linkToFile(
@@ -11202,6 +11274,7 @@ private fun elfWriteFilePartsAtomic(
 @debug
 @no_inline
 private fun recordDiskSyncState(
+  diskSync: SKStore.EHandle<SKStore.SID, ElfDiskSyncFile>,
   context: mutable SKStore.Context,
   outPath: String,
   canonOut: String,
@@ -11212,17 +11285,20 @@ private fun recordDiskSyncState(
   | None() -> (-1, -1, -1)
   };
   fp = computeDiskFileFingerprint(outPath).default(Array[]);
-  context.setPersistent(
-    "FILIN_ELF_DISK_SYNC",
-    ElfDiskSyncFile(
-      canonOut,
-      sz,
-      mt,
-      ct,
-      fp,
-      context.getTick(),
-      wasIncremental,
-    ),
+  diskSync.writeArray(
+    context,
+    SKStore.SID("last"),
+    Array[
+      ElfDiskSyncFile(
+        canonOut,
+        sz,
+        mt,
+        ct,
+        fp,
+        context.getTick(),
+        wasIncremental,
+      ),
+    ],
   )
 }
 

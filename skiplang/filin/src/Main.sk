@@ -441,383 +441,104 @@ private fun targetMachineFromArchOrEmul(
   }
 }
 
-private fun syncElfInputs(
-  ctx: mutable SKStore.Context,
-  linker: ElfLinker,
-  meta: CliMetaStore,
-  resolved: Array<ResolvedInput>,
-): (Array<String>, Array<String>, Int, Int) {
-  runStartSec = Time.time_ms() / 1000;
-  fmtPrefix = FormatElf().prefix();
-  slot = FormatElf().lastRunKey();
-  prevRunSec = meta.lastRunSec(ctx, slot);
-  neededLibs = mutable Vector<String>[];
-  inputOrder = mutable Vector<String>[];
-  activePaths = mutable UnorderedSet<String>[];
-  totalFiles = 0;
-  readFiles = 0;
+class CliInputSpec(
+  isArchive: Bool,
+  wholeArchive: Bool = false,
+) extends SKStore.File uses Equality {
+  static fun object(): CliInputSpec {
+    CliInputSpec(false, false)
+  }
 
-  for (item in resolved) {
-    item match {
-    | ResolvedObject(path) ->
-      if (!activePaths.contains(path)) {
-        activePaths.insert(path);
-        inputOrder.push(path);
-        !totalFiles = totalFiles + 1;
-        if (
-          meta
-            .isStatFresh(ctx, path, false, false, prevRunSec, fmtPrefix)
-            .isNone()
-        ) {
-          !readFiles = readFiles + 1;
-          prevMeta = meta.maybeGetMeta(ctx, path, fmtPrefix);
-          prevMeta.each(pm -> {
-            if (pm.isArchive) {
-              for (oldM in pm.memberIds) {
-                linker.removeArchiveMember(ctx, oldM, pm.wholeArchive)
-              }
-            }
-          });
-          preStat = CliMetaStore::statSnapshot(path);
-          bytes = readFileBytes(path);
-          changed = linker.inputs.maybeGet(ctx, SKStore.SID(path)) match {
-          | Some(prev) -> prev.bytes != bytes
-          | None() -> true
-          };
-          if (changed) {
-            SKStore.withRegion(ctx, (_, c) ~> linker.putObject(c, path, bytes))
-          };
-          meta.recordFile(
-            ctx,
-            path,
-            false,
-            false,
-            Array[],
-            fmtPrefix,
-            Some(preStat),
-            false,
-          )
-        }
-      }
-    | ResolvedArchive(path, isWhole) ->
-      if (!activePaths.contains(path)) {
-        activePaths.insert(path);
-        inputOrder.push(path);
-        !totalFiles = totalFiles + 1;
-        if (
-          meta
-            .isStatFresh(ctx, path, true, isWhole, prevRunSec, fmtPrefix)
-            .isNone()
-        ) {
-          !readFiles = readFiles + 1;
-          prevMeta = meta.maybeGetMeta(ctx, path, fmtPrefix);
-          prevMeta.each(pm -> {
-            if (!pm.isArchive) {
-              linker.removeObject(ctx, path)
-            }
-          });
-          preStat = CliMetaStore::statSnapshot(path);
-          isThin = isThinArchiveBytes(readFileHeader(path, 8));
-          memberArr = linker.putArchiveFileTracked(ctx, path, isWhole);
-          newSet = mutable UnorderedSet<String>[];
-          for (m in memberArr) newSet.insert(m);
-          prevMeta.each(pm -> {
-            if (pm.isArchive) {
-              for (oldM in pm.memberIds) {
-                if (!newSet.contains(oldM) || pm.wholeArchive != isWhole) {
-                  linker.removeArchiveMember(ctx, oldM, pm.wholeArchive)
-                }
-              }
-            }
-          });
-          meta.recordFile(
-            ctx,
-            path,
-            true,
-            isWhole,
-            memberArr,
-            fmtPrefix,
-            Some(preStat),
-            isThin,
-          )
-        }
-      }
-    | ResolvedShared(soname, _) ->
-      if (!neededLibs.contains(soname)) neededLibs.push(soname)
-    }
-  };
-
-  // Remove any previously cached ELF inputs that disappeared from the CLI.
-  stale = mutable Vector<(String, CliFileMeta)>[];
-  for ((k, vals) in meta.files.items(ctx)) {
-    if (k.value.startsWith(fmtPrefix)) {
-      rawPath = k.value.stripPrefix(fmtPrefix);
-      if (!activePaths.contains(rawPath)) {
-        for (m in vals) stale.push((rawPath, m))
-      }
-    }
-  };
-  for ((oldPath, pm) in stale) {
-    if (pm.isArchive) {
-      for (m in pm.memberIds) {
-        linker.removeArchiveMember(ctx, m, pm.wholeArchive)
-      }
-    } else {
-      linker.removeObject(ctx, oldPath)
-    };
-    meta.removeFile(ctx, oldPath, fmtPrefix)
-  };
-
-  meta.setLastRunSec(ctx, runStartSec, slot);
-  (neededLibs.toArray(), inputOrder.toArray(), readFiles, totalFiles)
+  static fun archive(wholeArchive: Bool): CliInputSpec {
+    CliInputSpec(true, wholeArchive)
+  }
 }
 
-private fun syncMachOInputs(
-  ctx: mutable SKStore.Context,
-  linker: MachOLinker,
-  meta: CliMetaStore,
-  objectPaths: Array<String>,
-  archives: Array<(String, Bool)>,
-): (Int, Int) {
-  runStartSec = Time.time_ms() / 1000;
-  fmtPrefix = FormatMachO().prefix();
-  slot = FormatMachO().lastRunKey();
-  prevRunSec = meta.lastRunSec(ctx, slot);
-  activePaths = mutable UnorderedSet<String>[];
-  totalFiles = 0;
-  readFiles = 0;
-
-  for (path in objectPaths) {
-    if (!activePaths.contains(path)) {
-      activePaths.insert(path);
-      !totalFiles = totalFiles + 1;
-      if (
-        meta
-          .isStatFresh(ctx, path, false, false, prevRunSec, fmtPrefix)
-          .isNone()
-      ) {
-        !readFiles = readFiles + 1;
-        prevMeta = meta.maybeGetMeta(ctx, path, fmtPrefix);
-        prevMeta.each(pm -> {
-          if (pm.isArchive) {
-            for (oldM in pm.memberIds) {
-              linker.removeArchiveMember(ctx, oldM, pm.wholeArchive)
-            }
-          }
-        });
-        preStat = CliMetaStore::statSnapshot(path);
-        bytes = readFileBytes(path);
-        changed = linker.inputs.maybeGet(ctx, SKStore.SID(path)) match {
-        | Some(prev) -> prev.bytes != bytes
-        | None() -> true
-        };
-        if (changed) {
-          SKStore.withRegion(ctx, (_, c) ~> linker.putObject(c, path, bytes))
-        };
-        meta.recordFile(
-          ctx,
-          path,
-          false,
-          false,
-          Array[],
-          fmtPrefix,
-          Some(preStat),
-          false,
-        )
-      }
+private fun syncInputSpecs(
+  tx: mutable SKStore.TxContext,
+  specsDir: SKStore.EHandle<SKStore.SID, CliInputSpec>,
+  specs: Array<(String, CliInputSpec)>,
+): Int {
+  active = mutable Map<String, CliInputSpec>[];
+  for ((path, spec) in specs) {
+    if (!active.containsKey(path)) {
+      active.set(path, spec)
     }
   };
-
-  for ((path, isWhole) in archives) {
-    if (!activePaths.contains(path)) {
-      activePaths.insert(path);
-      !totalFiles = totalFiles + 1;
-      if (
-        meta
-          .isStatFresh(ctx, path, true, isWhole, prevRunSec, fmtPrefix)
-          .isNone()
-      ) {
-        !readFiles = readFiles + 1;
-        prevMeta = meta.maybeGetMeta(ctx, path, fmtPrefix);
-        prevMeta.each(pm -> {
-          if (!pm.isArchive) {
-            linker.removeObject(ctx, path)
-          }
-        });
-        preStat = CliMetaStore::statSnapshot(path);
-        isThin = isThinArchiveBytes(readFileHeader(path, 8));
-        memberArr = linker.putArchiveFileTracked(ctx, path, isWhole);
-        newSet = mutable UnorderedSet<String>[];
-        for (m in memberArr) newSet.insert(m);
-        prevMeta.each(pm -> {
-          if (pm.isArchive) {
-            for (oldM in pm.memberIds) {
-              if (!newSet.contains(oldM) || pm.wholeArchive != isWhole) {
-                linker.removeArchiveMember(ctx, oldM, pm.wholeArchive)
-              }
-            }
-          }
-        });
-        meta.recordFile(
-          ctx,
-          path,
-          true,
-          isWhole,
-          memberArr,
-          fmtPrefix,
-          Some(preStat),
-          isThin,
-        )
-      }
+  for (k in tx.keys(specsDir)) {
+    if (!active.containsKey(k.value)) {
+      tx.remove(specsDir, k)
     }
   };
-
-  stale = mutable Vector<(String, CliFileMeta)>[];
-  for ((k, vals) in meta.files.items(ctx)) {
-    if (k.value.startsWith(fmtPrefix)) {
-      rawPath = k.value.stripPrefix(fmtPrefix);
-      if (!activePaths.contains(rawPath)) {
-        for (m in vals) stale.push((rawPath, m))
-      }
+  addedOrChanged = 0;
+  for (path => spec in active) {
+    sid = SKStore.SID(path);
+    prev = tx.maybeGet(specsDir, sid);
+    if (prev.isNone() || prev.fromSome() != spec) {
+      tx.set(specsDir, sid, spec);
+      !addedOrChanged = addedOrChanged + 1
     }
   };
-  for ((oldPath, pm) in stale) {
-    if (pm.isArchive) {
-      for (m in pm.memberIds) {
-        linker.removeArchiveMember(ctx, m, pm.wholeArchive)
-      }
-    } else {
-      linker.removeObject(ctx, oldPath)
-    };
-    meta.removeFile(ctx, oldPath, fmtPrefix)
-  };
-
-  meta.setLastRunSec(ctx, runStartSec, slot);
-  (readFiles, totalFiles)
+  addedOrChanged
 }
 
-private fun syncWasmInputs(
-  ctx: mutable SKStore.Context,
-  linker: WasmLinker,
-  meta: CliMetaStore,
-  objectPaths: Array<String>,
-  archives: Array<(String, Bool)>,
-): (Int, Int) {
-  runStartSec = Time.time_ms() / 1000;
-  fmtPrefix = FormatWasm().prefix();
-  slot = FormatWasm().lastRunKey();
-  prevRunSec = meta.lastRunSec(ctx, slot);
-  activePaths = mutable UnorderedSet<String>[];
-  totalFiles = 0;
-  readFiles = 0;
-
-  for (path in objectPaths) {
-    if (!activePaths.contains(path)) {
-      activePaths.insert(path);
-      !totalFiles = totalFiles + 1;
-      if (
-        meta
-          .isStatFresh(ctx, path, false, false, prevRunSec, fmtPrefix)
-          .isNone()
-      ) {
-        !readFiles = readFiles + 1;
-        prevMeta = meta.maybeGetMeta(ctx, path, fmtPrefix);
-        prevMeta.each(pm -> {
-          if (pm.isArchive) {
-            for (oldM in pm.memberIds) {
-              linker.removeArchiveMember(ctx, oldM, pm.wholeArchive)
-            }
-          }
-        });
-        preStat = CliMetaStore::statSnapshot(path);
-        bytes = readFileBytes(path);
-        changed = linker.inputs.maybeGet(ctx, SKStore.SID(path)) match {
-        | Some(prev) -> prev.bytes != bytes
-        | None() -> true
-        };
-        if (changed) {
-          linker.putObject(ctx, path, bytes)
-        };
-        meta.recordFile(
-          ctx,
-          path,
-          false,
-          false,
-          Array[],
-          fmtPrefix,
-          Some(preStat),
-          false,
-        )
-      }
-    }
-  };
-
-  for ((path, isWhole) in archives) {
-    if (!activePaths.contains(path)) {
-      activePaths.insert(path);
-      !totalFiles = totalFiles + 1;
-      if (
-        meta
-          .isStatFresh(ctx, path, true, isWhole, prevRunSec, fmtPrefix)
-          .isNone()
-      ) {
-        !readFiles = readFiles + 1;
-        prevMeta = meta.maybeGetMeta(ctx, path, fmtPrefix);
-        prevMeta.each(pm -> {
-          if (!pm.isArchive) {
-            linker.removeObject(ctx, path)
-          }
-        });
-        preStat = CliMetaStore::statSnapshot(path);
-        isThin = isThinArchiveBytes(readFileHeader(path, 8));
-        memberArr = linker.putArchiveFileTracked(ctx, path, isWhole);
-        newSet = mutable UnorderedSet<String>[];
-        for (m in memberArr) newSet.insert(m);
-        prevMeta.each(pm -> {
-          if (pm.isArchive) {
-            for (oldM in pm.memberIds) {
-              if (!newSet.contains(oldM) || pm.wholeArchive != isWhole) {
-                linker.removeArchiveMember(ctx, oldM, pm.wholeArchive)
-              }
-            }
-          }
-        });
-        meta.recordFile(
-          ctx,
-          path,
-          true,
-          isWhole,
-          memberArr,
-          fmtPrefix,
-          Some(preStat),
-          isThin,
-        )
-      }
-    }
-  };
-
-  stale = mutable Vector<(String, CliFileMeta)>[];
-  for ((k, vals) in meta.files.items(ctx)) {
-    if (k.value.startsWith(fmtPrefix)) {
-      rawPath = k.value.stripPrefix(fmtPrefix);
-      if (!activePaths.contains(rawPath)) {
-        for (m in vals) stale.push((rawPath, m))
-      }
-    }
-  };
-  for ((oldPath, pm) in stale) {
-    if (pm.isArchive) {
-      for (m in pm.memberIds) {
-        linker.removeArchiveMember(ctx, m, pm.wholeArchive)
-      }
-    } else {
-      linker.removeObject(ctx, oldPath)
+fun expandArchiveMembersFromBytes(
+  archivePath: String,
+  bytes: Array<UInt8>,
+  fmt: TargetFormat,
+  readMember: String -> ?Array<UInt8>,
+): Array<(String, ObjectBytesFile)> {
+  try {
+    rawMembers = (fmt match {
+    | FormatElf() ->
+      parseThinArchiveMembersFromBytes(archivePath, bytes, readMember)
+    | _ -> None()
+    }) match {
+    | Some(m) -> m
+    | None() -> parseRegularArchiveMembersFromBytes(archivePath, bytes)
     };
-    meta.removeFile(ctx, oldPath, fmtPrefix)
-  };
+    out = mutable Vector<(String, ObjectBytesFile)>[];
+    for ((idx, pair) in rawMembers.items()) {
+      (ident, arr) = pair;
+      if (isLlvmBitcode(arr) || matchesArchiveMemberMagic(fmt, arr)) {
+        out.push((`${archivePath}#${idx}(${ident})`, ObjectBytesFile(arr)))
+      }
+    };
+    out.toArray()
+  } catch {
+  | exn ->
+    Array[
+      (archivePath, ObjectBytesFile(Array[], Some(filinStatusFromExn(exn)))),
+    ]
+  }
+}
 
-  meta.setLastRunSec(ctx, runStartSec, slot);
-  (readFiles, totalFiles)
+private fun emitArchiveMembersFromFs(
+  fmt: TargetFormat,
+  r: mutable SKStore.ReadContext,
+  w: mutable SKStore.TWriter<SKStore.SID, ObjectBytesFile>,
+  fs: Cli.FsBytesHandle,
+  archivePath: String,
+): void {
+  fs.read(r, archivePath) match {
+  | None() ->
+    w.set(
+      SKStore.SID(archivePath),
+      ObjectBytesFile(
+        Array[],
+        Some(FilinGraphFailed(`cannot read archive '${archivePath}'`)),
+      ),
+    )
+  | Some(bytes) ->
+    for ((mid, ob) in expandArchiveMembersFromBytes(
+      archivePath,
+      bytes,
+      fmt,
+      p -> fs.read(r, p),
+    )) {
+      w.set(SKStore.SID(mid), ob)
+    }
+  }
 }
 
 @debug
@@ -835,7 +556,7 @@ private fun removeDbFiles(dbPath: String): void {
   removePathQuiet(`${dbPath}.ver`);
 }
 
-// POSIX/BSD `flock(fd, op)` (`LOCK_EX = 2`, `LOCK_NB = 4` on both Linux & macOS).
+// POSIX/BSD `flock(fd, op)` (`LOCK_EX = 2` on both Linux & macOS).
 @cpp_extern("flock")
 @no_alloc
 private untracked native fun cFlock(fd: Int32, op: Int32): Int32;
@@ -843,7 +564,7 @@ private untracked native fun cFlock(fd: Int32, op: Int32): Int32;
 // Acquire a kernel-managed blocking exclusive `flock(LOCK_EX)` on
 // `<dbPath>.filin.lock`. The caller keeps the returned fd open until the link
 // or fallback completes; the kernel automatically releases the lock on close
-// or crash (eliminating concurrent output/cache corruption under contention).
+// or crash.
 @debug
 @no_inline
 private untracked fun acquireDbLock(lockPath: String): ?Int {
@@ -866,107 +587,212 @@ private fun canUsePersistentDbForOutPath(outPath: String): Bool {
   }
 }
 
-// Run a cached child process under a blocking kernel `flock` on
-// `<dbPath>.filin.lock` with schema version checks and automatic recovery on
-// corrupted `--data` files.
-private untracked fun runWithPersistentDb(
-  selfBin: String,
-  dbPath: String,
-  rawArgs: Array<String>,
-): ?Int {
-  lockPath = `${dbPath}.filin.lock`;
-  lockFd = acquireDbLock(lockPath) match {
-  | Some(fd) -> fd
-  | None() -> return None()
-  };
-  verPath = `${dbPath}.ver`;
-  okPath = `${dbPath}.filin.ok`;
-  childBin = resolveSelfExecutableRealPath(selfBin).default(selfBin);
-  try {
-    // Check schema version and minimum valid DB size before attempting `--data`.
-    if (FileSystem.exists(dbPath)) {
-      verOk =
-        FileSystem.exists(verPath) &&
-        (try {
-          FileSystem.readTextFile(verPath).trim() == kFilinCacheSchemaVersion
-        } catch {
-        | _ -> false
-        });
-      sizeOk = FileSystem.stat(dbPath) match {
-      | Some(st) -> st.kind() == FKRegular() && st.size >= 4096
-      | None() -> false
-      };
-      if (!verOk || !sizeOk) {
-        removeDbFiles(dbPath)
-      }
-    };
+class CliOutputSpec(
+  outPath: String,
+  verbose: Bool = false,
+  runNonce: Int = 0,
+) extends SKStore.File uses Equality {
+  static fun forPath(outPath: String, verbose: Bool): CliOutputSpec {
+    // Distinct per-invocation nonce wakes only the post-commit `disk` sink
+    // (never linker mappers) so deleted or externally overwritten outputs are
+    // always validated/regenerated while unchanged outputs stay O(1).
+    CliOutputSpec(outPath, verbose, Time.time_ns())
+  }
+}
 
-    runOnce = (modeFlag: String) -> {
-      removePathQuiet(okPath);
-      childArgs = Array[
-        childBin,
-        modeFlag,
-        dbPath,
-        "--filin-state-active",
-      ].concat(rawArgs);
-      Posix.Popen::create{
-        args => childArgs,
-        env => Map["FILIN_OK_STAMP" => okPath],
-      } match {
-      | Success(proc) -> Some(proc.wait())
-      | Failure(_) -> None()
-      }
-    };
+class FilinHandles(
+  fs: Cli.FsBytesHandle,
+  inputSpecs: SKStore.EHandle<SKStore.SID, CliInputSpec>,
+  outDir: SKStore.EHandle<SKStore.UnitID, CliOutputSpec>,
+  outFeed: SKStore.FeedHandle<SKStore.UnitID, CliOutputSpec>,
+  elf: ?ElfLinker,
+  macho: ?MachOLinker,
+  wasm: ?WasmLinker,
+)
 
-    usedData = FileSystem.exists(dbPath);
-    modeFlag = if (usedData) "--data" else "--init";
-    statusOpt = runOnce(modeFlag);
-    statusOpt match {
-    | None() ->
-      // Popen failed: fall back cleanly to in-memory link without wiping DB.
-      removePathQuiet(okPath);
-      Posix.close(lockFd);
-      None()
-    | Some(st0) ->
-      status = st0;
-      popenFailed = false;
-      if (!status.success() && usedData && !FileSystem.exists(okPath)) {
-        // Child failed before reaching `main()` (likely corrupted/truncated DB);
-        // wipe the broken state DB and retry once with `--init`.
-        removeDbFiles(dbPath);
-        runOnce("--init") match {
-        | Some(st1) -> !status = st1
-        | None() -> !popenFailed = true
-        }
-      };
-      if (popenFailed) {
-        removePathQuiet(okPath);
-        Posix.close(lockFd);
-        None()
-      } else {
-        if (status.success() && FileSystem.exists(dbPath)) {
-          try {
-            FileSystem.writeTextFile(verPath, `${kFilinCacheSchemaVersion}\n`)
-          } catch {
+fun filinService(
+  fmt: TargetFormat,
+  withSinks: Bool = true,
+): Skapi.ReactiveService<FilinHandles> {
+  builder = Skapi.ServiceBuilder::create(
+    "filin",
+    kFilinVersion,
+    "Fast Incremental Linker, In-place & Native",
+    g ~> {
+      fs = Cli.FsBytesHandle::create(
+        g,
+        SKStore.DirName::create("/filin_cli/fs/"),
+      );
+      inputSpecs = g.input(
+        SKStore.SID::keyType,
+        CliInputSpec::type,
+        SKStore.DirName::create("/filin_cli/input_specs/"),
+      );
+      outDir = g.input(
+        SKStore.UnitID::keyType,
+        CliOutputSpec::type,
+        SKStore.DirName::create("/filin_cli/out_path/"),
+      );
+      outFeed = g.feed(outDir);
+      inputs = g.map(
+        inputSpecs,
+        SKStore.SID::keyType,
+        ObjectBytesFile::type,
+        SKStore.DirName::create("/filin_cli/inputs/"),
+        (r, w, key, values) ~> {
+          path = key.value;
+          values.first match {
+          | CliInputSpec(false, _) ->
+            fs.read(r, path) match {
+            | Some(bytes) -> w.set(key, ObjectBytesFile(bytes))
+            | None() ->
+              w.set(
+                key,
+                ObjectBytesFile(
+                  Array[],
+                  Some(FilinGraphFailed(`cannot read object '${path}'`)),
+                ),
+              )
+            }
+          | CliInputSpec(true, true) ->
+            emitArchiveMembersFromFs(fmt, r, w, fs, path)
+          | CliInputSpec(true, false) -> void
+          }
+        },
+      );
+      archiveInputs = g.map(
+        inputSpecs,
+        SKStore.SID::keyType,
+        ObjectBytesFile::type,
+        SKStore.DirName::create("/filin_cli/archive_inputs/"),
+        (r, w, key, values) ~> {
+          values.first match {
+          | CliInputSpec(true, false) ->
+            emitArchiveMembersFromFs(fmt, r, w, fs, key.value)
           | _ -> void
           }
-        };
-        removePathQuiet(okPath);
-        Posix.close(lockFd);
-        Some(
-          if (status.success()) 0 else {
-            code = status.exitcode();
-            if (code > 0) code else 1
-          },
+        },
+      );
+      fmt match {
+      | FormatElf() ->
+        configDir = g.input(
+          SKStore.SID::keyType,
+          ElfLinkConfig::type,
+          SKStore.DirName::create("/filin_elf/config/"),
+          Array[(SKStore.SID("config"), ElfLinkConfig{})],
+        );
+        FilinHandles(
+          fs,
+          inputSpecs,
+          outDir,
+          outFeed,
+          Some(ElfLinker::buildFromDirs(g, inputs, archiveInputs, configDir)),
+          None(),
+          None(),
+        )
+      | FormatMachO() ->
+        configDir = g.input(
+          SKStore.SID::keyType,
+          MachOLinkConfig::type,
+          SKStore.DirName::create("/filin_macho/config/"),
+          Array[(SKStore.SID("config"), MachOLinkConfig{})],
+        );
+        FilinHandles(
+          fs,
+          inputSpecs,
+          outDir,
+          outFeed,
+          None(),
+          Some(MachOLinker::buildFromDirs(g, inputs, archiveInputs, configDir)),
+          None(),
+        )
+      | FormatWasm() ->
+        configDir = g.input(
+          SKStore.SID::keyType,
+          LinkConfig::type,
+          SKStore.DirName::create("/filin/config/"),
+          Array[(SKStore.SID("config"), LinkConfig{})],
+        );
+        FilinHandles(
+          fs,
+          inputSpecs,
+          outDir,
+          outFeed,
+          None(),
+          None(),
+          Some(WasmLinker::buildFromDirs(g, inputs, archiveInputs, configDir)),
         )
       }
-    }
-  } catch {
-  | exn ->
-    removePathQuiet(okPath);
-    Posix.close(lockFd);
-    throw exn
-  }
+    },
+  );
+  if (!withSinks) {
+    return builder.build()
+  };
+  builder
+    .sink(
+      "disk",
+      h ~> {
+        extra = h.elf match {
+        | Some(l) -> l.diskFeedNames()
+        | None() ->
+          h.macho match {
+          | Some(l) -> l.diskFeedNames()
+          | None() ->
+            h.wasm match {
+            | Some(l) -> l.diskFeedNames()
+            | None() -> Array[]
+            }
+          }
+        };
+        Array[h.outFeed.dirName].concat(extra)
+      },
+      (snap, h, _, tick) ~> {
+        h.outDir.unsafeMaybeGet(snap, SKStore.UnitID::singleton) match {
+        | Some(outSpec) if (!outSpec.outPath.isEmpty()) ->
+          outPath = outSpec.outPath;
+          outFeed = h.outFeed;
+          ackOpt: ?(mutable SKStore.TxContext ~> void) = h.elf match {
+          | Some(linker) ->
+            (inc, ack) = linker.flushPostCommit(snap, outPath, tick);
+            if (outSpec.verbose) {
+              print_error(
+                `filin: linked ${outPath} (format=elf64, incremental=${inc})\n`,
+              )
+            };
+            Some(ack)
+          | None() ->
+            h.macho match {
+            | Some(linker) ->
+              (inc, ack) = linker.flushPostCommit(snap, outPath, tick);
+              if (outSpec.verbose) {
+                print_error(
+                  `filin: linked ${outPath} (format=macho, incremental=${inc})\n`,
+                )
+              };
+              Some(ack)
+            | None() ->
+              h.wasm.map(linker -> {
+                (inc, ack) = linker.flushPostCommit(snap, outPath, tick);
+                if (outSpec.verbose) {
+                  print_error(
+                    `filin: linked ${outPath} (format=wasm32, incremental=${inc})\n`,
+                  )
+                };
+                ack
+              })
+            }
+          };
+          ackOpt.map(ack ->
+            tx ~> {
+              tx.feedSetWatermark(outFeed, `\0cursor:disk`, tick);
+              ack(tx)
+            }
+          )
+        | _ -> None()
+        }
+      },
+    )
+    .build()
 }
 
 class ResolvedExternalLinkSpec{
@@ -1011,21 +837,17 @@ fun expandArchiveMembersReactive(
   fmt: TargetFormat,
 ): Array<(String, ObjectBytesFile)> {
   try {
-    rawMembers = (fmt match {
-    | FormatElf() -> readThinArchiveMembers(archivePath)
-    | _ -> None()
-    }) match {
-    | Some(m) -> m
-    | None() -> readRegularArchiveMembers(archivePath)
-    };
-    out = mutable Vector<(String, ObjectBytesFile)>[];
-    for ((idx, pair) in rawMembers.items()) {
-      (ident, arr) = pair;
-      if (isLlvmBitcode(arr) || matchesArchiveMemberMagic(fmt, arr)) {
-        out.push((`${archivePath}#${idx}(${ident})`, ObjectBytesFile(arr)))
+    bytes = readFileBytes(archivePath);
+    expandArchiveMembersFromBytes(archivePath, bytes, fmt, fullPath ->
+      FileSystem.stat(fullPath) match {
+      | Some(st) if (st.kind() == FKRegular()) -> Some(readFileBytes(fullPath))
+      | Some(_) ->
+        linkError(
+          `non-regular member '${fullPath}' in thin archive '${archivePath}'`,
+        )
+      | None() -> None()
       }
-    };
-    out.toArray()
+    )
   } catch {
   | exn ->
     Array[
@@ -1067,7 +889,6 @@ private class ParsedFilinArgs{
   slotSlackOpt: ?Int,
   stateDbOpt: ?String,
   noCache: Bool,
-  stateActive: Bool,
   verbose: Bool,
   sawVersion: Bool,
   sawHelp: Bool,
@@ -1153,7 +974,6 @@ private fun parseFilinArgs(
   slotSlackOpt: ?Int = None();
   stateDbOpt: ?String = None();
   noCache = false;
-  stateActive = false;
   verbose = Environ.varOpt("FILIN_VERBOSE") == Some("1");
   sawVersion = false;
   sawHelp = false;
@@ -1183,16 +1003,6 @@ private fun parseFilinArgs(
       !i = i + 1
     } else if (a == "--") {
       !afterDoubleDash = true;
-      !i = i + 1
-    } else if (
-      (a == "--data" || a == "--init") &&
-      i + 2 < args.size() &&
-      args[i + 2] == "--filin-state-active"
-    ) {
-      !stateActive = true;
-      !i = i + 3
-    } else if (a == "--filin-state-active") {
-      !stateActive = true;
       !i = i + 1
     } else if (a == "--no-cache") {
       !noCache = true;
@@ -1839,7 +1649,6 @@ private fun parseFilinArgs(
       slotSlackOpt,
       stateDbOpt,
       noCache,
-      stateActive,
       verbose,
       sawVersion,
       sawHelp,
@@ -1863,49 +1672,6 @@ private fun parseFilinArgs(
       ltoOptLevel,
     },
   )
-}
-
-private fun invalidateFilinDiskSync(
-  ctx: mutable SKStore.Context,
-  fmt: TargetFormat,
-): void {
-  fmt match {
-  | FormatMachO() ->
-    if (
-      ctx
-        .unsafeMaybeGetEagerDir(
-          SKStore.DirName::create("/filin_macho/disk_sync/"),
-        )
-        .isSome()
-    ) {
-      MachOLinker::openOrCreate(ctx).clearDiskSync(ctx)
-    }
-  | FormatElf() ->
-    if (
-      ctx
-        .unsafeMaybeGetEagerDir(
-          SKStore.DirName::create("/filin_elf/disk_sync/"),
-        )
-        .isSome()
-    ) {
-      ElfLinker::openOrCreate(ctx).clearDiskSync(ctx);
-      ctx.update()
-    }
-  | FormatWasm() ->
-    if (
-      ctx
-        .unsafeMaybeGetEagerDir(SKStore.DirName::create("/filin/disk_sync/"))
-        .isSome()
-    ) {
-      WasmLinker::openOrCreate(ctx).clearDiskSync(ctx)
-    }
-  }
-}
-
-fun invalidateAllDiskSync(ctx: mutable SKStore.Context): void {
-  invalidateFilinDiskSync(ctx, FormatElf());
-  invalidateFilinDiskSync(ctx, FormatMachO());
-  invalidateFilinDiskSync(ctx, FormatWasm())
 }
 
 private fun buildCliOptions(
@@ -2093,22 +1859,43 @@ private fun ltoVersionForPaths(paths: readonly Sequence<String>): String {
   ""
 }
 
+private fun runFilinServiceWithClearOnDiskFailure(
+  fmt: TargetFormat,
+  durability: SKStore.Durability,
+  f: (mutable SKStore.TxContext, FilinHandles) ~> void,
+): void {
+  svc = filinService(fmt);
+  try {
+    svc.run{durability}(f)
+  } catch {
+  | DiskSyncClearedError(inner) ->
+    try {
+      filinService(fmt, false).run{durability}((tx, h) ~> {
+        h.elf.each(l -> l.clearDiskSync(tx.unsafeContext()));
+        h.macho.each(l -> l.clearDiskSync(tx.unsafeContext()));
+        h.wasm.each(l -> l.clearDiskSync(tx.unsafeContext()))
+      })
+    } catch {
+    | _ -> void
+    };
+    throw inner
+  }
+}
+
 private fun executeFilinLink(
-  ctx: mutable SKStore.Context,
+  durability: SKStore.Durability,
   fmt: TargetFormat,
   opts: CliOptions,
   targetMach: ?Int,
-): (String, Bool, Int, Int) {
+): void {
   checkFormatSpecificFlags(fmt, opts).each(reason ->
     throw FallbackRequestedError(reason)
   );
-  meta = CliMetaStore::openOrCreate(ctx);
   fmt match {
   | FormatMachO() ->
     if (opts.icfAll) {
       throw FallbackRequestedError("Mach-O --icf flag requires ld64")
     };
-    linker = MachOLinker::openOrCreate(ctx);
     neededDylibs = mutable Vector<String>["/usr/lib/libSystem.B.dylib"];
     tbdSymDylibs = mutable Vector<(String, Int)>[];
     addNeededDylib = (installPath: String) -> {
@@ -2201,46 +1988,45 @@ private fun executeFilinLink(
         "Mach-O link has no .tbd symbol metadata; delegating to ld64.lld",
       )
     };
-    (readN, totalN) = syncMachOInputs(
-      ctx,
-      linker,
-      meta,
-      objPaths.toArray(),
-      archives.toArray(),
-    );
-    linker.linkToFile(
-      ctx,
-      opts.outPath,
-      MachOLinkConfig{
-        entry => opts.entry.default("_main"),
-        gcSections => opts.gcSections,
-        dylib => opts.dylib || opts.shared,
-        installName => opts.installName,
-        allowUndefined => opts.allowUndefined,
-        slotSlack => opts.slotSlack,
-        neededDylibs => neededDylibs.toArray(),
-        tbdSymbolDylibs => tbdSymDylibs.toArray(),
-        identifier => Path.basename(opts.outPath),
-        inputOrder => inputOrder.toArray(),
-        rpaths => opts.rpaths,
-        ltoCompilerVersion => ltoVersionForPaths(inputOrder),
-        ltoTargetTriple => effectiveLtoTargetTriple(
-          FormatMachO(),
-          targetMach,
-          opts.targetArch,
-        ),
-        ltoOptLevel => opts.ltoOptLevel,
-      },
-    );
-    inc = linker.lastLinkWasIncremental(ctx);
-    if (opts.verbose) {
-      print_error(
-        `filin: linked ${
-          opts.outPath
-        } (format=macho, incremental=${inc}, read=${readN}/${totalN})\n`,
-      )
+    objPathsArr = objPaths.toArray();
+    archivesArr = archives.toArray();
+    inputOrderArr = inputOrder.toArray();
+    cfg = MachOLinkConfig{
+      entry => opts.entry.default("_main"),
+      gcSections => opts.gcSections,
+      dylib => opts.dylib || opts.shared,
+      installName => opts.installName,
+      allowUndefined => opts.allowUndefined,
+      slotSlack => opts.slotSlack,
+      neededDylibs => neededDylibs.toArray(),
+      tbdSymbolDylibs => tbdSymDylibs.toArray(),
+      identifier => Path.basename(opts.outPath),
+      inputOrder => inputOrderArr,
+      rpaths => opts.rpaths,
+      ltoCompilerVersion => ltoVersionForPaths(inputOrderArr),
+      ltoTargetTriple => effectiveLtoTargetTriple(
+        FormatMachO(),
+        targetMach,
+        opts.targetArch,
+      ),
+      ltoOptLevel => opts.ltoOptLevel,
     };
-    ("macho", inc, readN, totalN)
+    specsVec = mutable Vector<(String, CliInputSpec)>[];
+    for (p in objPathsArr) specsVec.push((p, CliInputSpec::object()));
+    for ((p, isWhole) in archivesArr) {
+      specsVec.push((p, CliInputSpec::archive(isWhole)))
+    };
+    specsArr = specsVec.toArray();
+    runFilinServiceWithClearOnDiskFailure(fmt, durability, (tx, h) ~> {
+      linker = h.macho.fromSome("missing MachOLinker handle");
+      _ = syncInputSpecs(tx, h.inputSpecs, specsArr);
+      tx.set(
+        h.outDir,
+        SKStore.UnitID::singleton,
+        CliOutputSpec::forPath(opts.outPath, opts.verbose),
+      );
+      tx.set(linker.configDir, SKStore.SID("config"), cfg)
+    })
   | FormatElf() ->
     fullSearchDirs = opts.searchDirs.concat(
       defaultElfSearchDirs(targetMach, opts.sysroot),
@@ -2278,26 +2064,8 @@ private fun executeFilinLink(
         )
       }
     };
-    linker = ElfLinker::openOrCreate(ctx);
-    (baseNeededLibs, inputOrder, readN, totalN) = syncElfInputs(
-      ctx,
-      linker,
-      meta,
-      resolved.toArray(),
-    );
-    neededVec = mutable Vector<String>[];
-    for (lib in baseNeededLibs) {
-      if (!neededVec.contains(lib)) neededVec.push(lib)
-    };
-    for ((lib, _) in asNeededLibs) {
-      if (!neededVec.contains(lib)) neededVec.push(lib)
-    };
-    neededLibs = neededVec.toArray();
-    if (opts.staticExec && !neededLibs.isEmpty()) {
-      throw FallbackRequestedError(
-        "-static combined with dynamic libraries (-Bdynamic)",
-      )
-    };
+    resolvedArr = resolved.toArray();
+    asNeededArr = asNeededLibs.toArray();
     // First-wins in exact CLI order; an earlier unversioned export (`None()`)
     // shadows any later versioned definition so filin leaves it unversioned.
     seenSymVer = mutable UnorderedSet<String>[];
@@ -2316,53 +2084,82 @@ private fun executeFilinLink(
     } else {
       Some(opts.rpaths.join(":"))
     };
-    linker.linkToFile(
-      ctx,
-      opts.outPath,
-      ElfLinkConfig{
-        entry => opts.entry.default("_start"),
-        gcSections => opts.gcSections,
-        icfAll => opts.icfAll,
-        icfSafe => opts.icfSafe,
-        icfIgnoreDataAddrEq => opts.icfIgnoreDataAddrEq,
-        pie => opts.pie,
-        shared => opts.shared,
-        soname => opts.soname,
-        slotSlack => opts.slotSlack,
-        neededLibs => if (opts.staticExec) Array[] else neededLibs,
-        sharedSymVersions => if (opts.staticExec) Map[] else sharedSymVersions,
-        interpreter => if (opts.staticExec) None() else opts.interpreter,
-        runpath => runpathOpt,
-        inputOrder,
-        exportDynamic => opts.exportDynamic,
-        exportDynamicSymbols => opts.exportDynamicSymbols,
-        versionGlobalSymbols => opts.versionGlobalSymbols,
-        versionLocalAll => opts.versionLocalAll,
-        initSym => opts.initSym,
-        finiSym => opts.finiSym,
-        defSyms => opts.defSyms,
-        wrapSyms => opts.wrapSyms,
-        ltoCompilerVersion => ltoVersionForPaths(inputOrder),
-        ltoTargetTriple => effectiveLtoTargetTriple(
-          FormatElf(),
-          targetMach,
-          opts.targetArch,
-        ),
-        ltoOptLevel => opts.ltoOptLevel,
-        expectedMachine => targetMach,
-      },
-    );
-    inc = linker.lastLinkWasIncremental(ctx);
-    if (opts.verbose) {
-      print_error(
-        `filin: linked ${
-          opts.outPath
-        } (format=elf64, incremental=${inc}, read=${readN}/${totalN})\n`,
+    neededVec = mutable Vector<String>[];
+    inputOrderVec = mutable Vector<String>[];
+    specsVec = mutable Vector<(String, CliInputSpec)>[];
+    seenSpec = mutable UnorderedSet<String>[];
+    for (item in resolvedArr) {
+      item match {
+      | ResolvedObject(path) ->
+        if (!seenSpec.contains(path)) {
+          seenSpec.insert(path);
+          inputOrderVec.push(path);
+          specsVec.push((path, CliInputSpec::object()))
+        }
+      | ResolvedArchive(path, isWhole) ->
+        if (!seenSpec.contains(path)) {
+          seenSpec.insert(path);
+          inputOrderVec.push(path);
+          specsVec.push((path, CliInputSpec::archive(isWhole)))
+        }
+      | ResolvedShared(soname, _) ->
+        if (!neededVec.contains(soname)) neededVec.push(soname)
+      }
+    };
+    for ((lib, _) in asNeededArr) {
+      if (!neededVec.contains(lib)) neededVec.push(lib)
+    };
+    neededLibs = neededVec.toArray();
+    if (opts.staticExec && !neededLibs.isEmpty()) {
+      throw FallbackRequestedError(
+        "-static combined with dynamic libraries (-Bdynamic)",
       )
     };
-    ("elf64", inc, readN, totalN)
+    inputOrder = inputOrderVec.toArray();
+    specsArr = specsVec.toArray();
+    cfg = ElfLinkConfig{
+      entry => opts.entry.default("_start"),
+      gcSections => opts.gcSections,
+      icfAll => opts.icfAll,
+      icfSafe => opts.icfSafe,
+      icfIgnoreDataAddrEq => opts.icfIgnoreDataAddrEq,
+      pie => opts.pie,
+      shared => opts.shared,
+      soname => opts.soname,
+      slotSlack => opts.slotSlack,
+      neededLibs => if (opts.staticExec) Array[] else neededLibs,
+      sharedSymVersions => if (opts.staticExec) Map[] else sharedSymVersions,
+      interpreter => if (opts.staticExec) None() else opts.interpreter,
+      runpath => runpathOpt,
+      inputOrder,
+      exportDynamic => opts.exportDynamic,
+      exportDynamicSymbols => opts.exportDynamicSymbols,
+      versionGlobalSymbols => opts.versionGlobalSymbols,
+      versionLocalAll => opts.versionLocalAll,
+      initSym => opts.initSym,
+      finiSym => opts.finiSym,
+      defSyms => opts.defSyms,
+      wrapSyms => opts.wrapSyms,
+      ltoCompilerVersion => ltoVersionForPaths(inputOrder),
+      ltoTargetTriple => effectiveLtoTargetTriple(
+        FormatElf(),
+        targetMach,
+        opts.targetArch,
+      ),
+      ltoOptLevel => opts.ltoOptLevel,
+      expectedMachine => targetMach,
+    };
+    runFilinServiceWithClearOnDiskFailure(fmt, durability, (tx, h) ~> {
+      linker = h.elf.fromSome("missing ElfLinker handle");
+      _ = syncInputSpecs(tx, h.inputSpecs, specsArr);
+      tx.set(
+        h.outDir,
+        SKStore.UnitID::singleton,
+        CliOutputSpec::forPath(opts.outPath, opts.verbose),
+      );
+      tx.set(linker.configDir, SKStore.SID("config"), cfg)
+    })
   | FormatWasm() ->
-    linker = WasmLinker::openOrCreate(ctx);
     wasmDirs = opts.searchDirs;
     objPaths = mutable Vector<String>[];
     archives = mutable Vector<(String, Bool)>[];
@@ -2394,82 +2191,53 @@ private fun executeFilinLink(
         }
       }
     };
-    (readN, totalN) = syncWasmInputs(
-      ctx,
-      linker,
-      meta,
-      objPaths.toArray(),
-      archives.toArray(),
-    );
-    effectiveEntry = if (opts.entry.isSome() || opts.noEntry) {
-      opts.entry
-    } else {
-      hasStart = false;
-      ctx.update();
-      for ((_, parsedIter) in linker.parsed.items(ctx)) {
-        for (pf in parsedIter) {
-          pf match {
-          | WasmObjectFile(obj) ->
-            for (sym in obj.symbols) {
-              if (
-                !sym.isUndefined() &&
-                !sym.isLocal() &&
-                sym.name == "_start"
-              ) {
-                !hasStart = true
-              }
-            }
-          | WasmParsedErr _ -> void
-          }
-        }
-      };
-      if (hasStart) Some("_start") else None()
+    objPathsArr = objPaths.toArray();
+    archivesArr = archives.toArray();
+    inputOrderArr = inputOrder.toArray();
+    specsVec = mutable Vector<(String, CliInputSpec)>[];
+    for (p in objPathsArr) specsVec.push((p, CliInputSpec::object()));
+    for ((p, isWhole) in archivesArr) {
+      specsVec.push((p, CliInputSpec::archive(isWhole)))
     };
-    effectiveExportAll =
-      opts.exportAll ||
-      (!opts.exportDynamic &&
-        opts.exports.isEmpty() &&
-        effectiveEntry.isNone() &&
-        !opts.gcSectionsExplicit);
-    linker.linkToFile(
-      ctx,
-      opts.outPath,
-      LinkConfig{
-        exportAll => effectiveExportAll,
-        exportDynamic => opts.exportDynamic,
-        exports => opts.exports,
-        entry => effectiveEntry,
-        allowUndefined => opts.allowUndefined,
-        gcSections => opts.gcSections,
-        initialMemoryPages => opts.initialMemoryPages,
-        maxMemoryPages => opts.maxMemoryPages,
-        importMemory => opts.importMemory,
-        sharedMemory => opts.sharedMemory,
-        exportTable => opts.exportTable,
-        importTable => opts.importTable,
-        growableTable => opts.growableTable,
-        stackSize => opts.stackSize,
-        stackFirst => opts.stackFirst,
-        slotSlack => opts.slotSlack,
-        inputOrder => inputOrder.toArray(),
-        ltoCompilerVersion => ltoVersionForPaths(inputOrder),
-        ltoTargetTriple => effectiveLtoTargetTriple(
-          FormatWasm(),
-          targetMach,
-          opts.targetArch,
-        ),
-        ltoOptLevel => opts.ltoOptLevel,
-      },
-    );
-    inc = linker.lastLinkWasIncremental(ctx);
-    if (opts.verbose) {
-      print_error(
-        `filin: linked ${
-          opts.outPath
-        } (format=wasm32, incremental=${inc}, read=${readN}/${totalN})\n`,
-      )
+    specsArr = specsVec.toArray();
+    cfg = LinkConfig{
+      exportAll => opts.exportAll,
+      exportDynamic => opts.exportDynamic,
+      exports => opts.exports,
+      entry => opts.entry,
+      noEntry => opts.noEntry,
+      gcSectionsExplicit => opts.gcSectionsExplicit,
+      allowUndefined => opts.allowUndefined,
+      gcSections => opts.gcSections,
+      initialMemoryPages => opts.initialMemoryPages,
+      maxMemoryPages => opts.maxMemoryPages,
+      importMemory => opts.importMemory,
+      sharedMemory => opts.sharedMemory,
+      exportTable => opts.exportTable,
+      importTable => opts.importTable,
+      growableTable => opts.growableTable,
+      stackSize => opts.stackSize,
+      stackFirst => opts.stackFirst,
+      slotSlack => opts.slotSlack,
+      inputOrder => inputOrderArr,
+      ltoCompilerVersion => ltoVersionForPaths(inputOrderArr),
+      ltoTargetTriple => effectiveLtoTargetTriple(
+        FormatWasm(),
+        targetMach,
+        opts.targetArch,
+      ),
+      ltoOptLevel => opts.ltoOptLevel,
     };
-    ("wasm32", inc, readN, totalN)
+    runFilinServiceWithClearOnDiskFailure(fmt, durability, (tx, h) ~> {
+      linker = h.wasm.fromSome("missing WasmLinker handle");
+      _ = syncInputSpecs(tx, h.inputSpecs, specsArr);
+      tx.set(
+        h.outDir,
+        SKStore.UnitID::singleton,
+        CliOutputSpec::forPath(opts.outPath, opts.verbose),
+      );
+      tx.set(linker.configDir, SKStore.SID("config"), cfg)
+    })
   }
 }
 
@@ -2982,16 +2750,6 @@ private fun resolveExternalLinkSpecInner(
 }
 
 untracked fun main(): void {
-  // Touch stamp immediately when spawned by `runWithPersistentDb` so the parent
-  // can distinguish a corrupted-DB runtime abort from a normal linker error.
-  Environ.varOpt("FILIN_OK_STAMP").each(stamp -> {
-    try {
-      FileSystem.writeTextFile(stamp, "ok\n")
-    } catch {
-    | _ -> void
-    }
-  });
-
   argv = Environ.args().collect(Array);
   selfBin = if (argv.isEmpty()) "filin" else argv[0];
   rawArgs = argv.drop(1);
@@ -3010,258 +2768,247 @@ untracked fun main(): void {
     return void
   };
   if (p.sawVersion) {
-    if (!p.stateActive) {
-      print_string(
-        `filin ${kFilinVersion} (Fast Incremental Linker, In-place & Native)`,
-      )
-    };
+    print_string(
+      `filin ${kFilinVersion} (Fast Incremental Linker, In-place & Native)`,
+    );
     if (p.finalInputs.isEmpty()) return void
   };
 
   dbPathForLock = p.stateDbOpt.default(`${p.outPath}.filin.db`);
-  invalidateDbForEarlyFallback = () -> {
-    if (!p.stateActive && canUsePersistentDbForOutPath(p.outPath)) {
-      lockFdOpt = acquireDbLock(`${dbPathForLock}.filin.lock`);
-      removeDbFiles(dbPathForLock);
-      _ = lockFdOpt
-    }
+  lockFd = if (canUsePersistentDbForOutPath(p.outPath)) {
+    acquireDbLock(`${dbPathForLock}.filin.lock`)
+  } else {
+    None()
   };
-
-  checkFallbackFlag(p.args) match {
-  | Some(reason) ->
-    fmt = detectFormatFromArgs(
-      p.args,
-      p.outPath,
-      p.firstFilePath,
-      None(),
-      p.searchDirs,
-      p.syslibroot,
-      p.finalInputs,
-    );
-    invalidateDbForEarlyFallback();
-    execFallbackLinker(fmt, rawArgs, reason, p.verbose, selfBin)
-  | None() -> void
-  };
-  p.unknownFlag.each(flag -> {
-    fmt = detectFormatFromArgs(
-      p.args,
-      p.outPath,
-      p.firstFilePath,
-      None(),
-      p.searchDirs,
-      p.syslibroot,
-      p.finalInputs,
-    );
-    invalidateDbForEarlyFallback();
-    execFallbackLinker(
-      fmt,
-      rawArgs,
-      `unsupported flag '${flag}'`,
-      p.verbose,
-      selfBin,
-    )
-  });
-  p.parseError.each(msg -> {
-    print_error(`filin: ${msg}\n`);
-    skipExit(1)
-  });
-  if (FileSystem.isDirectory(p.outPath)) {
-    print_error(
-      `filin: cannot write output file '${p.outPath}': path is a directory\n`,
-    );
-    skipExit(1)
-  };
-  if (p.finalInputs.isEmpty()) {
-    print_error(
-      "Usage: filin -o <out> [--state-db=<path> | --no-cache] [-L<dir>] [-l<lib>] [--rpath=<dir>] [--gc-sections] [@args.rsp] <obj.o|lib.a|lib.so>...",
-    );
-    skipExit(1)
-  };
-
-  firstHeaderOpt: ?Array<UInt8> = p.firstFilePath.flatMap(fp -> {
-    try {
-      if (FileSystem.exists(fp) && !FileSystem.isDirectory(fp)) {
-        Some(readFileHeader(fp, 32))
-      } else {
-        None()
+  try {
+    invalidateDbForEarlyFallback = () -> {
+      if (canUsePersistentDbForOutPath(p.outPath)) {
+        removeDbFiles(dbPathForLock)
       }
-    } catch {
-    | _ -> None()
-    }
-  });
-  fmt = detectFormatFromArgs(
-    p.args,
-    p.outPath,
-    p.firstFilePath,
-    firstHeaderOpt,
-    p.searchDirs,
-    p.syslibroot,
-    p.finalInputs,
-  );
-  if (fmt is FormatWasm() && (p.shared || p.pie)) {
-    invalidateDbForEarlyFallback();
-    execFallbackLinker(
-      fmt,
-      rawArgs,
-      "Wasm -shared/-pie flag",
-      p.verbose,
-      selfBin,
-    )
-  };
-  if (fmt is FormatElf() && p.exportDynamic) {
-    invalidateDbForEarlyFallback();
-    execFallbackLinker(
-      fmt,
-      rawArgs,
-      "ELF --export-dynamic / -E flag",
-      p.verbose,
-      selfBin,
-    )
-  };
-  if (fmt is FormatMachO() && (!p.rpaths.isEmpty() || p.shared)) {
-    invalidateDbForEarlyFallback();
-    execFallbackLinker(
-      fmt,
-      rawArgs,
-      "Mach-O -rpath / -shared flag",
-      p.verbose,
-      selfBin,
-    )
-  };
-
-  useCache =
-    !p.noCache &&
-    Environ.varOpt("FILIN_NO_CACHE") != Some("1") &&
-    canUsePersistentDbForOutPath(p.outPath);
-  if (useCache && !p.stateActive && !SKStore.gHasContext()) {
-    runWithPersistentDb(selfBin, dbPathForLock, rawArgs) match {
-    | Some(code) -> skipExit(code)
-    | None() -> !useCache = false
-    }
-  };
-
-  effectiveSlotSlack = p.slotSlackOpt.default(
-    if (useCache || p.stateActive) 256 else 0,
-  );
-  opts = buildCliOptions(p, effectiveSlotSlack);
-  targetMach = targetMachineFromArchOrEmul(p.emulation, opts.targetArch);
-
-  runLinkSafe = (ctx: mutable SKStore.Context) ~> {
-    try {
-      _ = executeFilinLink(ctx, fmt, opts, targetMach)
-    } catch {
-    | exn @ FallbackRequestedError _ -> throw exn
-    | exn @ LinkError _ -> throw exn
-    | exn -> linkError(`I/O error while reading inputs: ${exn.getMessage()}`)
-    }
-  };
-
-  if (p.stateActive || SKStore.gHasContext()) {
-    pendingDirName = SKStore.DirName::create("/filin/pending_status/");
-    pendingKeyErr = SKStore.SID("error");
-    pendingKeyFallback = SKStore.SID("fallback");
-    ensurePendingHandle = (ctx: mutable SKStore.Context) ~>
-      if (ctx.unsafeMaybeGetEagerDir(pendingDirName).isSome()) {
-        SKStore.EHandle(
-          SKStore.SID::keyType,
-          SKStore.StringFile::type,
-          pendingDirName,
-        )
-      } else {
-        ctx.mkdir(
-          SKStore.SID::keyType,
-          SKStore.StringFile::type,
-          pendingDirName,
-        )
-      };
-    try {
-      SKStore.runLocked(SKStore.Context::create{}, ctx ~> {
-        ph = ensurePendingHandle(ctx);
-        ph.writeArray(ctx, pendingKeyFallback, Array[]);
-        ph.writeArray(ctx, pendingKeyErr, Array[]);
-        savedCtx = ctx.mclone();
-        try {
-          runLinkSafe(ctx)
-        } catch {
-        | FallbackRequestedError(reason) ->
-          ctx.replaceFromSaved(savedCtx);
-          invalidateFilinDiskSync(ctx, fmt);
-          ph2 = ensurePendingHandle(ctx);
-          ph2.writeArray(
-            ctx,
-            pendingKeyFallback,
-            Array[SKStore.StringFile(reason)],
-          )
-        | LinkError(msg) ->
-          ctx.replaceFromSaved(savedCtx);
-          invalidateFilinDiskSync(ctx, fmt);
-          ph2 = ensurePendingHandle(ctx);
-          if (Environ.varOpt("FILIN_NO_FALLBACK") != Some("1")) {
-            ph2.writeArray(
-              ctx,
-              pendingKeyFallback,
-              Array[SKStore.StringFile(msg)],
-            )
-          } else {
-            ph2.writeArray(ctx, pendingKeyErr, Array[SKStore.StringFile(msg)])
-          }
-        | exn -> throw exn
-        }
-      })
-    } catch {
-    | exn ->
-      print_error(`filin: ${exn.getMessage()}\n`);
-      skipExit(1)
     };
-    pendingHandle = SKStore.EHandle(
-      SKStore.SID::keyType,
-      SKStore.StringFile::type,
-      pendingDirName,
-    );
-    pendingError = SKStore.withContext(c ->
-      c
-        .unsafeMaybeGetEagerDir(pendingDirName)
-        .flatMap(_ -> pendingHandle.unsafeMaybeGet(c, pendingKeyErr))
-        .map(f -> f.value)
-    );
-    pendingError.each(msg -> {
+
+    checkFallbackFlag(p.args) match {
+    | Some(reason) ->
+      fmt = detectFormatFromArgs(
+        p.args,
+        p.outPath,
+        p.firstFilePath,
+        None(),
+        p.searchDirs,
+        p.syslibroot,
+        p.finalInputs,
+      );
+      invalidateDbForEarlyFallback();
+      execFallbackLinker(fmt, rawArgs, reason, p.verbose, selfBin)
+    | None() -> void
+    };
+    p.unknownFlag.each(flag -> {
+      fmt = detectFormatFromArgs(
+        p.args,
+        p.outPath,
+        p.firstFilePath,
+        None(),
+        p.searchDirs,
+        p.syslibroot,
+        p.finalInputs,
+      );
+      invalidateDbForEarlyFallback();
+      execFallbackLinker(
+        fmt,
+        rawArgs,
+        `unsupported flag '${flag}'`,
+        p.verbose,
+        selfBin,
+      )
+    });
+    p.parseError.each(msg -> {
       print_error(`filin: ${msg}\n`);
       skipExit(1)
     });
-    pendingFallback = SKStore.withContext(c ->
-      c
-        .unsafeMaybeGetEagerDir(pendingDirName)
-        .flatMap(_ -> pendingHandle.unsafeMaybeGet(c, pendingKeyFallback))
-        .map(f -> f.value)
-    );
-    pendingFallback.each(reason ->
-      execFallbackLinker(fmt, rawArgs, reason, opts.verbose, selfBin)
-    )
-  } else {
-    lockFdOpt = if (canUsePersistentDbForOutPath(p.outPath)) {
-      fdOpt = acquireDbLock(`${dbPathForLock}.filin.lock`);
-      removeDbFiles(dbPathForLock);
-      fdOpt
-    } else {
-      None()
+    if (FileSystem.isDirectory(p.outPath)) {
+      print_error(
+        `filin: cannot write output file '${p.outPath}': path is a directory\n`,
+      );
+      skipExit(1)
     };
-    ctx = SKStore.Context::mcreate{};
-    try {
-      runLinkSafe(ctx);
-      lockFdOpt.each(Posix.close)
-    } catch {
-    | FallbackRequestedError(reason) ->
+    if (p.finalInputs.isEmpty()) {
+      print_error(
+        "Usage: filin -o <out> [--state-db=<path> | --no-cache] [-L<dir>] [-l<lib>] [--rpath=<dir>] [--gc-sections] [@args.rsp] <obj.o|lib.a|lib.so>...",
+      );
+      skipExit(1)
+    };
+
+    firstHeaderOpt: ?Array<UInt8> = p.firstFilePath.flatMap(fp -> {
+      try {
+        if (FileSystem.exists(fp) && !FileSystem.isDirectory(fp)) {
+          Some(readFileHeader(fp, 32))
+        } else {
+          None()
+        }
+      } catch {
+      | _ -> None()
+      }
+    });
+    fmt = detectFormatFromArgs(
+      p.args,
+      p.outPath,
+      p.firstFilePath,
+      firstHeaderOpt,
+      p.searchDirs,
+      p.syslibroot,
+      p.finalInputs,
+    );
+    if (fmt is FormatWasm() && (p.shared || p.pie)) {
+      invalidateDbForEarlyFallback();
+      execFallbackLinker(
+        fmt,
+        rawArgs,
+        "Wasm -shared/-pie flag",
+        p.verbose,
+        selfBin,
+      )
+    };
+    if (fmt is FormatElf() && p.exportDynamic) {
+      invalidateDbForEarlyFallback();
+      execFallbackLinker(
+        fmt,
+        rawArgs,
+        "ELF --export-dynamic / -E flag",
+        p.verbose,
+        selfBin,
+      )
+    };
+    if (fmt is FormatMachO() && (!p.rpaths.isEmpty() || p.shared)) {
+      invalidateDbForEarlyFallback();
+      execFallbackLinker(
+        fmt,
+        rawArgs,
+        "Mach-O -rpath / -shared flag",
+        p.verbose,
+        selfBin,
+      )
+    };
+
+    useCache =
+      lockFd.isSome() &&
+      !p.noCache &&
+      Environ.varOpt("FILIN_NO_CACHE") != Some("1") &&
+      canUsePersistentDbForOutPath(p.outPath);
+
+    effectiveSlotSlack = p.slotSlackOpt.default(if (useCache) 256 else 0);
+    opts = buildCliOptions(p, effectiveSlotSlack);
+    targetMach = targetMachineFromArchOrEmul(p.emulation, opts.targetArch);
+
+    verPath = `${dbPathForLock}.ver`;
+    if (useCache) {
+      if (FileSystem.exists(dbPathForLock)) {
+        verOk =
+          FileSystem.exists(verPath) &&
+          (try {
+            FileSystem.readTextFile(verPath).trim() == kFilinCacheSchemaVersion
+          } catch {
+          | _ -> false
+          });
+        sizeOk = FileSystem.stat(dbPathForLock) match {
+        | Some(st) -> st.kind() == FKRegular() && st.size >= 4096
+        | None() -> false
+        };
+        if (!verOk || !sizeOk) {
+          removeDbFiles(dbPathForLock)
+        }
+      }
+    } else if (lockFd.isSome() && canUsePersistentDbForOutPath(p.outPath)) {
+      removeDbFiles(dbPathForLock)
+    };
+
+    durability = if (useCache) {
+      SKStore.Persistent(dbPathForLock)
+    } else {
+      SKStore.InMemory()
+    };
+    if (useCache) {
+      // Remove `.ver` before executing so a crash/SIGKILL mid-commit leaves no
+      // valid schema marker and the next invocation self-heals the cache.
+      removePathQuiet(verPath)
+    };
+    runLinkOnce = (dur: SKStore.Durability) -> {
+      try {
+        executeFilinLink(dur, fmt, opts, targetMach);
+        Success(void)
+      } catch {
+      | exn @ FallbackRequestedError _ -> Failure(exn)
+      | exn @ LinkError _ -> Failure(exn)
+      | exn -> Failure(exn)
+      }
+    };
+    outcome: Result<void, Exception> = runLinkOnce(durability) match {
+    | Success _ -> Success(void)
+    | Failure(exn @ FallbackRequestedError _) -> Failure(exn)
+    | Failure(exn @ LinkError _) -> Failure(exn)
+    | Failure(exn) ->
+      if (useCache) {
+        // Self-heal a corrupted persistent DB on unexpected open/load error.
+        removeDbFiles(dbPathForLock);
+        retryDur = if (Runtime.isPersistentHeapOpen()) {
+          SKStore.InMemory()
+        } else {
+          durability
+        };
+        runLinkOnce(retryDur) match {
+        | Success _ -> Success(void)
+        | Failure(e @ FallbackRequestedError _) -> Failure(e)
+        | Failure(e @ LinkError _) -> Failure(e)
+        | Failure(e) ->
+          Failure(
+            LinkError(`I/O error while reading inputs: ${e.getMessage()}`),
+          )
+        }
+      } else {
+        Failure(
+          LinkError(`I/O error while reading inputs: ${exn.getMessage()}`),
+        )
+      }
+    };
+    clearDiskSyncBeforeFallback = () -> {
+      if (useCache) {
+        try {
+          filinService(fmt, false).run{durability}((tx, h) ~> {
+            h.elf.each(l -> l.clearDiskSync(tx.unsafeContext()));
+            h.macho.each(l -> l.clearDiskSync(tx.unsafeContext()));
+            h.wasm.each(l -> l.clearDiskSync(tx.unsafeContext()))
+          })
+        } catch {
+        | _ -> void
+        };
+        removePathQuiet(verPath)
+      }
+    };
+    outcome match {
+    | Success _ ->
+      if (useCache && FileSystem.exists(dbPathForLock)) {
+        try {
+          FileSystem.writeTextFile(verPath, `${kFilinCacheSchemaVersion}\n`)
+        } catch {
+        | _ -> void
+        }
+      }
+    | Failure(FallbackRequestedError(reason)) ->
+      clearDiskSyncBeforeFallback();
       execFallbackLinker(fmt, rawArgs, reason, opts.verbose, selfBin)
-    | LinkError(msg) if (Environ.varOpt("FILIN_NO_FALLBACK") != Some("1")) ->
+    | Failure(
+      LinkError(msg),
+    ) if (Environ.varOpt("FILIN_NO_FALLBACK") != Some("1")) ->
+      clearDiskSyncBeforeFallback();
       execFallbackLinker(fmt, rawArgs, msg, opts.verbose, selfBin)
-    | LinkError(msg) ->
-      lockFdOpt.each(Posix.close);
+    | Failure(LinkError(msg)) ->
       print_error(`filin: ${msg}\n`);
       skipExit(1)
-    | exn ->
-      lockFdOpt.each(Posix.close);
-      throw exn
+    | Failure(exn) ->
+      print_error(`filin: ${exn.getMessage()}\n`);
+      skipExit(1)
     }
+  } finally {
+    lockFd.each(fd -> Posix.close(fd))
   }
 }
 
