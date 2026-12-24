@@ -164,6 +164,13 @@ def test_sidecars_and_env_forwarding() -> None:
     assert ex["env"]["DOCKER_HOST"] == "tcp://127.0.0.1:2375"
     assert ex["env"]["CURL_IMAGE"] == gp.CURL_IMAGE
 
+    nau = gp.build_job_step(
+        "native-addon-unreleased", candidate=False, image=img
+    )
+    assert nau["agents"]["resource_class"] == "x86-0.5x512mi"
+    nau_sc = nau["plugins"][0]["kubernetes"]["sidecars"]
+    assert [c["name"] for c in nau_sc] == ["dockerd"]
+
 
 def test_workspace_and_candidate_modes() -> None:
     img = gp.load_ci_image()
