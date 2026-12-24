@@ -443,12 +443,16 @@ fun writeSourceInputs(
     full = Path.join(base, path);
     if (config.canonize_paths) config.cwd.makeRelative(full) else full
   };
+  declNames = UnorderedSet::createFromItems(
+    declarativeModules.map(m -> m.moduleName),
+  );
   FileCache.writeFiles(
     context,
     if (declOwnsLib) Array[] else config.input_files,
     config.dependencies,
     if (declOwnsLib) None() else config.lib_name,
     makePath,
+    declNames,
   );
   protectedMods = mutable UnorderedSet<String>[];
   for (depName => _ in config.dependencies) {
@@ -642,7 +646,7 @@ fun emitAndLink(
   };
   // Compile any deferred `[[llvm]]` units that requested `inline-skip-helpers`
   // now that the reactive backend has emitted per-shard Skip LLVM IR files.
-  context.getGlobal(kDeclStateKey) match {
+  pipelineStateGet(context, kDeclStateKey) match {
   | Some(f) ->
     DeclBuildStateFile::type(f).planOpt.each(res -> {
       if (!res.deferredLlvmUnits.isEmpty()) {
@@ -735,11 +739,72 @@ const kFrontendOutputsKey: String = "REACTIVE_FRONTEND_OUTPUTS";
 // Registers the frontend graph on the first invocation only, leaving /reactive/
 // backend directories unregistered until a real backend build runs so `--check`,
 // `--emit=sklib`, and `--batch` warmups drain cleanly without pausing updates.
+private const kPipelineRunStateDirName: SKStore.DirName = SKStore.DirName::create(
+  "/pipeline/run_state/",
+);
+
+private fun pipelineStateDir(
+  context: mutable SKStore.Context,
+): SKStore.EHandle<SKStore.SID, SKStore.File> {
+  context.mkdir(
+    SKStore.SID::keyType,
+    (f: SKStore.File) ~> f,
+    kPipelineRunStateDirName,
+    Array[],
+    true,
+  )
+}
+
+private fun pipelineStateGet(
+  context: readonly SKStore.Context,
+  key: String,
+): ?SKStore.File {
+  context.unsafeMaybeGetEagerDir(kPipelineRunStateDirName).flatMap(dir -> {
+    arr = dir.getArrayRaw(SKStore.SID(key));
+    if (arr.isEmpty()) None() else Some(arr[0])
+  })
+}
+
+private fun pipelineStateSet(
+  context: mutable SKStore.Context,
+  key: String,
+  file: SKStore.File,
+): void {
+  pipelineStateDir(context).writeArray(context, SKStore.SID(key), Array[file])
+}
+
+private fun pipelineStateRemove(
+  context: mutable SKStore.Context,
+  key: String,
+): void {
+  if (context.maybeGetDir(kPipelineRunStateDirName).isSome()) {
+    SKStore.EHandle(
+      SKStore.SID::keyType,
+      (f: SKStore.File) ~> f,
+      kPipelineRunStateDirName,
+    ).writeArray(context, SKStore.SID(key), Array[])
+  }
+}
+
+private const kFrontendPolicyDirName: SKStore.DirName = SKStore.DirName::create(
+  "/frontend/policy/",
+);
+private const kFrontendOutputsDirName: SKStore.DirName = SKStore.DirName::create(
+  "/frontend/outputs/",
+);
+
 fun ensureFrontend(
   context: mutable SKStore.Context,
   allowModulePrivateAccess: Bool,
 ): ReactiveFrontend.Outputs {
-  context.getPersistent(allowModulePrivateAccessPolicyKey) match {
+  policyDir = context.mkdir(
+    SKStore.UnitID::keyType,
+    SKStore.BoolFile::type,
+    kFrontendPolicyDirName,
+    Array[],
+    true,
+  );
+  policyDir.unsafeMaybeGet(context, SKStore.UnitID::singleton) match {
   | Some(
     SKStore.BoolFile(previous),
   ) if (previous != allowModulePrivateAccess) ->
@@ -749,18 +814,25 @@ fun ensureFrontend(
     skipExit(2)
   | Some(SKStore.BoolFile _) -> void
   | None() ->
-    context.setPersistent(
-      allowModulePrivateAccessPolicyKey,
-      SKStore.BoolFile(allowModulePrivateAccess),
+    policyDir.writeArray(
+      context,
+      SKStore.UnitID::singleton,
+      Array[SKStore.BoolFile(allowModulePrivateAccess)],
     )
-  | _ -> invariant_violation("Unexpected allow-module-private-access policy")
   };
-  context.getPersistent(kFrontendOutputsKey) match {
-  | Some(f) -> ReactiveFrontend.Outputs::type(f)
+  outputsDir = context.mkdir(
+    SKStore.UnitID::keyType,
+    ReactiveFrontend.Outputs::type,
+    kFrontendOutputsDirName,
+    Array[],
+    true,
+  );
+  outputsDir.unsafeMaybeGet(context, SKStore.UnitID::singleton) match {
+  | Some(f) -> f
   | None() ->
     createFrontendInputs(context);
     frontend = ReactiveFrontend.graph(context, allowModulePrivateAccess);
-    context.setPersistent(kFrontendOutputsKey, frontend);
+    outputsDir.writeArray(context, SKStore.UnitID::singleton, Array[frontend]);
     frontend
   }
 }
@@ -893,8 +965,8 @@ fun frontendDone(
         )
       )
     );
-    context.setGlobal(kAbiRenderedKey, SKStore.StringFile(rendered))
-  | None() -> context.removeGlobal(kAbiRenderedKey)
+    pipelineStateSet(context, kAbiRenderedKey, SKStore.StringFile(rendered))
+  | None() -> pipelineStateRemove(context, kAbiRenderedKey)
   };
   if (!bindSteps.isEmpty()) {
     doc = rendering(context, () ->
@@ -907,9 +979,9 @@ fun frontendDone(
         )
       )
     );
-    context.setGlobal(kAbiDocKey, BuildBind.AbiDocFile(doc))
+    pipelineStateSet(context, kAbiDocKey, BuildBind.AbiDocFile(doc))
   } else {
-    context.removeGlobal(kAbiDocKey)
+    pipelineStateRemove(context, kAbiDocKey)
   };
   if (config.check) {
     false
@@ -926,10 +998,10 @@ fun writePendingAbi(
   config: Config.Config,
   planOpt: ?BuildRunner.BuildResult = None(),
 ): void {
-  renderedOpt = context.getGlobal(kAbiRenderedKey).map(f ->
+  renderedOpt = pipelineStateGet(context, kAbiRenderedKey).map(f ->
     SKStore.StringFile::type(f).value
   );
-  context.removeGlobal(kAbiRenderedKey);
+  pipelineStateRemove(context, kAbiRenderedKey);
   config.emitAbiPath.each(abiPath -> {
     invariant(
       renderedOpt.isSome(),
@@ -937,10 +1009,10 @@ fun writePendingAbi(
     );
     AbiEmit.writeIfChanged(abiPath, renderedOpt.fromSome())
   });
-  docOpt = context.getGlobal(kAbiDocKey).map(f ->
+  docOpt = pipelineStateGet(context, kAbiDocKey).map(f ->
     BuildBind.AbiDocFile::type(f).doc
   );
-  context.removeGlobal(kAbiDocKey);
+  pipelineStateRemove(context, kAbiDocKey);
   bindSteps = planOpt.map(p -> p.bindSteps).default(Array[]);
   if (!bindSteps.isEmpty()) {
     invariant(
@@ -1031,7 +1103,8 @@ fun compile(
       BuildDriver.writeManifests(effectiveConfig, planOpt)
     } else {
       declObjectHashes = planOpt.map(p -> p.objectHashes).default(Array[]);
-      context.setGlobal(
+      pipelineStateSet(
+        context,
         kDeclStateKey,
         DeclBuildStateFile(effectiveConfig, planOpt),
       );
@@ -1040,7 +1113,7 @@ fun compile(
       rendering(context, () ->
         runCompilerPhase("next/update", () -> updateWithCollect(context))
       );
-      context.removeGlobal(kDeclStateKey);
+      pipelineStateRemove(context, kDeclStateKey);
       trace(start, "update");
       finish(context, outputs, start);
       // Emit atomic manifests only after a fully successful build.
@@ -1048,9 +1121,9 @@ fun compile(
       BuildDriver.writeManifests(effectiveConfig, planOpt)
     }
   } finally {
-    context.removeGlobal(kDeclStateKey);
-    context.removeGlobal(kAbiRenderedKey);
-    context.removeGlobal(kAbiDocKey)
+    pipelineStateRemove(context, kDeclStateKey);
+    pipelineStateRemove(context, kAbiRenderedKey);
+    pipelineStateRemove(context, kAbiDocKey)
   }
 }
 
@@ -1176,7 +1249,7 @@ fun drainSlice(
 }
 
 fun needsBackend(context: mutable SKStore.Context): Bool {
-  context.getGlobal(kBackendKey) match {
+  pipelineStateGet(context, kBackendKey) match {
   | Some(SKStore.BoolFile(value)) -> value
   | _ -> false
   }
@@ -1257,7 +1330,7 @@ fun declState(
   context: readonly SKStore.Context,
   fallbackConfig: Config.Config,
 ): (Config.Config, ?BuildRunner.BuildResult) {
-  context.getGlobal(kDeclStateKey) match {
+  pipelineStateGet(context, kDeclStateKey) match {
   | Some(f) ->
     st = DeclBuildStateFile::type(f);
     (st.config, st.planOpt)
@@ -1313,7 +1386,8 @@ fun run(
     Array[
       context ~> {
         (effectiveConfig, planOpt) = begin(context, config);
-        context.setGlobal(
+        pipelineStateSet(
+          context,
           kDeclStateKey,
           DeclBuildStateFile(effectiveConfig, planOpt),
         );
@@ -1329,7 +1403,7 @@ fun run(
         if (done) {
           (effectiveConfig, planOpt) = declState(context, config);
           needBackend = frontendDone(context, effectiveConfig, planOpt);
-          context.setGlobal(kBackendKey, SKStore.BoolFile(needBackend));
+          pipelineStateSet(context, kBackendKey, SKStore.BoolFile(needBackend));
           if (
             context.isOneShot() &&
             needBackend &&
@@ -1372,10 +1446,10 @@ fun run(
       if (step == 0) context.!newDirs = SortedSet[]
     },
     context ~> {
-      context.removeGlobal(kBackendKey);
-      context.removeGlobal(kDeclStateKey);
-      context.removeGlobal(kAbiRenderedKey);
-      context.removeGlobal(kAbiDocKey);
+      pipelineStateRemove(context, kBackendKey);
+      pipelineStateRemove(context, kDeclStateKey);
+      pipelineStateRemove(context, kAbiRenderedKey);
+      pipelineStateRemove(context, kAbiDocKey);
       if (!context.isOneShot()) {
         applyCompactThreshold(context, compactState)
       }

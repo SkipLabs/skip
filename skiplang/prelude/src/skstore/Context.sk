@@ -1897,8 +1897,10 @@ mutable class Context private {
   mutable checkReducers: Bool = false,
   mutable newDirs: SortedSet<DirName> = SortedSet[],
   private mutable pureMapperDepth: Int = 0,
-  mutable globals: SortedMap<String, File> = SortedMap[],
-  private mutable persistents: SortedMap<String, File> = SortedMap[],
+  private mutable graphScopes: SortedMap<
+    DirName,
+    GraphScopeRecord,
+  > = SortedMap[],
   private mutable sessionMutationSeq: Int = 0,
   private mutable dirty: SortedMap<DirName, KeySet> = SortedMap[],
   private mutable dirtyReaders: /* parentName => childName => keys */ SortedMap<
@@ -2604,8 +2606,31 @@ mutable class Context private {
     ParallelContextReads(this.reads, this.parallelFilters, this.oneShotReadDirs)
   }
 
-  fun withGlobals(globals: SortedMap<String, File>): this {
-    this with {globals}
+  readonly fun getGraphScope(scopeName: DirName): ?GraphScopeRecord {
+    this.graphScopes.maybeGet(scopeName)
+  }
+
+  mutable fun setGraphScope(
+    scopeName: DirName,
+    record: GraphScopeRecord,
+  ): void {
+    this.requireWritable();
+    invariant(
+      this.pureMapperDepth == 0,
+      "Pure mapper must not mutate graph scopes",
+    );
+    this.!graphScopes = this.graphScopes.set(scopeName, record);
+    this.!mutationSeq = this.mutationSeq + 1
+  }
+
+  mutable fun removeGraphScope(scopeName: DirName): void {
+    this.requireWritable();
+    invariant(
+      this.pureMapperDepth == 0,
+      "Pure mapper must not mutate graph scopes",
+    );
+    this.!graphScopes = this.graphScopes.remove(scopeName);
+    this.!mutationSeq = this.mutationSeq + 1
   }
 
   mutable fun copyDir(from: Context, dirName: DirName): Bool {
@@ -2742,23 +2767,20 @@ mutable class Context private {
 
   readonly fun forkMetaBaseline(): ForkMetaBaseline {
     ForkMetaBaseline(
-      this.globals,
-      this.persistents,
+      this.graphScopes,
       this.sessions.keys().collect(SortedSet),
       this.sessionMutationSeq,
     )
   }
 
   readonly fun hasMetaChangesSince(baseline: ForkMetaBaseline): Bool {
-    !fileMapsEqual(this.globals, baseline.globals) ||
-      !fileMapsEqual(this.persistents, baseline.persistents) ||
+    this.graphScopes != baseline.graphScopes ||
       this.sessionMutationSeq != baseline.sessionMutationSeq ||
       this.sessions.keys().collect(SortedSet) != baseline.sessionKeys
   }
 
   readonly fun hasMetaDiffAgainst(other: readonly Context): Bool {
-    !fileMapsEqual(this.globals, other.globals) ||
-      !fileMapsEqual(this.persistents, other.persistents) ||
+    this.graphScopes != other.graphScopes ||
       this.sessionMutationSeq != other.sessionMutationSeq ||
       !sessionsEqual(this.sessions, other.sessions)
   }
@@ -2805,8 +2827,7 @@ mutable class Context private {
       debugMode => this.debugMode,
       checkReducers => this.checkReducers,
       newDirs => this.newDirs,
-      globals => this.globals,
-      persistents => this.persistents,
+      graphScopes => this.graphScopes,
       sessionMutationSeq => this.sessionMutationSeq,
       dirty => this.dirty,
       dirtyReaders => this.dirtyReaders,
@@ -2886,8 +2907,7 @@ mutable class Context private {
     this.!debugMode = ctx.debugMode;
     this.!checkReducers = ctx.checkReducers;
     this.!newDirs = ctx.newDirs;
-    this.!globals = ctx.globals;
-    this.!persistents = ctx.persistents;
+    this.!graphScopes = ctx.graphScopes;
     this.!sessionMutationSeq = ctx.sessionMutationSeq;
     this.!dirty = ctx.dirty;
     this.!dirtyReaders = ctx.dirtyReaders;
@@ -3681,11 +3701,17 @@ mutable class Context private {
     });
   }
 
-  private mutable fun checkPostponables(): Bool {
+  private mutable fun checkPostponables(
+    onPostponable: ?((mutable Context, UPostponable) -> void) = None(),
+  ): Bool {
     withChange = !this.postponables.isEmpty();
     if (withChange) {
-      this.postponables.values().each(p -> p.perform(this));
+      postponables = this.postponables;
       this.!postponables = Queue[];
+      onPostponable match {
+      | Some(handler) -> postponables.values().each(p -> handler(this, p))
+      | None() -> postponables.values().each(p -> p.perform(this))
+      }
     };
     withChange;
   }
@@ -3823,10 +3849,13 @@ mutable class Context private {
     }
   }
 
-  mutable fun update(from: ?Context = None()): void {
+  mutable fun update(
+    from: ?Context = None(),
+    onPostponable: ?((mutable Context, UPostponable) -> void) = None(),
+  ): void {
     withChanges = true;
     while (withChanges) {
-      !withChanges = this.updateWithStatus(from);
+      !withChanges = this.updateWithStatus(from, onPostponable);
       !from = None();
     }
   }
@@ -3860,8 +3889,17 @@ mutable class Context private {
     }
   }
 
-  mutable fun updateWithStatus(from: ?Context = None()): Bool {
-    this.updateWithBoundary(from, _ ~> false, _ ~> false, _ ~> true).i0
+  mutable fun updateWithStatus(
+    from: ?Context = None(),
+    onPostponable: ?((mutable Context, UPostponable) -> void) = None(),
+  ): Bool {
+    this.updateWithBoundary(
+      from,
+      _ ~> false,
+      _ ~> false,
+      _ ~> true,
+      onPostponable,
+    ).i0
   }
 
   private mutable fun updateWithBoundary(
@@ -3869,6 +3907,7 @@ mutable class Context private {
     before: DirName ~> Bool,
     after: DirName ~> Bool,
     eligible: DirName ~> Bool,
+    onPostponable: ?((mutable Context, UPostponable) -> void) = None(),
   ): (Bool, Bool, Bool) {
     profile = skstoreProfileEnabled();
     invariant(
@@ -3928,7 +3967,7 @@ mutable class Context private {
           };
           this.!dirty = SortedMap[];
           this.!dirtyReaders = SortedMap[];
-          withChanges = this.checkPostponables();
+          withChanges = this.checkPostponables(onPostponable);
           this.flushFeeds();
           if (!withChanges) {
             if (this.oneShot) {
@@ -4743,8 +4782,7 @@ mutable class Context private {
       ),
       debugMode => base.debugMode,
       checkReducers => base.checkReducers,
-      globals => base.globals,
-      persistents => base.persistents,
+      graphScopes => base.graphScopes,
       canReuse => base.canReuse,
       purgeFrom => base.purgeFrom,
       feeds => overlayFeeds,
@@ -5942,8 +5980,7 @@ mutable class Context private {
     template = static{
       dirs,
       tick => this.tick,
-      globals => this.globals,
-      persistents => this.persistents,
+      graphScopes => this.graphScopes,
       sessionMutationSeq => this.sessionMutationSeq,
       parallelReadOnly => true,
       asyncData => AsyncData{pendingDirs},
@@ -6260,65 +6297,6 @@ mutable class Context private {
     this.addRead(read);
   }
 
-  mutable fun setGlobal(name: String, file: File): void {
-    this.requireWritable();
-    invariant(
-      this.pureMapperDepth == 0,
-      `Pure mapper must not mutate global '${name}'`,
-    );
-    this.!globals = this.globals.set(name, file);
-    this.!mutationSeq = this.mutationSeq + 1;
-  }
-
-  mutable fun removeGlobal(name: String): void {
-    this.requireWritable();
-    invariant(
-      this.pureMapperDepth == 0,
-      `Pure mapper must not remove global '${name}'`,
-    );
-    this.!globals = this.globals.remove(name);
-    this.!mutationSeq = this.mutationSeq + 1;
-  }
-
-  mutable fun filterGlobals(
-    context: readonly Context,
-    filter: (String, File) ~> ?File,
-  ): void {
-    this.requireWritable();
-    invariant(this.pureMapperDepth == 0, "Pure mapper must not mutate globals");
-    this.!globals = context.globals.map(filter).filterNone();
-    this.!mutationSeq = this.mutationSeq + 1;
-  }
-
-  readonly fun getGlobal(name: String): ?File {
-    this.globals.maybeGet(name)
-  }
-
-  mutable fun setPersistent(name: String, file: File): void {
-    this.requireWritable();
-    this.!persistents = this.persistents.set(name, file);
-    this.!mutationSeq = this.mutationSeq + 1;
-  }
-
-  mutable fun removePersistent(name: String): void {
-    this.requireWritable();
-    this.!persistents = this.persistents.remove(name);
-    this.!mutationSeq = this.mutationSeq + 1;
-  }
-
-  mutable fun filterPersistents(
-    context: readonly Context,
-    filter: (String, File) ~> ?File,
-  ): void {
-    this.requireWritable();
-    this.!persistents = context.persistents.map(filter).filterNone();
-    this.!mutationSeq = this.mutationSeq + 1;
-  }
-
-  readonly fun getPersistent(name: String): ?File {
-    this.persistents.maybeGet(name)
-  }
-
   readonly fun listDirs(): mutable Iterator<Dir> {
     this.dirs.values()
   }
@@ -6339,10 +6317,6 @@ mutable class Context private {
       pallocStatsWalk(PallocBreakdownDir(dir), dir.getDirName().toString())
     };
     pallocStatsWalk(PallocBreakdownDeps(this.deps), "@deps");
-    pallocStatsWalk(
-      PallocBreakdownPersistents(this.persistents),
-      "@persistents",
-    );
     pallocStatsWalk(PallocBreakdownContext(this.clone()), "@context_other");
     pallocStatsEnd()
   }
@@ -6663,8 +6637,7 @@ private fun sessionsEqual(
 }
 
 class ForkMetaBaseline(
-  globals: SortedMap<String, File>,
-  persistents: SortedMap<String, File>,
+  graphScopes: SortedMap<DirName, GraphScopeRecord>,
   sessionKeys: SortedSet<String>,
   sessionMutationSeq: Int,
 )
@@ -7005,7 +6978,6 @@ private base class PallocBreakdownRoot {
   | PallocBreakdownContext(ctx: Context)
   | PallocBreakdownDir(dir: Dir)
   | PallocBreakdownDeps(deps: Deps)
-  | PallocBreakdownPersistents(p: SortedMap<String, File>)
 }
 
 @debug
@@ -7971,6 +7943,17 @@ fun runLocked(
 // and removes it on completion. If any step throws, no writes are committed to
 // state.db and `onError` runs after the lock and borrowed persistent snapshot
 // have been released.
+const kPipelineProgressDirName: DirName = DirName::create(
+  "/__skstore__/pipeline_progress/",
+);
+
+fun pipelineProgressStep(context: readonly Context, progressKey: String): ?Int {
+  context.unsafeMaybeGetEagerDir(kPipelineProgressDirName).flatMap(d -> {
+    arr = d.getArrayRaw(SID(progressKey));
+    if (arr.isEmpty()) None() else Some(IntFile::type(arr[0]).value)
+  })
+}
+
 fun runPipeline(
   initCtx: Context,
   progressKey: String,
@@ -7981,13 +7964,26 @@ fun runPipeline(
     throw exn
   },
 ): void {
+  progressDirName = kPipelineProgressDirName;
   readStartStep = (context: readonly Context) ~> {
-    step = context.getGlobal(progressKey) match {
-    | Some(value) -> IntFile::type(value).value
-    | None() -> 0
-    };
+    step = context
+      .unsafeMaybeGetEagerDir(progressDirName)
+      .flatMap(d -> {
+        arr = d.getArrayRaw(SID(progressKey));
+        if (arr.isEmpty()) None() else Some(IntFile::type(arr[0]).value)
+      })
+      .default(0);
     invariant(step >= 0 && step <= steps.size(), "Invalid pipeline checkpoint");
     step
+  };
+  clearProgress = (context: mutable Context) ~> {
+    if (context.maybeGetDir(progressDirName).isSome()) {
+      EHandle(SID::keyType, IntFile::type, progressDirName).writeArray(
+        context,
+        SID(progressKey),
+        Array[],
+      )
+    }
   };
   runSteps = (context: mutable Context) ~> {
     startStep = readStartStep(context);
@@ -7997,7 +7993,7 @@ fun runPipeline(
         beforeStep(context, step);
         if (steps[step](context)) !step = step + 1;
       };
-      context.removeGlobal(progressKey);
+      clearProgress(context);
       onComplete(context)
     } else {
       withCollectedRegion(context, startStep, (ctx, step) ~> {
@@ -8005,14 +8001,14 @@ fun runPipeline(
           beforeStep(ctx, step);
           nextStep = if (steps[step](ctx)) step + 1 else step;
           if (nextStep == steps.size()) {
-            ctx.removeGlobal(progressKey);
+            clearProgress(ctx);
             onComplete(ctx);
             (nextStep, Some(void))
           } else {
             (nextStep, None())
           }
         } else {
-          ctx.removeGlobal(progressKey);
+          clearProgress(ctx);
           onComplete(ctx);
           (step, Some(void))
         }
@@ -8033,14 +8029,14 @@ fun runPipeline(
             beforeStep(context, step);
             nextStep = if (steps[step](context)) step + 1 else step;
             if (nextStep == steps.size()) {
-              context.removeGlobal(progressKey);
+              clearProgress(context);
               onComplete(context);
               None()
             } else {
               Some((context.clone(), nextStep))
             }
           } else {
-            context.removeGlobal(progressKey);
+            clearProgress(context);
             onComplete(context);
             None()
           }
@@ -8445,8 +8441,6 @@ fun runWithResult<T>(
 
 class ForkSettings(
   subscriptionsFilter: (String, Sub, Tick) ~> ?Sub = (_, _, _) ~> None(),
-  persistentsFilter: (String, File) ~> ?File = (_, _) ~> None(),
-  globalsFilter: (String, File) ~> ?File = (_, _) ~> None(),
   ignoredSessions: Set<String> = Set[],
   isSync: Bool = false,
 ) {
@@ -8454,13 +8448,7 @@ class ForkSettings(
     ignoredSessions: Set<String> = Set[],
     isSync: Bool = false,
   ): ForkSettings {
-    ForkSettings(
-      (_, sub, _) ~> Some(sub),
-      (_, v) ~> Some(v),
-      (_, v) ~> Some(v),
-      ignoredSessions,
-      isSync,
-    )
+    ForkSettings((_, sub, _) ~> Some(sub), ignoredSessions, isSync)
   }
 }
 
@@ -8483,8 +8471,6 @@ fun forkNoGc(
     context = c.get(from);
     forked = context.mclone();
     forked.filterSubscriptions(context, settings.subscriptionsFilter);
-    forked.filterPersistents(context, settings.persistentsFilter);
-    forked.filterGlobals(context, settings.globalsFilter);
     tick = context.getTick();
     new_contexts = c;
     !new_contexts.forks = c.forks.set(
@@ -9179,8 +9165,6 @@ fun mergeForkNoGc(
           new_context = merged.mclone();
           new_context.finishAsyncTransaction();
           new_context.filterSubscriptions(origin, settings.subscriptionsFilter);
-          new_context.filterPersistents(origin, settings.persistentsFilter);
-          new_context.filterGlobals(origin, settings.globalsFilter);
           mergedSnap = new_context.clone();
           new = c.check(fork.fork, mergedSnap, pendingPostponables);
           allActions = if (replacedOnReplay) {
@@ -9562,8 +9546,6 @@ fun runForked<T: frozen>(
         new_context = merged.mclone();
         new_context.finishAsyncTransaction();
         new_context.filterSubscriptions(merged, settings.subscriptionsFilter);
-        new_context.filterPersistents(merged, settings.persistentsFilter);
-        new_context.filterGlobals(merged, settings.globalsFilter);
         new_context.purge();
         mergedSnap = new_context.clone();
         new = latestContexts.check(fork, mergedSnap, pendingPostponables);

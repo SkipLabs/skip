@@ -10,19 +10,22 @@ module SKStoreTest;
 @test
 fun testWithForkedContext(): void {
   context = SKStore.Context::mcreate{};
-  context.setGlobal("k", SKStore.StringFile("base"));
+  SKStoreTest.setSlot(context, "k", SKStore.StringFile("base"));
 
   // Run on a fork: mutate the fork's state and return a value derived from it.
   result = SKStore.withForkedContext(context, ctx ~> {
-    ctx.setGlobal("k", SKStore.StringFile("fork"));
-    SKStore.StringFile::type(ctx.getGlobal("k").fromSome()).value + "!"
+    SKStoreTest.setSlot(ctx, "k", SKStore.StringFile("fork"));
+    SKStore.StringFile::type(SKStoreTest.getSlot(ctx, "k").fromSome()).value +
+      "!"
   });
 
   // The fork's return value is copied out of the region.
   T.expectEq(result, "fork!", "withForkedContext returns the fork's result");
 
   // The base context is untouched by the fork's mutation.
-  base = SKStore.StringFile::type(context.getGlobal("k").fromSome()).value;
+  base = SKStore.StringFile::type(
+    SKStoreTest.getSlot(context, "k").fromSome(),
+  ).value;
   T.expectEq(base, "base", "withForkedContext isolates the base context")
 }
 
@@ -297,41 +300,38 @@ private class MetaMergingSynchronizer(
     fork: SKStore.Fork,
   ): Result<SKStore.Context, Exception> {
     merged = origin.mclone();
-    for (k => v in fork.context.globals) {
-      merged.setGlobal(k, v)
-    };
-    fork.context.getPersistent(this.pKey).each(v ->
-      merged.setPersistent(this.pKey, v)
+    scopeName = SKStore.DirName::create("/test_run_forked_scope/");
+    fork.context.getGraphScope(scopeName).each(rec ->
+      merged.setGraphScope(scopeName, rec)
     );
     Success(merged.clone())
   }
 }
 
 @test
-fun testRunForkedPreservesGlobalsPersistentsAndSessions(): void {
+fun testRunForkedPreservesGraphScopesAndSessions(): void {
   if (!SKStore.gHasContext()) {
     SKStore.gContextInit(SKStore.Context::create{})
   };
-  gKey = "test_run_forked_global";
-  pKey = "test_run_forked_persistent";
+  scopeName = SKStore.DirName::create("/test_run_forked_scope/");
+  rec1 = SKStore.GraphScopeRecord(Array[SKStore.DirName::create("/s1/")]);
+  rec2 = SKStore.GraphScopeRecord(Array[SKStore.DirName::create("/s2/")]);
+  rec3 = SKStore.GraphScopeRecord(Array[SKStore.DirName::create("/s3/")]);
   sKey = "test_run_forked_session";
 
-  // 1. Uncontended fast-path preserves globals, persistents, and sessions.
+  // 1. Uncontended fast-path preserves graphScopes and sessions.
   res1 = SKStore.runForked(ctx ~> {
-    ctx.setGlobal(gKey, SKStore.StringFile("g1"));
-    ctx.setPersistent(pKey, SKStore.StringFile("p1"));
+    ctx.setGraphScope(scopeName, rec1);
     ctx.subscribe(sKey, NoopCmd(), None());
     void
   });
   T.expectTrue(res1 is Success _);
-  (gotG, gotP, hasS) = SKStore.runRead(ctx ~> {
-    g = ctx.getGlobal(gKey).map(f -> SKStore.StringFile::type(f).value);
-    p = ctx.getPersistent(pKey).map(f -> SKStore.StringFile::type(f).value);
+  (gotG, hasS) = SKStore.runRead(ctx ~> {
+    g = ctx.getGraphScope(scopeName);
     s = ctx.getSession(sKey).isSome();
-    (g, p, s)
+    (g, s)
   });
-  T.expectEq(gotG, Some("g1"), "uncontended runForked must commit globals");
-  T.expectEq(gotP, Some("p1"), "uncontended runForked must commit persistents");
+  T.expectEq(gotG, Some(rec1), "uncontended runForked must commit graphScopes");
   T.expectTrue(hasS, "uncontended runForked must commit sessions");
 
   // 2. Contended DefaultForkSynchronizer rejects fork metadata changes cleanly.
@@ -354,17 +354,15 @@ fun testRunForkedPreservesGlobalsPersistentsAndSessions(): void {
       );
       origCtx.update()
     });
-    ctx.setGlobal(gKey, SKStore.StringFile("g2_conflict"));
+    ctx.setGraphScope(scopeName, rec2);
     void
   });
   T.expectTrue(res2 is Failure(SKStore.ConcurrentFork _));
-  gotG2 = SKStore.runRead(ctx ~>
-    ctx.getGlobal(gKey).map(f -> SKStore.StringFile::type(f).value)
-  );
+  gotG2 = SKStore.runRead(ctx ~> ctx.getGraphScope(scopeName));
   T.expectEq(
     gotG2,
-    Some("g1"),
-    "rejected contended runForked must not alter global",
+    Some(rec1),
+    "rejected contended runForked must not alter graphScope",
   );
 
   // 3. Contended custom ForkSynchronizer's merged metadata is preserved (not clobbered).
@@ -383,33 +381,22 @@ fun testRunForkedPreservesGlobalsPersistentsAndSessions(): void {
         );
         origCtx.update()
       });
-      ctx.setGlobal(gKey, SKStore.StringFile("g3_merged"));
-      ctx.setPersistent(pKey, SKStore.StringFile("p3_merged"));
+      ctx.setGraphScope(scopeName, rec3);
       void
     },
-    MetaMergingSynchronizer(pKey),
+    MetaMergingSynchronizer(""),
   );
   T.expectTrue(res3 is Success _);
-  (gotG3, gotP3) = SKStore.runRead(ctx ~> {
-    g = ctx.getGlobal(gKey).map(f -> SKStore.StringFile::type(f).value);
-    p = ctx.getPersistent(pKey).map(f -> SKStore.StringFile::type(f).value);
-    (g, p)
-  });
+  gotG3 = SKStore.runRead(ctx ~> ctx.getGraphScope(scopeName));
   T.expectEq(
     gotG3,
-    Some("g3_merged"),
-    "custom synchronizer merged global must persist",
-  );
-  T.expectEq(
-    gotP3,
-    Some("p3_merged"),
-    "custom synchronizer merged persistent must persist",
+    Some(rec3),
+    "custom synchronizer merged graphScope must persist",
   );
 
-  // Clean up test session/globals.
+  // Clean up test session/graphScope.
   _ = SKStore.runWithResult(ctx ~> {
-    ctx.removeGlobal(gKey);
-    ctx.removePersistent(pKey);
+    ctx.removeGraphScope(scopeName);
     ctx.unsubscribe(sKey)
   })
 }

@@ -130,7 +130,7 @@ fun testDeferredReadsWithFilteredAndLazyReads(): void {
   lazyName = SKStore.DirName::create("/deferred-fl/lazy/");
   outName = SKStore.DirName::create("/deferred-fl/out/");
   context = SKStore.run(context ~> {
-    context.setGlobal("STAMP", SKStore.IntFile(1));
+    SKStoreTest.setSlot(context, "STAMP", SKStore.IntFile(1));
     values = context.mkdir(
       SKStore.IID::keyType,
       SKStore.IntFile::type,
@@ -164,7 +164,7 @@ fun testDeferredReadsWithFilteredAndLazyReads(): void {
       outName,
       (context, writer, key, _values) ~> {
         stamp = SKStore.IntFile::type(
-          context.getGlobal("STAMP").fromSome(),
+          SKStoreTest.getSlot(context, "STAMP").fromSome(),
         ).value;
         filtered = values.getArrayFilter(context, key, file ~>
           SKStore.IntFile(file.value % 10)
@@ -190,7 +190,7 @@ fun testDeferredReadsWithFilteredAndLazyReads(): void {
 
   // Changing values[0] by a multiple of 10 keeps its filtered projection
   // unchanged (0 % 10 == 20 % 10), and lazy[0] has no reads on values[0].
-  context.setGlobal("STAMP", SKStore.IntFile(2));
+  SKStoreTest.setSlot(context, "STAMP", SKStore.IntFile(2));
   values.writeArray(context, SKStore.IID(0), Array[SKStore.IntFile(20)]);
   context.update();
   T.expectEq(read(0), 10100);

@@ -629,16 +629,16 @@ fun testStress(): void {
       if (context.debugMode) print_string("Initialization finished");
       prog = updateProgram(context, origProg, 0);
       context.update();
-      context.setGlobal("PROG", prog);
+      SKStoreTest.setSlot(context, "PROG", prog);
       for (i in Range(1, config.nbrDiffRounds)) {
         !prog = SKStore.withRegion(context, (_, context) ~> {
-          lprog = context.getGlobal("PROG") match {
+          lprog = SKStoreTest.getSlot(context, "PROG") match {
           | Some(x @ Program _) -> x
           | _ -> invariant_violation("Was expecting a program")
           };
           !lprog = updateProgram(context, lprog, i);
           context.update();
-          context.setGlobal("PROG", lprog);
+          SKStoreTest.setSlot(context, "PROG", lprog);
           lprog
         })
       };

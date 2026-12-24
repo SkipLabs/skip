@@ -25,7 +25,11 @@ fun testPipelineErrorReleasesSnapshotBeforeHandler(): void {
     "PIPELINE_ERROR_STEP",
     Array[
       context ~> {
-        context.setGlobal("PIPELINE_ERROR_WRITE", SKStore.IntFile(42));
+        SKStoreTest.setSlot(
+          context,
+          "PIPELINE_ERROR_WRITE",
+          SKStore.IntFile(42),
+        );
         throw PipelineOwnershipError("pipeline ownership " + 42)
       },
     ],
@@ -40,8 +44,10 @@ fun testPipelineErrorReleasesSnapshotBeforeHandler(): void {
   );
   SKTest.expectEq(pipelineRootReferences(), references);
   SKStore.withContext(context -> {
-    invariant(context.getGlobal("PIPELINE_ERROR_WRITE").isNone());
-    invariant(context.getGlobal("PIPELINE_ERROR_STEP").isNone())
+    invariant(SKStoreTest.getSlot(context, "PIPELINE_ERROR_WRITE").isNone());
+    invariant(
+      SKStore.pipelineProgressStep(context, "PIPELINE_ERROR_STEP").isNone(),
+    )
   })
 }
 
@@ -51,7 +57,11 @@ fun testRunWithResultErrorReleasesSnapshot(): void {
   references = pipelineRootReferences();
   for (_ in Range(0, 5)) {
     result: Result<Int, Exception> = SKStore.runWithResult(context ~> {
-      context.setGlobal("PIPELINE_RESULT_ERROR", SKStore.IntFile(99));
+      SKStoreTest.setSlot(
+        context,
+        "PIPELINE_RESULT_ERROR",
+        SKStore.IntFile(99),
+      );
       throw PipelineOwnershipError("result ownership " + 99)
     });
     invariant(result is Failure _);
@@ -59,27 +69,35 @@ fun testRunWithResultErrorReleasesSnapshot(): void {
     SKTest.expectEq(pipelineRootReferences(), references)
   };
   SKStore.withContext(context ->
-    invariant(context.getGlobal("PIPELINE_RESULT_ERROR").isNone())
+    invariant(SKStoreTest.getSlot(context, "PIPELINE_RESULT_ERROR").isNone())
   )
 }
 
 const repeatedPipeline: Array<mutable SKStore.Context ~> Bool> = Array[
   context ~> {
-    count = context.getGlobal("PIPELINE_REPEAT_COUNT") match {
+    count = SKStoreTest.getSlot(context, "PIPELINE_REPEAT_COUNT") match {
     | None() -> 0
     | Some(file) -> SKStore.IntFile::type(file).value
     };
-    invariant(context.getGlobal("PIPELINE_REPEAT_STEP").isNone());
-    context.setGlobal("PIPELINE_REPEAT_COUNT", SKStore.IntFile(count + 1));
+    invariant(
+      SKStore.pipelineProgressStep(context, "PIPELINE_REPEAT_STEP").isNone(),
+    );
+    SKStoreTest.setSlot(
+      context,
+      "PIPELINE_REPEAT_COUNT",
+      SKStore.IntFile(count + 1),
+    );
     count == 2
   },
   context ~> {
     invariant(
       SKStore.IntFile::type(
-        context.getGlobal("PIPELINE_REPEAT_COUNT").fromSome(),
+        SKStoreTest.getSlot(context, "PIPELINE_REPEAT_COUNT").fromSome(),
       ).value == 3,
     );
-    invariant(context.getGlobal("PIPELINE_REPEAT_STEP").isNone());
+    invariant(
+      SKStore.pipelineProgressStep(context, "PIPELINE_REPEAT_STEP").isNone(),
+    );
     true
   },
 ];
@@ -87,14 +105,18 @@ const repeatedPipeline: Array<mutable SKStore.Context ~> Bool> = Array[
 @test
 fun testPipelineErrorDiscardsEarlierSteps(): void {
   SKStore.runLocked(SKStore.Context::create{}, ctx ~>
-    ctx.removeGlobal("PIPELINE_ATOMIC_ERROR_CALLED")
+    SKStoreTest.removeSlot(ctx, "PIPELINE_ATOMIC_ERROR_CALLED")
   );
   SKStore.runPipeline(
     SKStore.Context::create{},
     "PIPELINE_ATOMIC_STEP",
     Array[
       context ~> {
-        context.setGlobal("PIPELINE_ATOMIC_STEP0", SKStore.IntFile(123));
+        SKStoreTest.setSlot(
+          context,
+          "PIPELINE_ATOMIC_STEP0",
+          SKStore.IntFile(123),
+        );
         true
       },
       _ ~> throw PipelineOwnershipError("step 1 failed"),
@@ -104,14 +126,22 @@ fun testPipelineErrorDiscardsEarlierSteps(): void {
     exn ~> {
       invariant(exn.getMessage().contains("step 1 failed"));
       SKStore.runLocked(SKStore.Context::create{}, ctx ~>
-        ctx.setGlobal("PIPELINE_ATOMIC_ERROR_CALLED", SKStore.IntFile(1))
+        SKStoreTest.setSlot(
+          ctx,
+          "PIPELINE_ATOMIC_ERROR_CALLED",
+          SKStore.IntFile(1),
+        )
       )
     },
   );
   SKStore.withContext(context -> {
-    invariant(context.getGlobal("PIPELINE_ATOMIC_ERROR_CALLED").isSome());
-    invariant(context.getGlobal("PIPELINE_ATOMIC_STEP0").isNone());
-    invariant(context.getGlobal("PIPELINE_ATOMIC_STEP").isNone())
+    invariant(
+      SKStoreTest.getSlot(context, "PIPELINE_ATOMIC_ERROR_CALLED").isSome(),
+    );
+    invariant(SKStoreTest.getSlot(context, "PIPELINE_ATOMIC_STEP0").isNone());
+    invariant(
+      SKStore.pipelineProgressStep(context, "PIPELINE_ATOMIC_STEP").isNone(),
+    )
   })
 }
 
@@ -127,14 +157,19 @@ fun testRunWithGcStateThreadsEphemeralStateWithoutPersisting(): void {
       tag = `step-${step}`;
       nextSeen = seen.concat(Array[tag]);
       if (step < 3) {
-        context.setGlobal("RUN_WITH_GC_STATE_LAST", SKStore.StringFile(tag));
+        SKStoreTest.setSlot(
+          context,
+          "RUN_WITH_GC_STATE_LAST",
+          SKStore.StringFile(tag),
+        );
         ((step + 1, nextSeen), SKStore.CContinue())
       } else {
         SKTest.expectEq(
           nextSeen,
           Array["step-0", "step-1", "step-2", "step-3"],
         );
-        context.setGlobal(
+        SKStoreTest.setSlot(
+          context,
           "RUN_WITH_GC_STATE_FINAL",
           SKStore.StringFile(nextSeen.join(",")),
         );
@@ -145,7 +180,7 @@ fun testRunWithGcStateThreadsEphemeralStateWithoutPersisting(): void {
   SKTest.expectEq(pipelineRootReferences(), references);
   SKStore.withContext(context -> {
     SKTest.expectEq(
-      context.getGlobal("RUN_WITH_GC_STATE_FINAL").map(f ->
+      SKStoreTest.getSlot(context, "RUN_WITH_GC_STATE_FINAL").map(f ->
         SKStore.StringFile::type(f).value
       ),
       Some("step-0,step-1,step-2,step-3"),
@@ -154,7 +189,7 @@ fun testRunWithGcStateThreadsEphemeralStateWithoutPersisting(): void {
 
   // Error path must unwind both regions, release the snapshot, and deliver the exception.
   SKStore.runLocked(SKStore.Context::create{}, ctx ~>
-    ctx.removeGlobal("RUN_WITH_GC_STATE_ERROR_CALLED")
+    SKStoreTest.removeSlot(ctx, "RUN_WITH_GC_STATE_ERROR_CALLED")
   );
   SKStore.runWithGcState(
     SKStore.Context::create{},
@@ -169,13 +204,19 @@ fun testRunWithGcStateThreadsEphemeralStateWithoutPersisting(): void {
       SKTest.expectEq(pipelineRootReferences(), references);
       invariant(exn.getMessage().contains("state error ephemeral"));
       SKStore.runLocked(SKStore.Context::create{}, ctx ~>
-        ctx.setGlobal("RUN_WITH_GC_STATE_ERROR_CALLED", SKStore.IntFile(1))
+        SKStoreTest.setSlot(
+          ctx,
+          "RUN_WITH_GC_STATE_ERROR_CALLED",
+          SKStore.IntFile(1),
+        )
       )
     },
   );
   SKTest.expectEq(pipelineRootReferences(), references);
   SKStore.withContext(context ->
-    invariant(context.getGlobal("RUN_WITH_GC_STATE_ERROR_CALLED").isSome())
+    invariant(
+      SKStoreTest.getSlot(context, "RUN_WITH_GC_STATE_ERROR_CALLED").isSome(),
+    )
   )
 }
 
@@ -189,8 +230,13 @@ fun testPipelineRepeatAndRestart(): void {
       repeatedPipeline,
       (_, _) ~> void,
       context ~> {
-        invariant(context.getGlobal("PIPELINE_REPEAT_STEP").isNone());
-        context.removeGlobal("PIPELINE_REPEAT_COUNT")
+        invariant(
+          SKStore.pipelineProgressStep(
+            context,
+            "PIPELINE_REPEAT_STEP",
+          ).isNone(),
+        );
+        SKStoreTest.removeSlot(context, "PIPELINE_REPEAT_COUNT")
       },
       exn ~> {
         print_error(exn.getMessage());
@@ -207,7 +253,10 @@ fun testPipelineEmpty(): void {
     "PIPELINE_EMPTY_STEP",
     Array[],
     (_, _) ~> invariant_violation("Empty pipeline must not invoke beforeStep"),
-    context ~> invariant(context.getGlobal("PIPELINE_EMPTY_STEP").isNone()),
+    context ~>
+      invariant(
+        SKStore.pipelineProgressStep(context, "PIPELINE_EMPTY_STEP").isNone(),
+      ),
     exn ~> {
       print_error(exn.getMessage());
       skipExit(1)
@@ -242,7 +291,7 @@ const directoryPipeline: Array<mutable SKStore.Context ~> Bool> = Array[
     true
   },
   context ~> {
-    count = context.getGlobal("PIPELINE_DIRECTORY_COUNT") match {
+    count = SKStoreTest.getSlot(context, "PIPELINE_DIRECTORY_COUNT") match {
     | None() -> 0
     | Some(file) -> SKStore.IntFile::type(file).value
     };
@@ -262,7 +311,11 @@ const directoryPipeline: Array<mutable SKStore.Context ~> Bool> = Array[
       invariant(output.getArray(context, SKStore.IID(0))[0].value == 1)
     };
     done = context.updateUntilBoundary(_ ~> false, _ ~> true).isNone();
-    context.setGlobal("PIPELINE_DIRECTORY_COUNT", SKStore.IntFile(count + 1));
+    SKStoreTest.setSlot(
+      context,
+      "PIPELINE_DIRECTORY_COUNT",
+      SKStore.IntFile(count + 1),
+    );
     if (done) {
       invariant(count == 2);
       invariant(output.getArray(context, SKStore.IID(0))[0].value == 2)
@@ -278,7 +331,7 @@ fun testPipelineDirectoryBoundaries(): void {
     "PIPELINE_DIRECTORY_STEP",
     directoryPipeline,
     (_, _) ~> void,
-    context ~> context.removeGlobal("PIPELINE_DIRECTORY_COUNT"),
+    context ~> SKStoreTest.removeSlot(context, "PIPELINE_DIRECTORY_COUNT"),
     exn ~> {
       print_error(exn.getMessage());
       skipExit(1)
@@ -302,16 +355,20 @@ fun testContextSyncRunsPostponedActions(): void {
   SKStore.runLocked(SKStore.Context::create{}, _ ~> void);
 
   SKStore.runLocked(SKStore.Context::create{}, context ~> {
-    context.setGlobal("SYNC_ACTION_NO_LOCK", SKStore.IntFile(7));
+    SKStoreTest.setSlot(context, "SYNC_ACTION_NO_LOCK", SKStore.IntFile(7));
     context.postpone(
       RecordingFPostponable(
         ctx ~> {
           v = SKStore.IntFile::type(
-            ctx.getGlobal("SYNC_ACTION_NO_LOCK").fromSome(),
+            SKStoreTest.getSlot(ctx, "SYNC_ACTION_NO_LOCK").fromSome(),
           ).value;
           SKTest.expectEq(v, 7);
           _ = SKStore.runWithResult(c ~> {
-            c.setGlobal("SYNC_ACTION_NO_LOCK_RAN", SKStore.IntFile(v * 2));
+            SKStoreTest.setSlot(
+              c,
+              "SYNC_ACTION_NO_LOCK_RAN",
+              SKStore.IntFile(v * 2),
+            );
             void
           })
         },
@@ -321,16 +378,20 @@ fun testContextSyncRunsPostponedActions(): void {
   });
 
   res = SKStore.runWithResult(context ~> {
-    context.setGlobal("SYNC_ACTION_WITH_LOCK", SKStore.IntFile(11));
+    SKStoreTest.setSlot(context, "SYNC_ACTION_WITH_LOCK", SKStore.IntFile(11));
     context.postpone(
       RecordingFPostponable(
         ctx ~> {
           v = SKStore.IntFile::type(
-            ctx.getGlobal("SYNC_ACTION_WITH_LOCK").fromSome(),
+            SKStoreTest.getSlot(ctx, "SYNC_ACTION_WITH_LOCK").fromSome(),
           ).value;
           SKTest.expectEq(v, 11);
           _ = SKStore.runWithResult(c ~> {
-            c.setGlobal("SYNC_ACTION_WITH_LOCK_RAN", SKStore.IntFile(v * 2));
+            SKStoreTest.setSlot(
+              c,
+              "SYNC_ACTION_WITH_LOCK_RAN",
+              SKStore.IntFile(v * 2),
+            );
             void
           })
         },
@@ -342,25 +403,26 @@ fun testContextSyncRunsPostponedActions(): void {
   SKTest.expectEq(res.fromSuccess(), 11);
   SKStore.withContext(context -> {
     SKTest.expectEq(
-      SKStore.IntFile::type(context.getGlobal("SYNC_ACTION_NO_LOCK").fromSome())
-        .value,
+      SKStore.IntFile::type(
+        SKStoreTest.getSlot(context, "SYNC_ACTION_NO_LOCK").fromSome(),
+      ).value,
       7,
     );
     SKTest.expectEq(
       SKStore.IntFile::type(
-        context.getGlobal("SYNC_ACTION_NO_LOCK_RAN").fromSome(),
+        SKStoreTest.getSlot(context, "SYNC_ACTION_NO_LOCK_RAN").fromSome(),
       ).value,
       14,
     );
     SKTest.expectEq(
       SKStore.IntFile::type(
-        context.getGlobal("SYNC_ACTION_WITH_LOCK").fromSome(),
+        SKStoreTest.getSlot(context, "SYNC_ACTION_WITH_LOCK").fromSome(),
       ).value,
       11,
     );
     SKTest.expectEq(
       SKStore.IntFile::type(
-        context.getGlobal("SYNC_ACTION_WITH_LOCK_RAN").fromSome(),
+        SKStoreTest.getSlot(context, "SYNC_ACTION_WITH_LOCK_RAN").fromSome(),
       ).value,
       22,
     )

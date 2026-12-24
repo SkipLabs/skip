@@ -18,11 +18,11 @@ fun testExternalPointer(): void {
 
   for (_ in Range(0, 10)) {
     SKStore.runLocked(gcontext, context ~> {
-      if (context.getGlobal("Count") is None()) {
-        context.setGlobal("Count", SKStore.IntFile(0));
+      if (SKStoreTest.getSlot(context, "Count") is None()) {
+        SKStoreTest.setSlot(context, "Count", SKStore.IntFile(0));
       };
       round = SKStore.IntFile::type(
-        context.getGlobal("Count").fromSome(),
+        SKStoreTest.getSlot(context, "Count").fromSome(),
       ).value;
       epointer = SKStore.ExternalPointer::create(
         UInt32::truncate(round),
@@ -35,14 +35,21 @@ fun testExternalPointer(): void {
         "Call to free nbr " + round,
       );
       !round = round + 1;
-      context.setGlobal("Count", SKStore.IntFile(round));
-      context.setGlobal("Pointer", epointer);
+      SKStoreTest.setSlot(context, "Count", SKStore.IntFile(round));
+      _ = context.mkdir(
+        SKStore.SID::keyType,
+        (f: SKStore.File) ~> f,
+        SKStore.DirName::create("/__ep_test__/"),
+        Array[(SKStore.SID("Pointer"), (epointer : SKStore.File))],
+        true,
+      );
       context.update();
     })
   };
   SKStore.withContext(context ->
     T.expectEq(
-      SKStore.IntFile::type(context.getGlobal("Count").fromSome()).value,
+      SKStore.IntFile::type(SKStoreTest.getSlot(context, "Count").fromSome())
+        .value,
       10,
     )
   )

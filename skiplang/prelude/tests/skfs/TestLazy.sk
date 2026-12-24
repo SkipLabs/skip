@@ -168,13 +168,10 @@ fun testLazyInvalidationAcrossRegionsAndRetiredReaders(): void {
 }
 
 private fun lazyExecutionCount(
-  context: readonly SKStore.Context,
+  probe: mutable SKStoreTest.ProbeLog,
   key: Int,
 ): Int {
-  context.getGlobal("lazy-executions-" + key) match {
-  | Some(SKStore.IntFile(count)) -> count
-  | _ -> 0
-  }
+  probe.count("lazy-executions-" + key)
 }
 
 // A later invalidation of the same lazy directory must not replay keys whose
@@ -182,78 +179,77 @@ private fun lazyExecutionCount(
 // The dependent variant also creates a new lazy invalidation while draining
 // the old batch; that newly queued work must survive consuming the old batch.
 private fun checkLazyInvalidationBatches(dependent: Bool): void {
-  inputName = SKStore.DirName::create("/lazy-batches/input/");
-  lazyName = SKStore.DirName::create("/lazy-batches/cache/");
-  outputName = SKStore.DirName::create("/lazy-batches/output/");
-  context = SKStore.run(context ~> {
-    input = context.mkdir(
-      SKStore.IID::keyType,
-      SKStore.IntFile::type,
-      inputName,
-      Array[
-        (SKStore.IID(0), SKStore.IntFile(10)),
-        (SKStore.IID(1), SKStore.IntFile(20)),
-      ],
+  SKStoreTest.withProbeLog(probe -> {
+    inputName = SKStore.DirName::create("/lazy-batches/input/");
+    lazyName = SKStore.DirName::create("/lazy-batches/cache/");
+    outputName = SKStore.DirName::create("/lazy-batches/output/");
+    context = SKStore.run(context ~> {
+      input = context.mkdir(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inputName,
+        Array[
+          (SKStore.IID(0), SKStore.IntFile(10)),
+          (SKStore.IID(1), SKStore.IntFile(20)),
+        ],
+      );
+      cached = SKStore.LHandle::create(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        context,
+        lazyName,
+        (context, self, key) ~> {
+          SKStoreTest.recordProbe("lazy-executions-" + key.value);
+          value = input.getArray(context, key)[0].value;
+          if (dependent && key.value == 1) {
+            !value = value + self.getArray(context, SKStore.IID(0))[0].value
+          };
+          Array[SKStore.IntFile(value)]
+        },
+      );
+      requests = context.mkdir(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/lazy-batches/requests/"),
+        Array[
+          (SKStore.IID(0), SKStore.IntFile(0)),
+          (SKStore.IID(1), SKStore.IntFile(0)),
+        ],
+      );
+      _ = requests.map(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        context,
+        outputName,
+        (context, writer, key, _) ~>
+          writer.setArray(key, cached.getArray(context, key))
+        ,
+      )
+    });
+    context.update();
+    write(context, inputName, SKStore.IID(0), Array[SKStore.IntFile(11)]);
+    T.expectEq(
+      context.updateUntilBoundary(_ ~> false, dir ~> dir == lazyName),
+      Some(false),
     );
-    cached = SKStore.LHandle::create(
-      SKStore.IID::keyType,
-      SKStore.IntFile::type,
-      context,
-      lazyName,
-      (context, self, key) ~> {
-        context.setGlobal(
-          "lazy-executions-" + key.value,
-          SKStore.IntFile(lazyExecutionCount(context, key.value) + 1),
-        );
-        value = input.getArray(context, key)[0].value;
-        if (dependent && key.value == 1) {
-          !value = value + self.getArray(context, SKStore.IID(0))[0].value
-        };
-        Array[SKStore.IntFile(value)]
-      },
+    T.expectEq(
+      context.updateUntilBoundary(_ ~> false, dir ~> dir == outputName),
+      Some(false),
     );
-    requests = context.mkdir(
-      SKStore.IID::keyType,
-      SKStore.IntFile::type,
-      SKStore.DirName::create("/lazy-batches/requests/"),
-      Array[
-        (SKStore.IID(0), SKStore.IntFile(0)),
-        (SKStore.IID(1), SKStore.IntFile(0)),
-      ],
+    T.expectEq(lazyExecutionCount(probe, 0), 2);
+    write(context, inputName, SKStore.IID(1), Array[SKStore.IntFile(21)]);
+    context.update();
+    T.expectEq(
+      getData(context, outputName, SKStore.IID(0)).map(toInt),
+      Array[11],
     );
-    _ = requests.map(
-      SKStore.IID::keyType,
-      SKStore.IntFile::type,
-      context,
-      outputName,
-      (context, writer, key, _) ~>
-        writer.setArray(key, cached.getArray(context, key))
-      ,
-    )
-  });
-  context.update();
-  write(context, inputName, SKStore.IID(0), Array[SKStore.IntFile(11)]);
-  T.expectEq(
-    context.updateUntilBoundary(_ ~> false, dir ~> dir == lazyName),
-    Some(false),
-  );
-  T.expectEq(
-    context.updateUntilBoundary(_ ~> false, dir ~> dir == outputName),
-    Some(false),
-  );
-  T.expectEq(lazyExecutionCount(context, 0), 2);
-  write(context, inputName, SKStore.IID(1), Array[SKStore.IntFile(21)]);
-  context.update();
-  T.expectEq(
-    getData(context, outputName, SKStore.IID(0)).map(toInt),
-    Array[11],
-  );
-  T.expectEq(
-    getData(context, outputName, SKStore.IID(1)).map(toInt),
-    Array[if (dependent) 32 else 21],
-  );
-  T.expectEq(lazyExecutionCount(context, 0), 2);
-  T.expectEq(lazyExecutionCount(context, 1), if (dependent) 3 else 2);
+    T.expectEq(
+      getData(context, outputName, SKStore.IID(1)).map(toInt),
+      Array[if (dependent) 32 else 21],
+    );
+    T.expectEq(lazyExecutionCount(probe, 0), 2);
+    T.expectEq(lazyExecutionCount(probe, 1), if (dependent) 3 else 2);
+  })
 }
 
 @test
@@ -271,88 +267,87 @@ fun testLazyInvalidationsQueuedDuringDrainArePreserved(): void {
 // restoration, and a frozen snapshot whose values must survive all of these.
 @test
 fun testLazyRetentionWindowAndRestoration(): void {
-  inputName = SKStore.DirName::create("/retention-window/input/");
-  lazyName = SKStore.DirName::create("/retention-window/cache/");
-  count = 128;
-  context = SKStore.run(context ~> {
-    input = context.mkdir(
-      SKStore.IID::keyType,
-      SKStore.IntFile::type,
-      inputName,
-      Range(0, count).map(i -> (SKStore.IID(i), SKStore.IntFile(i))).collect(
-        Array,
-      ),
-    );
-    _ = SKStore.LHandle::create(
-      SKStore.IID::keyType,
-      SKStore.IntFile::type,
-      context,
-      lazyName,
-      (context, _, key) ~> {
-        context.setGlobal(
-          "lazy-executions-" + key.value,
-          SKStore.IntFile(lazyExecutionCount(context, key.value) + 1),
-        );
-        input.getArray(context, key)
-      },
-    )
-  });
-  read = (context: mutable SKStore.Context, key: Int) ->
-    context
-      .unsafeGetLazyDir(lazyName)
-      .typed()
-      .getArray(context, SKStore.IID(key))
-      .map(toInt);
-  context.update();
-  for (i in Range(0, count)) T.expectEq(read(context, i), Array[i]);
-  _ = context.updateWithStatus();
-  snapshot = context.clone().mclone();
-  lastRead = Array::mfill(count, 0);
-  for (step in Range(1, 26)) {
-    for (i in Range(0, count)) {
-      if (i == 0 || (i < 6 && step % 4 == 0) || step == 11 || step == 21) {
-        T.expectEq(read(context, i), Array[i]);
-        T.expectEq(read(context, i), Array[i]);
-        lastRead.set(i, step)
+  SKStoreTest.withProbeLog(probe -> {
+    inputName = SKStore.DirName::create("/retention-window/input/");
+    lazyName = SKStore.DirName::create("/retention-window/cache/");
+    count = 128;
+    context = SKStore.run(context ~> {
+      input = context.mkdir(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inputName,
+        Range(0, count).map(i -> (SKStore.IID(i), SKStore.IntFile(i))).collect(
+          Array,
+        ),
+      );
+      _ = SKStore.LHandle::create(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        context,
+        lazyName,
+        (context, _, key) ~> {
+          SKStoreTest.recordProbe("lazy-executions-" + key.value);
+          input.getArray(context, key)
+        },
+      )
+    });
+    read = (context: mutable SKStore.Context, key: Int) ->
+      context
+        .unsafeGetLazyDir(lazyName)
+        .typed()
+        .getArray(context, SKStore.IID(key))
+        .map(toInt);
+    context.update();
+    for (i in Range(0, count)) T.expectEq(read(context, i), Array[i]);
+    _ = context.updateWithStatus();
+    snapshot = context.clone().mclone();
+    lastRead = Array::mfill(count, 0);
+    for (step in Range(1, 26)) {
+      for (i in Range(0, count)) {
+        if (i == 0 || (i < 6 && step % 4 == 0) || step == 11 || step == 21) {
+          T.expectEq(read(context, i), Array[i]);
+          T.expectEq(read(context, i), Array[i]);
+          lastRead.set(i, step)
+        }
+      };
+      _ = context.updateWithStatus();
+      dir = context.unsafeGetLazyDir(lazyName).typed();
+      for (i in Range(0, count)) {
+        expected = if (lastRead[i] > step - 10) Array[i] else Array[];
+        T.expectEq(dir.getArrayRaw(SKStore.IID(i)).map(toInt), expected);
+        T.expectEq(
+          snapshot
+            .unsafeGetLazyDir(lazyName)
+            .typed()
+            .getArrayRaw(SKStore.IID(i))
+            .map(toInt),
+          Array[i],
+        )
       }
     };
-    _ = context.updateWithStatus();
-    dir = context.unsafeGetLazyDir(lazyName).typed();
+    // Repeated reads within one batch must not leak reference counts.
+    T.expectEq(lazyExecutionCount(probe, 0), 1);
+    for (_ in Range(0, 11)) _ = context.updateWithStatus();
     for (i in Range(0, count)) {
-      expected = if (lastRead[i] > step - 10) Array[i] else Array[];
-      T.expectEq(dir.getArrayRaw(SKStore.IID(i)).map(toInt), expected);
       T.expectEq(
-        snapshot
+        context
           .unsafeGetLazyDir(lazyName)
           .typed()
           .getArrayRaw(SKStore.IID(i))
           .map(toInt),
-        Array[i],
+        Array[],
       )
-    }
-  };
-  // Repeated reads within one batch must not leak reference counts.
-  T.expectEq(lazyExecutionCount(context, 0), 1);
-  for (_ in Range(0, 11)) _ = context.updateWithStatus();
-  for (i in Range(0, count)) {
-    T.expectEq(
-      context
-        .unsafeGetLazyDir(lazyName)
-        .typed()
-        .getArrayRaw(SKStore.IID(i))
-        .map(toInt),
-      Array[],
-    )
-  };
-  write(
-    context,
-    inputName,
-    SKStore.IID(count - 1),
-    Array[SKStore.IntFile(2000)],
-  );
-  context.update();
-  T.expectEq(read(context, count - 1), Array[2000]);
-  T.expectEq(read(snapshot, count - 1), Array[count - 1]);
+    };
+    write(
+      context,
+      inputName,
+      SKStore.IID(count - 1),
+      Array[SKStore.IntFile(2000)],
+    );
+    context.update();
+    T.expectEq(read(context, count - 1), Array[2000]);
+    T.expectEq(read(snapshot, count - 1), Array[count - 1]);
+  })
 }
 
 @test
@@ -421,261 +416,263 @@ fun testLazyEvictKeysEmptyAndMissing(): void {
 
 @test
 fun testLazyEvictKeysDefinedAndReverseDeps(): void {
-  inputName = SKStore.DirName::create("/evict-deps/input/");
-  lazyName = SKStore.DirName::create("/evict-deps/cache/");
-  context = SKStore.run(context ~> {
-    input = context.mkdir(
-      SKStore.IID::keyType,
-      SKStore.IntFile::type,
-      inputName,
-      Array[
-        (SKStore.IID(0), SKStore.IntFile(10)),
-        (SKStore.IID(1), SKStore.IntFile(20)),
-      ],
+  SKStoreTest.withProbeLog(probe -> {
+    inputName = SKStore.DirName::create("/evict-deps/input/");
+    lazyName = SKStore.DirName::create("/evict-deps/cache/");
+    context = SKStore.run(context ~> {
+      input = context.mkdir(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        inputName,
+        Array[
+          (SKStore.IID(0), SKStore.IntFile(10)),
+          (SKStore.IID(1), SKStore.IntFile(20)),
+        ],
+      );
+      _ = SKStore.LHandle::create(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        context,
+        lazyName,
+        (ctx, _, key) ~> {
+          SKStoreTest.recordProbe("lazy-executions-" + key.value);
+          input.getArray(ctx, key)
+        },
+      )
+    });
+    context.update();
+
+    read = (ctx: mutable SKStore.Context, k: Int) ->
+      ctx
+        .unsafeGetLazyDir(lazyName)
+        .typed()
+        .getArray(ctx, SKStore.IID(k))
+        .map(toInt);
+    T.expectEq(read(context, 0), Array[10]);
+    T.expectEq(read(context, 1), Array[20]);
+    T.expectEq(lazyExecutionCount(probe, 0), 1);
+    T.expectEq(lazyExecutionCount(probe, 1), 1);
+
+    path0 = SKStore.Path::create(inputName, SKStore.IID(0));
+    path1 = SKStore.Path::create(inputName, SKStore.IID(1));
+    T.expectTrue(context.hasReaders(path0));
+    T.expectTrue(context.hasReaders(path1));
+    T.expectEq(context.maybeGetReads(lazyName, lazyName).size(), 2);
+
+    // Evict key 0: removes cached entry and reverse dependency edge on input[0].
+    dir = context.unsafeGetLazyDir(lazyName).typed();
+    T.expectEq(dir.evictKeys(context, Array[SKStore.IID(0)]), 1);
+
+    dirAfter = context.unsafeGetLazyDir(lazyName).typed();
+    T.expectTrue(dirAfter.getArrayRaw(SKStore.IID(0)).isEmpty());
+    T.expectEq(dirAfter.getArrayRaw(SKStore.IID(1)).map(toInt), Array[20]);
+    T.expectFalse(context.hasReaders(path0));
+    T.expectTrue(context.hasReaders(path1));
+    T.expectEq(context.maybeGetReads(lazyName, lazyName).size(), 1);
+
+    // Updating upstream input[0] after evicting key 0 must NOT schedule
+    // dirty-reader invalidation work for lazyName.
+    write(context, inputName, SKStore.IID(0), Array[SKStore.IntFile(100)]);
+    T.expectEq(
+      context.updateUntilBoundary(_ ~> false, d ~> d == lazyName),
+      None(),
     );
-    _ = SKStore.LHandle::create(
-      SKStore.IID::keyType,
-      SKStore.IntFile::type,
-      context,
-      lazyName,
-      (ctx, _, key) ~> {
-        ctx.setGlobal(
-          "lazy-executions-" + key.value,
-          SKStore.IntFile(lazyExecutionCount(ctx, key.value) + 1),
-        );
-        input.getArray(ctx, key)
-      },
-    )
-  });
-  context.update();
+    T.expectEq(lazyExecutionCount(probe, 0), 1);
 
-  read = (ctx: mutable SKStore.Context, k: Int) ->
-    ctx
-      .unsafeGetLazyDir(lazyName)
-      .typed()
-      .getArray(ctx, SKStore.IID(k))
-      .map(toInt);
-  T.expectEq(read(context, 0), Array[10]);
-  T.expectEq(read(context, 1), Array[20]);
-  T.expectEq(lazyExecutionCount(context, 0), 1);
-  T.expectEq(lazyExecutionCount(context, 1), 1);
+    // Updating upstream input[1] (not evicted) still schedules lazyName.
+    write(context, inputName, SKStore.IID(1), Array[SKStore.IntFile(200)]);
+    T.expectEq(
+      context.updateUntilBoundary(_ ~> false, d ~> d == lazyName),
+      Some(false),
+    );
+    context.update();
 
-  path0 = SKStore.Path::create(inputName, SKStore.IID(0));
-  path1 = SKStore.Path::create(inputName, SKStore.IID(1));
-  T.expectTrue(context.hasReaders(path0));
-  T.expectTrue(context.hasReaders(path1));
-  T.expectEq(context.maybeGetReads(lazyName, lazyName).size(), 2);
-
-  // Evict key 0: removes cached entry and reverse dependency edge on input[0].
-  dir = context.unsafeGetLazyDir(lazyName).typed();
-  T.expectEq(dir.evictKeys(context, Array[SKStore.IID(0)]), 1);
-
-  dirAfter = context.unsafeGetLazyDir(lazyName).typed();
-  T.expectTrue(dirAfter.getArrayRaw(SKStore.IID(0)).isEmpty());
-  T.expectEq(dirAfter.getArrayRaw(SKStore.IID(1)).map(toInt), Array[20]);
-  T.expectFalse(context.hasReaders(path0));
-  T.expectTrue(context.hasReaders(path1));
-  T.expectEq(context.maybeGetReads(lazyName, lazyName).size(), 1);
-
-  // Updating upstream input[0] after evicting key 0 must NOT schedule
-  // dirty-reader invalidation work for lazyName.
-  write(context, inputName, SKStore.IID(0), Array[SKStore.IntFile(100)]);
-  T.expectEq(
-    context.updateUntilBoundary(_ ~> false, d ~> d == lazyName),
-    None(),
-  );
-  T.expectEq(lazyExecutionCount(context, 0), 1);
-
-  // Updating upstream input[1] (not evicted) still schedules lazyName.
-  write(context, inputName, SKStore.IID(1), Array[SKStore.IntFile(200)]);
-  T.expectEq(
-    context.updateUntilBoundary(_ ~> false, d ~> d == lazyName),
-    Some(false),
-  );
-  context.update();
-
-  // Subsequent read of evicted key 0 recomputes the lazy function and
-  // re-registers its reverse dependency.
-  T.expectEq(read(context, 0), Array[100]);
-  T.expectEq(lazyExecutionCount(context, 0), 2);
-  T.expectTrue(context.hasReaders(path0));
-  T.expectEq(read(context, 1), Array[200]);
-  T.expectEq(lazyExecutionCount(context, 1), 2);
+    // Subsequent read of evicted key 0 recomputes the lazy function and
+    // re-registers its reverse dependency.
+    T.expectEq(read(context, 0), Array[100]);
+    T.expectEq(lazyExecutionCount(probe, 0), 2);
+    T.expectTrue(context.hasReaders(path0));
+    T.expectEq(read(context, 1), Array[200]);
+    T.expectEq(lazyExecutionCount(probe, 1), 2);
+  })
 }
 
 @test
 fun testLazyEvictKeysRemovedEntriesAndDigests(): void {
-  // 1. LRemoved entries created by purgeTransientValues() on DSTransientHashed:
-  //    evictKeys must remove LRemoved entries, their reverse deps, and digests.
-  inputName = SKStore.DirName::create("/evict-removed/input/");
-  reqName = SKStore.DirName::create("/evict-removed/requests/");
-  lazyName = SKStore.DirName::create("/evict-removed/cache/");
-  outName = SKStore.DirName::create("/evict-removed/out/");
-  ctx = SKStore.Context::mcreate{};
-  input = ctx.mkdir(
-    SKStore.IID::keyType,
-    SKStore.IntFile::type,
-    inputName,
-    Array[
-      (SKStore.IID(0), SKStore.IntFile(5)),
-      (SKStore.IID(1), SKStore.IntFile(7)),
-    ],
-  );
-  requests = ctx.mkdir(
-    SKStore.IID::keyType,
-    SKStore.IntFile::type,
-    reqName,
-    Array[
-      (SKStore.IID(0), SKStore.IntFile(0)),
-      (SKStore.IID(1), SKStore.IntFile(0)),
-    ],
-  );
-  lmid = SKStore.LHandle::create(
-    SKStore.IID::keyType,
-    SKStore.IntFile::type,
-    ctx,
-    lazyName,
-    (c, _self, k) ~> {
-      c.setGlobal(
-        "lazy-executions-" + k.value,
-        SKStore.IntFile(lazyExecutionCount(c, k.value) + 1),
-      );
-      Array[SKStore.IntFile(input.getArray(c, k)[0].value % 10)]
-    },
-    true,
-    SKStore.DSTransientHashed(),
-  );
-  out = requests.map(
-    SKStore.IID::keyType,
-    SKStore.IntFile::type,
-    ctx,
-    outName,
-    (c, writer, k, _vs) ~> {
-      writer.set(
-        k,
-        SKStore.IntFile(c.getTick().value * 100 + lmid.getArray(c, k)[0].value),
-      )
-    },
-  );
-  ctx.update();
-
-  // After commit, purgeTransientValues() turned LDefined into LRemoved while
-  // preserving reads and digests.
-  rawBefore = ctx.unsafeGetLazyDir(lazyName).typed();
-  countsBefore = rawBefore.retentionCounts();
-  T.expectEq(countsBefore["lazy_defined"], 0);
-  T.expectEq(countsBefore["lazy_removed"], 2);
-  T.expectTrue(countsBefore["lazy_read_paths"] > 0);
-  T.expectEq(ctx.maybeGetReads(lazyName, lazyName).size(), 2);
-  T.expectEq(lazyExecutionCount(ctx, 0), 1);
-  T.expectEq(lazyExecutionCount(ctx, 1), 1);
-
-  // While `out` still depends on lmid[0], evictKeys must NOT drop its
-  // LRemoved entry, reverse deps, or digest (preserving coherence & cutoff).
-  T.expectEq(rawBefore.evictKeys(ctx, Array[SKStore.IID(0)]), 0);
-  out0Before = out.getArray(ctx, SKStore.IID(0))[0].value;
-  input.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(15)]);
-  ctx.update();
-  T.expectEq(lazyExecutionCount(ctx, 0), 2);
-  T.expectEq(out.getArray(ctx, SKStore.IID(0))[0].value, out0Before);
-
-  // Drop the downstream reader on key 0 so key 0 has no active readers.
-  requests.writeArray(ctx, SKStore.IID(0), Array[]);
-  ctx.update();
-  T.expectFalse(ctx.hasReaders(SKStore.Path::create(lazyName, SKStore.IID(0))));
-
-  // Now evictKeys removes LRemoved key 0, its reverse deps, and its digest.
-  rawReady = ctx.unsafeGetLazyDir(lazyName).typed();
-  T.expectEq(rawReady.evictKeys(ctx, Array[SKStore.IID(0)]), 1);
-  rawAfter = ctx.unsafeGetLazyDir(lazyName).typed();
-  countsAfter = rawAfter.retentionCounts();
-  T.expectEq(countsAfter["lazy_removed"], 1);
-  T.expectEq(ctx.maybeGetReads(lazyName, lazyName).size(), 1);
-  // Key 0's reverse dep from input[0] -> lazyName[0] is removed, while
-  // key 1's reverse dep remains.
-  T.expectFalse(
-    ctx
-      .maybeGetReads(lazyName, lazyName)
-      .containsKey(
-        SKStore.TArrowKey::create{
-          parentName => lazyName,
-          childName => lazyName,
-          key => (SKStore.IID(0) : SKStore.Key),
-        },
-      ),
-  );
-  T.expectTrue(
-    ctx
-      .maybeGetReads(lazyName, lazyName)
-      .containsKey(
-        SKStore.TArrowKey::create{
-          parentName => lazyName,
-          childName => lazyName,
-          key => (SKStore.IID(1) : SKStore.Key),
-        },
-      ),
-  );
-
-  // Verify digests[0] was also removed: re-attach a reader on key 0 without
-  // recomputing lmid[0], or directly check update() on key 0 does not
-  // recompute (DSTransientHashed only recomputes LRemoved when oldDigest.isSome()).
-  rawAfter.update(
-    ctx,
-    Some(
-      SortedMap[
-        lazyName => SKStore.TKeySet::fromSortedSet(
-          SortedSet<SKStore.Key>[SKStore.IID(0)],
-        ),
+  SKStoreTest.withProbeLog(probe -> {
+    // 1. LRemoved entries created by purgeTransientValues() on DSTransientHashed:
+    //    evictKeys must remove LRemoved entries, their reverse deps, and digests.
+    inputName = SKStore.DirName::create("/evict-removed/input/");
+    reqName = SKStore.DirName::create("/evict-removed/requests/");
+    lazyName = SKStore.DirName::create("/evict-removed/cache/");
+    outName = SKStore.DirName::create("/evict-removed/out/");
+    ctx = SKStore.Context::mcreate{};
+    input = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      inputName,
+      Array[
+        (SKStore.IID(0), SKStore.IntFile(5)),
+        (SKStore.IID(1), SKStore.IntFile(7)),
       ],
-    ),
-  );
-  T.expectEq(lazyExecutionCount(ctx, 0), 2);
+    );
+    requests = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      reqName,
+      Array[
+        (SKStore.IID(0), SKStore.IntFile(0)),
+        (SKStore.IID(1), SKStore.IntFile(0)),
+      ],
+    );
+    lmid = SKStore.LHandle::create(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      lazyName,
+      (c, _self, k) ~> {
+        SKStoreTest.recordProbe("lazy-executions-" + k.value);
+        Array[SKStore.IntFile(input.getArray(c, k)[0].value % 10)]
+      },
+      true,
+      SKStore.DSTransientHashed(),
+    );
+    out = requests.map(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      outName,
+      (c, writer, k, _vs) ~> {
+        writer.set(
+          k,
+          SKStore.IntFile(
+            c.getTick().value * 100 + lmid.getArray(c, k)[0].value,
+          ),
+        )
+      },
+    );
+    ctx.update();
 
-  // Meanwhile surviving key 1 retains its digest and reverse dep: writing
-  // 17 (same 17 % 10 == 7) eagerly recomputes lmid[1] and preserves digest
-  // cutoff on `out[1]`.
-  out1Before = out.getArray(ctx, SKStore.IID(1))[0].value;
-  input.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(17)]);
-  ctx.update();
-  T.expectEq(lazyExecutionCount(ctx, 1), 2);
-  T.expectEq(out.getArray(ctx, SKStore.IID(1))[0].value, out1Before);
+    // After commit, purgeTransientValues() turned LDefined into LRemoved while
+    // preserving reads and digests.
+    rawBefore = ctx.unsafeGetLazyDir(lazyName).typed();
+    countsBefore = rawBefore.retentionCounts();
+    T.expectEq(countsBefore["lazy_defined"], 0);
+    T.expectEq(countsBefore["lazy_removed"], 2);
+    T.expectTrue(countsBefore["lazy_read_paths"] > 0);
+    T.expectEq(ctx.maybeGetReads(lazyName, lazyName).size(), 2);
+    T.expectEq(lazyExecutionCount(probe, 0), 1);
+    T.expectEq(lazyExecutionCount(probe, 1), 1);
 
-  // 2. LRemoved entries created by lazy retention window (updateLazyGets):
-  //    evictKeys must remove the LRemoved entry and its reverse deps.
-  retCtx = SKStore.Context::mcreate{
-    memoryStrategy => SKStore.MSInMemory{lazyCapacity => 1},
-  };
-  retInName = SKStore.DirName::create("/evict-ret/input/");
-  retLazyName = SKStore.DirName::create("/evict-ret/cache/");
-  retIn = retCtx.mkdir(
-    SKStore.IID::keyType,
-    SKStore.IntFile::type,
-    retInName,
-    Array[(SKStore.IID(0), SKStore.IntFile(42))],
-  );
-  retLazy = SKStore.LHandle::create(
-    SKStore.IID::keyType,
-    SKStore.IntFile::type,
-    retCtx,
-    retLazyName,
-    (c, _self, k) ~> retIn.getArray(c, k),
-  );
-  T.expectEq(retLazy.get(retCtx, SKStore.IID(0)).value, 42);
-  // Two updates expire the single-tick retention window -> LRemoved(reads).
-  retCtx.update();
-  retCtx.update();
-  retRawBefore = retCtx.unsafeGetLazyDir(retLazyName).typed();
-  T.expectEq(retRawBefore.retentionCounts()["lazy_defined"], 0);
-  T.expectEq(retRawBefore.retentionCounts()["lazy_removed"], 1);
-  retInPath = SKStore.Path::create(retInName, SKStore.IID(0));
-  T.expectTrue(retCtx.hasReaders(retInPath));
+    // While `out` still depends on lmid[0], evictKeys must NOT drop its
+    // LRemoved entry, reverse deps, or digest (preserving coherence & cutoff).
+    T.expectEq(rawBefore.evictKeys(ctx, Array[SKStore.IID(0)]), 0);
+    out0Before = out.getArray(ctx, SKStore.IID(0))[0].value;
+    input.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(15)]);
+    ctx.update();
+    T.expectEq(lazyExecutionCount(probe, 0), 2);
+    T.expectEq(out.getArray(ctx, SKStore.IID(0))[0].value, out0Before);
 
-  T.expectEq(retRawBefore.evictKeys(retCtx, Array[SKStore.IID(0)]), 1);
-  retRawAfter = retCtx.unsafeGetLazyDir(retLazyName).typed();
-  T.expectEq(retRawAfter.retentionCounts()["lazy_removed"], 0);
-  T.expectEq(retRawAfter.retentionCounts()["lazy_read_paths"], 0);
-  T.expectFalse(retCtx.hasReaders(retInPath));
-  T.expectTrue(retCtx.maybeGetReads(retLazyName, retLazyName).isEmpty());
+    // Drop the downstream reader on key 0 so key 0 has no active readers.
+    requests.writeArray(ctx, SKStore.IID(0), Array[]);
+    ctx.update();
+    T.expectFalse(
+      ctx.hasReaders(SKStore.Path::create(lazyName, SKStore.IID(0))),
+    );
+
+    // Now evictKeys removes LRemoved key 0, its reverse deps, and its digest.
+    rawReady = ctx.unsafeGetLazyDir(lazyName).typed();
+    T.expectEq(rawReady.evictKeys(ctx, Array[SKStore.IID(0)]), 1);
+    rawAfter = ctx.unsafeGetLazyDir(lazyName).typed();
+    countsAfter = rawAfter.retentionCounts();
+    T.expectEq(countsAfter["lazy_removed"], 1);
+    T.expectEq(ctx.maybeGetReads(lazyName, lazyName).size(), 1);
+    // Key 0's reverse dep from input[0] -> lazyName[0] is removed, while
+    // key 1's reverse dep remains.
+    T.expectFalse(
+      ctx
+        .maybeGetReads(lazyName, lazyName)
+        .containsKey(
+          SKStore.TArrowKey::create{
+            parentName => lazyName,
+            childName => lazyName,
+            key => (SKStore.IID(0) : SKStore.Key),
+          },
+        ),
+    );
+    T.expectTrue(
+      ctx
+        .maybeGetReads(lazyName, lazyName)
+        .containsKey(
+          SKStore.TArrowKey::create{
+            parentName => lazyName,
+            childName => lazyName,
+            key => (SKStore.IID(1) : SKStore.Key),
+          },
+        ),
+    );
+
+    // Verify digests[0] was also removed: re-attach a reader on key 0 without
+    // recomputing lmid[0], or directly check update() on key 0 does not
+    // recompute (DSTransientHashed only recomputes LRemoved when oldDigest.isSome()).
+    rawAfter.update(
+      ctx,
+      Some(
+        SortedMap[
+          lazyName => SKStore.TKeySet::fromSortedSet(
+            SortedSet<SKStore.Key>[SKStore.IID(0)],
+          ),
+        ],
+      ),
+    );
+    T.expectEq(lazyExecutionCount(probe, 0), 2);
+
+    // Meanwhile surviving key 1 retains its digest and reverse dep: writing
+    // 17 (same 17 % 10 == 7) eagerly recomputes lmid[1] and preserves digest
+    // cutoff on `out[1]`.
+    out1Before = out.getArray(ctx, SKStore.IID(1))[0].value;
+    input.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(17)]);
+    ctx.update();
+    T.expectEq(lazyExecutionCount(probe, 1), 2);
+    T.expectEq(out.getArray(ctx, SKStore.IID(1))[0].value, out1Before);
+
+    // 2. LRemoved entries created by lazy retention window (updateLazyGets):
+    //    evictKeys must remove the LRemoved entry and its reverse deps.
+    retCtx = SKStore.Context::mcreate{
+      memoryStrategy => SKStore.MSInMemory{lazyCapacity => 1},
+    };
+    retInName = SKStore.DirName::create("/evict-ret/input/");
+    retLazyName = SKStore.DirName::create("/evict-ret/cache/");
+    retIn = retCtx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      retInName,
+      Array[(SKStore.IID(0), SKStore.IntFile(42))],
+    );
+    retLazy = SKStore.LHandle::create(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      retCtx,
+      retLazyName,
+      (c, _self, k) ~> retIn.getArray(c, k),
+    );
+    T.expectEq(retLazy.get(retCtx, SKStore.IID(0)).value, 42);
+    // Two updates expire the single-tick retention window -> LRemoved(reads).
+    retCtx.update();
+    retCtx.update();
+    retRawBefore = retCtx.unsafeGetLazyDir(retLazyName).typed();
+    T.expectEq(retRawBefore.retentionCounts()["lazy_defined"], 0);
+    T.expectEq(retRawBefore.retentionCounts()["lazy_removed"], 1);
+    retInPath = SKStore.Path::create(retInName, SKStore.IID(0));
+    T.expectTrue(retCtx.hasReaders(retInPath));
+
+    T.expectEq(retRawBefore.evictKeys(retCtx, Array[SKStore.IID(0)]), 1);
+    retRawAfter = retCtx.unsafeGetLazyDir(retLazyName).typed();
+    T.expectEq(retRawAfter.retentionCounts()["lazy_removed"], 0);
+    T.expectEq(retRawAfter.retentionCounts()["lazy_read_paths"], 0);
+    T.expectFalse(retCtx.hasReaders(retInPath));
+    T.expectTrue(retCtx.maybeGetReads(retLazyName, retLazyName).isEmpty());
+  })
 }
 
 @test
@@ -947,78 +944,74 @@ fun testLazyEvictKeysPreservesCoherenceWithActiveReaders(): void {
 
 @test
 fun testLazyEvictKeysInsideReactiveCallback(): void {
-  inName = SKStore.DirName::create("/evict-cb/input/");
-  lazyName = SKStore.DirName::create("/evict-cb/lazy/");
-  ctx = SKStore.Context::mcreate{};
-  input = ctx.mkdir(
-    SKStore.IID::keyType,
-    SKStore.IntFile::type,
-    inName,
-    Array[(SKStore.IID(0), SKStore.IntFile(10))],
-  );
-  lazyDir = SKStore.LHandle::create(
-    SKStore.IID::keyType,
-    SKStore.IntFile::type,
-    ctx,
-    lazyName,
-    (c, self, k) ~> {
-      if (k.value == 0) {
-        input.getArray(c, SKStore.IID(0))
-      } else if (k.value == 1) {
-        // Key 1 reads key 0, then calls evictKeys on key 0 from inside the
-        // reactive callback, and commits its result. Because evictKeys
-        // downgrades (instead of dropping deps) while inside a callback,
-        // key 1 remains coherent with input[0]!
-        v = self.get(c, SKStore.IID(0)).value;
-        evicted = c
-          .unsafeGetLazyDir(lazyName)
-          .typed()
-          .evictKeys(c, Array[SKStore.IID(0)]);
-        c.setGlobal("cb-evicted-0", SKStore.IntFile(evicted));
-        Array[SKStore.IntFile(v + 1)]
-      } else {
-        // Key 2 attempts to evict itself (LCycle) then recurses -> must still
-        // detect the cycle and throw CyclicExn.
-        evictedSelf = c
-          .unsafeGetLazyDir(lazyName)
-          .typed()
-          .evictKeys(c, Array[SKStore.IID(2)]);
-        c.setGlobal("cb-evicted-self", SKStore.IntFile(evictedSelf));
-        self.getArray(c, SKStore.IID(2))
-      }
-    },
-    false,
-  );
+  SKStoreTest.withProbeLog(probe -> {
+    inName = SKStore.DirName::create("/evict-cb/input/");
+    lazyName = SKStore.DirName::create("/evict-cb/lazy/");
+    ctx = SKStore.Context::mcreate{};
+    input = ctx.mkdir(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      inName,
+      Array[(SKStore.IID(0), SKStore.IntFile(10))],
+    );
+    lazyDir = SKStore.LHandle::create(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
+      ctx,
+      lazyName,
+      (c, self, k) ~> {
+        if (k.value == 0) {
+          input.getArray(c, SKStore.IID(0))
+        } else if (k.value == 1) {
+          // Key 1 reads key 0, then calls evictKeys on key 0 from inside the
+          // reactive callback, and commits its result. Because evictKeys
+          // downgrades (instead of dropping deps) while inside a callback,
+          // key 1 remains coherent with input[0]!
+          v = self.get(c, SKStore.IID(0)).value;
+          evicted = c
+            .unsafeGetLazyDir(lazyName)
+            .typed()
+            .evictKeys(c, Array[SKStore.IID(0)]);
+          SKStoreTest.recordProbe("cb-evicted-0", evicted.toString());
+          Array[SKStore.IntFile(v + 1)]
+        } else {
+          // Key 2 attempts to evict itself (LCycle) then recurses -> must still
+          // detect the cycle and throw CyclicExn.
+          evictedSelf = c
+            .unsafeGetLazyDir(lazyName)
+            .typed()
+            .evictKeys(c, Array[SKStore.IID(2)]);
+          SKStoreTest.recordProbe("cb-evicted-self", evictedSelf.toString());
+          self.getArray(c, SKStore.IID(2))
+        }
+      },
+      false,
+    );
 
-  // 1. Evicting key 0 from inside key 1's callback downgrades key 0 to
-  //    LRemoved while preserving coherence for key 1.
-  T.expectEq(lazyDir.get(ctx, SKStore.IID(1)).value, 11);
-  T.expectEq(
-    ctx.getGlobal("cb-evicted-0").map(f -> SKStore.IntFile::type(f).value),
-    Some(1),
-  );
-  raw = ctx.unsafeGetLazyDir(lazyName).typed();
-  T.expectTrue(raw.getArrayRaw(SKStore.IID(0)).isEmpty());
-  T.expectEq(raw.retentionCounts()["lazy_removed"], 1);
+    // 1. Evicting key 0 from inside key 1's callback downgrades key 0 to
+    //    LRemoved while preserving coherence for key 1.
+    T.expectEq(lazyDir.get(ctx, SKStore.IID(1)).value, 11);
+    T.expectEq(probe.last("cb-evicted-0"), Some("1"));
+    raw = ctx.unsafeGetLazyDir(lazyName).typed();
+    T.expectTrue(raw.getArrayRaw(SKStore.IID(0)).isEmpty());
+    T.expectEq(raw.retentionCounts()["lazy_removed"], 1);
 
-  input.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(50)]);
-  ctx.update();
-  T.expectEq(lazyDir.get(ctx, SKStore.IID(1)).value, 51);
+    input.writeArray(ctx, SKStore.IID(0), Array[SKStore.IntFile(50)]);
+    ctx.update();
+    T.expectEq(lazyDir.get(ctx, SKStore.IID(1)).value, 51);
 
-  // 2. Evicting an LCycle() key inside its own callback returns 0 and keeps
-  //    cycle detection intact.
-  threwCycle = try {
-    _ = lazyDir.getArray(ctx, SKStore.IID(2));
-    false
-  } catch {
-  | SKStore.CyclicExn _ -> true
-  | exn -> throw exn
-  };
-  T.expectTrue(threwCycle);
-  T.expectEq(
-    ctx.getGlobal("cb-evicted-self").map(f -> SKStore.IntFile::type(f).value),
-    Some(0),
-  );
+    // 2. Evicting an LCycle() key inside its own callback returns 0 and keeps
+    //    cycle detection intact.
+    threwCycle = try {
+      _ = lazyDir.getArray(ctx, SKStore.IID(2));
+      false
+    } catch {
+    | SKStore.CyclicExn _ -> true
+    | exn -> throw exn
+    };
+    T.expectTrue(threwCycle);
+    T.expectEq(probe.last("cb-evicted-self"), Some("0"));
+  })
 }
 
 @test

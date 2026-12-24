@@ -288,8 +288,8 @@ class GraphScope private () {
   ): ScopeLiveSets {
     if (acc.scopes.contains(scopeName)) return acc;
     scopes = acc.scopes.set(scopeName);
-    context.getGlobal(graphScopeGlobalKey(scopeName)) match {
-    | Some(scope @ GraphScopeRecord _) ->
+    context.getGraphScope(scopeName) match {
+    | Some(scope) ->
       allClaimed = acc.allClaimed;
       dynGraphs = acc.dynGraphs;
       feeds = acc.feeds;
@@ -352,9 +352,8 @@ class GraphScope private () {
       return void
     };
     visitedScopes.insert(scopeName);
-    key = graphScopeGlobalKey(scopeName);
-    context.getGlobal(key) match {
-    | Some(scope @ GraphScopeRecord _) ->
+    context.getGraphScope(scopeName) match {
+    | Some(scope) ->
       i = scope.childScopes.size() - 1;
       while (i >= 0) {
         static::collectScopeForTeardown(
@@ -402,8 +401,8 @@ class GraphScope private () {
       for (lm in scope.ownedLazyMounts) {
         if (!keep.lazyMounts.contains(lm)) lazyMountsOut.push(lm)
       };
-      context.removeGlobal(key)
-    | _ -> void
+      context.removeGraphScope(scopeName)
+    | None() -> void
     }
   }
 
@@ -442,11 +441,7 @@ class GraphScope private () {
       `Cyclic nestedScope detected for ${scopeName}`,
     );
     nextActiveScopes = activeScopes.set(scopeName);
-    key = graphScopeGlobalKey(scopeName);
-    prevScopeOpt: ?GraphScopeRecord = context.getGlobal(key) match {
-    | Some(rec @ GraphScopeRecord _) -> Some(rec)
-    | _ -> None()
-    };
+    prevScopeOpt = context.getGraphScope(scopeName);
 
     savedCtx = context.mclone();
     savedNewDirs = context.newDirs;
@@ -613,7 +608,7 @@ class GraphScope private () {
 
       scopeChanged = prevScopeOpt != Some(record);
       if (scopeChanged) {
-        context.setGlobal(key, record)
+        context.setGraphScope(scopeName, record)
       };
 
       topologyMutated = !context.hasSameTopologyAs(
@@ -748,18 +743,16 @@ class GraphScope private () {
   }
 
   static fun hasScope(context: readonly Context, scopeName: DirName): Bool {
-    context.getGlobal(graphScopeGlobalKey(scopeName)) is Some(
-      GraphScopeRecord _,
-    )
+    context.getGraphScope(scopeName).isSome()
   }
 
   static fun ownedDirs(
     context: readonly Context,
     scopeName: DirName,
   ): Array<DirName> {
-    context.getGlobal(graphScopeGlobalKey(scopeName)) match {
-    | Some(scope @ GraphScopeRecord _) -> scope.ownedDirs
-    | _ -> Array[]
+    context.getGraphScope(scopeName) match {
+    | Some(scope) -> scope.ownedDirs
+    | None() -> Array[]
     }
   }
 
@@ -767,9 +760,9 @@ class GraphScope private () {
     context: readonly Context,
     scopeName: DirName,
   ): Array<DirName> {
-    context.getGlobal(graphScopeGlobalKey(scopeName)) match {
-    | Some(scope @ GraphScopeRecord _) -> scope.ownedFeeds
-    | _ -> Array[]
+    context.getGraphScope(scopeName) match {
+    | Some(scope) -> scope.ownedFeeds
+    | None() -> Array[]
     }
   }
 
@@ -777,9 +770,9 @@ class GraphScope private () {
     context: readonly Context,
     scopeName: DirName,
   ): Array<DirName> {
-    context.getGlobal(graphScopeGlobalKey(scopeName)) match {
-    | Some(scope @ GraphScopeRecord _) -> scope.childScopes
-    | _ -> Array[]
+    context.getGraphScope(scopeName) match {
+    | Some(scope) -> scope.childScopes
+    | None() -> Array[]
     }
   }
 }

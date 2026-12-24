@@ -1419,14 +1419,16 @@ fun testOneShotContextAndWriteAfterReadGuardrail(): void {
           SKStore.DirName::create("/rp_out/"),
         );
         T.expectEq(out.get(c, SKStore.IID(1)).value, 21);
-        c.setGlobal("TEST_DONE", SKStore.IntFile(21));
+        SKStoreTest.setSlot(c, "TEST_DONE", SKStore.IntFile(21));
         true
       },
     ],
     (_, _) ~> void,
     c ~> {
       T.expectEq(
-        c.getGlobal("TEST_DONE").map(f -> SKStore.IntFile::type(f).value),
+        SKStoreTest.getSlot(c, "TEST_DONE").map(f ->
+          SKStore.IntFile::type(f).value
+        ),
         Some(21),
       );
     },

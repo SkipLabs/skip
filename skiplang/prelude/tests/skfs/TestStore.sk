@@ -87,11 +87,11 @@ private class StorePrimitivesHandles{
 
 private fun bumpNamedCounter(slot: String, delta: Int): void {
   bump = (ctx: mutable SKStore.Context) -> {
-    prev = ctx.getGlobal("N") match {
+    prev = SKStoreTest.getSlot(ctx, "N") match {
     | Some(f @ SKStore.IntFile _) -> f.value
     | _ -> 0
     };
-    ctx.setGlobal("N", SKStore.IntFile(prev + delta))
+    SKStoreTest.setSlot(ctx, "N", SKStore.IntFile(prev + delta))
   };
   // TODO(#242): explicit crossing; pure ~> closures capture this tracked helper.
   Unsafe.unsafe_untracked_call(untracked () ->
@@ -101,7 +101,7 @@ private fun bumpNamedCounter(slot: String, delta: Int): void {
 
 private fun readNamedCounter(slot: String): Int {
   readCounter = (opt: ?SKStore.Context) ->
-    opt.flatMap(ctx -> ctx.getGlobal("N")) match {
+    opt.flatMap(ctx -> SKStoreTest.getSlot(ctx, "N")) match {
     | Some(f @ SKStore.IntFile _) -> f.value
     | _ -> 0
     };

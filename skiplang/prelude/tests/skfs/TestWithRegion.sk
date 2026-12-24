@@ -29,7 +29,7 @@ private class WithRegionTestFailure() extends Exception {
 @test
 fun testWithRegionRestoresContextOnException(): void {
   context = SKStore.Context::mcreate{};
-  context.setGlobal("BEFORE", SKStore.IntFile(1));
+  SKStoreTest.setSlot(context, "BEFORE", SKStore.IntFile(1));
   source = SKStore.DirName::create("/with-region-exn/source/");
   parent = SKStore.DirName::create("/with-region-exn/parent/");
   child = SKStore.DirName::create("/with-region-exn/child/");
@@ -42,8 +42,8 @@ fun testWithRegionRestoresContextOnException(): void {
   caught = false;
   try {
     SKStore.withRegion(context, (_, ctx) ~> {
-      ctx.setGlobal("BEFORE", SKStore.IntFile(2));
-      ctx.setGlobal("INSIDE", SKStore.IntFile(99));
+      SKStoreTest.setSlot(ctx, "BEFORE", SKStore.IntFile(2));
+      SKStoreTest.setSlot(ctx, "INSIDE", SKStore.IntFile(99));
       ctx.deferNewDeps(r0, Array[p0]);
       throw WithRegionTestFailure()
     })
@@ -53,10 +53,11 @@ fun testWithRegionRestoresContextOnException(): void {
   };
   T.expectTrue(caught);
   T.expectEq(
-    SKStore.IntFile::type(context.getGlobal("BEFORE").fromSome()).value,
+    SKStore.IntFile::type(SKStoreTest.getSlot(context, "BEFORE").fromSome())
+      .value,
     1,
   );
-  T.expectTrue(context.getGlobal("INSIDE").isNone());
+  T.expectTrue(SKStoreTest.getSlot(context, "INSIDE").isNone());
   T.expectTrue(context.maybeGetReads(parent, child).isEmpty())
 }
 
@@ -75,13 +76,14 @@ fun testWithRegionReclaimsAfterCaughtException(): void {
     | exn -> throw exn
     };
     peak = SKStore.obstackAllocatedBytes();
-    ctx.setGlobal("AFTER", SKStore.IntFile(caught));
+    SKStoreTest.setSlot(ctx, "AFTER", SKStore.IntFile(caught));
     (caught, peak)
   });
   afterBytes = SKStore.obstackAllocatedBytes();
   T.expectEq(res, 160);
   T.expectEq(
-    SKStore.IntFile::type(context.getGlobal("AFTER").fromSome()).value,
+    SKStore.IntFile::type(SKStoreTest.getSlot(context, "AFTER").fromSome())
+      .value,
     160,
   );
   if (SKStore.isLocalGCEnabled()) {
@@ -150,12 +152,16 @@ fun testDeprecatedRegionHelpers(): void {
 
   // Backwards-compatibility checks for deprecated runWithGc / runWithGcState.
   SKStore.runWithGc(SKStore.Context::create{}, context ~> {
-    step = context.getGlobal("DEPRECATED_RWGC_STEP") match {
+    step = SKStoreTest.getSlot(context, "DEPRECATED_RWGC_STEP") match {
     | Some(v) -> SKStore.IntFile::type(v).value
     | None() -> 0
     };
     if (step < 2) {
-      context.setGlobal("DEPRECATED_RWGC_STEP", SKStore.IntFile(step + 1));
+      SKStoreTest.setSlot(
+        context,
+        "DEPRECATED_RWGC_STEP",
+        SKStore.IntFile(step + 1),
+      );
       SKStore.CContinue()
     } else {
       SKStore.CStop()
@@ -165,39 +171,26 @@ fun testDeprecatedRegionHelpers(): void {
     if (state < 3) {
       (state + 1, SKStore.CContinue())
     } else {
-      context.setGlobal("DEPRECATED_RWGC_STATE", SKStore.IntFile(state));
+      SKStoreTest.setSlot(
+        context,
+        "DEPRECATED_RWGC_STATE",
+        SKStore.IntFile(state),
+      );
       (state, SKStore.CStop())
     }
   });
   finalState = SKStore.runRead(context ~> {
-    step = context.getGlobal("DEPRECATED_RWGC_STEP") match {
+    step = SKStoreTest.getSlot(context, "DEPRECATED_RWGC_STEP") match {
     | Some(v) -> SKStore.IntFile::type(v).value
     | None() -> -1
     };
-    st = context.getGlobal("DEPRECATED_RWGC_STATE") match {
+    st = SKStoreTest.getSlot(context, "DEPRECATED_RWGC_STATE") match {
     | Some(v) -> SKStore.IntFile::type(v).value
     | None() -> -1
     };
     (step, st)
   });
   T.expectEq(finalState, (2, 3));
-
-  // Verify non-empty initCtx.globals are applied on iteration 0 even when
-  // gContext already exists, without clobbering existing globals.
-  initWithGlobals = SKStore.Context::mcreate{};
-  initWithGlobals.setGlobal("DEPRECATED_RWGC_INIT_G", SKStore.IntFile(99));
-  SKStore.runWithGc(initWithGlobals.clone(), _context ~> SKStore.CStop());
-  initG = SKStore.runRead(context ~>
-    (
-      context.getGlobal("DEPRECATED_RWGC_INIT_G").map(v ->
-        SKStore.IntFile::type(v).value
-      ),
-      context.getGlobal("DEPRECATED_RWGC_STEP").map(v ->
-        SKStore.IntFile::type(v).value
-      ),
-    )
-  );
-  T.expectEq(initG, (Some(99), Some(2)));
 
   // Returning a caught Failure(exn) normally through withObstack must clear
   // runtime exception scratch state before tearing down the obstack.
@@ -227,7 +220,8 @@ fun testDeprecatedRegionHelpers(): void {
     None(),
     exn ~>
       SKStore.runLocked(SKStore.Context::create{}, ctx ~>
-        ctx.setGlobal(
+        SKStoreTest.setSlot(
+          ctx,
           "DEPRECATED_RWGC_ERR",
           SKStore.StringFile(exn.getMessage()),
         )
@@ -247,7 +241,8 @@ fun testDeprecatedRegionHelpers(): void {
     None(),
     exn ~>
       SKStore.runLocked(SKStore.Context::create{}, ctx ~>
-        ctx.setGlobal(
+        SKStoreTest.setSlot(
+          ctx,
           "DEPRECATED_RWGC_STATE_ERR",
           SKStore.StringFile(exn.getMessage()),
         )
@@ -255,11 +250,11 @@ fun testDeprecatedRegionHelpers(): void {
     ,
   );
   errs = SKStore.runRead(ctx ~> {
-    e1 = ctx.getGlobal("DEPRECATED_RWGC_ERR") match {
+    e1 = SKStoreTest.getSlot(ctx, "DEPRECATED_RWGC_ERR") match {
     | Some(v) -> SKStore.StringFile::type(v).value
     | None() -> ""
     };
-    e2 = ctx.getGlobal("DEPRECATED_RWGC_STATE_ERR") match {
+    e2 = SKStoreTest.getSlot(ctx, "DEPRECATED_RWGC_STATE_ERR") match {
     | Some(v) -> SKStore.StringFile::type(v).value
     | None() -> ""
     };

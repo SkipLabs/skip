@@ -175,21 +175,36 @@ mutable class MetadataCache(
   }
 }
 
+private const kMetadataCacheDirName: SKStore.DirName = SKStore.DirName::create(
+  "/sklib/metadata_cache/",
+);
+private const kSourceEncodingCacheDirName: SKStore.DirName = SKStore.DirName::create(
+  "/sklib/source_encoding_cache/",
+);
+
 // Only archives consulted by this invocation survive. The cache has no branch
 // history, and an unsuccessful resolver does not commit a partially read set.
 fun withMetadataCache<T>(
   context: mutable SKStore.Context,
   read: mutable MetadataCache ~> T,
 ): T {
-  previous = context.getPersistent(metadataCacheKey) match {
-  | Some(file) -> MetadataCacheFile::type(file).entries
+  cacheDir = context.mkdir(
+    SKStore.UnitID::keyType,
+    MetadataCacheFile::type,
+    kMetadataCacheDirName,
+    Array[],
+    true,
+  );
+  previous = cacheDir.unsafeMaybeGet(context, SKStore.UnitID::singleton) match {
+  | Some(file) -> file.entries
   | None() -> Map[]
   };
   cache = mutable MetadataCache(previous);
   result = read(cache);
-  context.setPersistent(
-    metadataCacheKey,
-    MetadataCacheFile(cache.used.chill()),
+  cacheDir.writeArray(
+    context,
+    SKStore.UnitID::singleton,
+    Array[MetadataCacheFile(cache.used.chill())],
   );
   result
 }
@@ -262,15 +277,23 @@ fun withSourceEncodingCache<T>(
   context: mutable SKStore.Context,
   write: mutable SourceEncodingCache -> T,
 ): T {
-  previous = context.getPersistent(sourceEncodingCacheKey) match {
-  | Some(file) -> SourceEncodingCacheFile::type(file).entries
+  cacheDir = context.mkdir(
+    SKStore.UnitID::keyType,
+    SourceEncodingCacheFile::type,
+    kSourceEncodingCacheDirName,
+    Array[],
+    true,
+  );
+  previous = cacheDir.unsafeMaybeGet(context, SKStore.UnitID::singleton) match {
+  | Some(file) -> file.entries
   | None() -> Map[]
   };
   cache = mutable SourceEncodingCache(previous);
   result = write(cache);
-  context.setPersistent(
-    sourceEncodingCacheKey,
-    SourceEncodingCacheFile(cache.used.chill()),
+  cacheDir.writeArray(
+    context,
+    SKStore.UnitID::singleton,
+    Array[SourceEncodingCacheFile(cache.used.chill())],
   );
   result
 }

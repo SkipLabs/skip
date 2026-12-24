@@ -274,8 +274,7 @@ fun initService(service: Service): Result<Array<Waitable>, .Exception> {
         Array[ServiceDefinition(runId, service)],
       );
     };
-    updateContext(context);
-    getSubscriptions(context)
+    updateAndCollectSubscriptions(context, true)
   })
 }
 
@@ -367,8 +366,7 @@ fun reload(
         SKStore.UnitID::singleton,
         Array[ServiceDefinition(current.runId, service)],
       );
-      updateContext(context);
-      (getSubscriptions(context), toclose.toArray())
+      (updateAndCollectSubscriptions(context, true), toclose.toArray())
     | None() -> invariant_violation("No service loaded")
     }
   })
@@ -429,7 +427,7 @@ class LinkToResource(
   params: SKJSON.CJSON,
 ) extends SKStore.UPostponable {
   //
-  fun perform(context: mutable SKStore.Context): void {
+  fun subscribe(context: mutable SKStore.Context): Waitable {
     pushContext(context);
     waitable = this.service.subscribe(
       this.supplier,
@@ -439,7 +437,11 @@ class LinkToResource(
       this.params,
     );
     popContext();
-    addSubscription(context, waitable);
+    waitable
+  }
+
+  fun perform(context: mutable SKStore.Context): void {
+    _ = this.subscribe(context)
   }
 }
 
@@ -1115,8 +1117,7 @@ private fun writeInCollection(
   keys.each(key -> chdl.writeArray(context, key, Array[]));
   if (update) {
     // Do not check garbage collection to prevent closing resources
-    context.update();
-    getSubscriptions(context);
+    updateAndCollectSubscriptions(context, false)
   } else {
     Array[]
   }
@@ -1144,8 +1145,7 @@ fun updateAll(
     );
   };
   // Do not check garbage collection to prevent closing resources
-  context.update();
-  getSubscriptions(context);
+  updateAndCollectSubscriptions(context, false)
 }
 
 fun delete(
@@ -1180,9 +1180,7 @@ fun createReactiveResource(
   };
   definition = ResourceDef(resource, params);
   resourceHdl.writeArray(context, key, Array[definition]);
-  context.update();
-  checkGarbage(context);
-  getSubscriptions(context);
+  updateAndCollectSubscriptions(context, true)
 }
 
 fun getReactiveResource(
@@ -1422,6 +1420,24 @@ fun checkGarbage(context: mutable SKStore.Context): void {
         garbageHdl.size(context).toString()
     );
   };
+}
+
+fun updateAndCollectSubscriptions(
+  context: mutable SKStore.Context,
+  runGarbageCheck: Bool,
+): Array<Waitable> {
+  waitables = mutable Vector<Waitable>[];
+  context.update(
+    None(),
+    Some((ctx, p) ->
+      p match {
+      | link @ LinkToResource _ -> waitables.push(link.subscribe(ctx))
+      | other -> other.perform(ctx)
+      }
+    ),
+  );
+  if (runGarbageCheck) checkGarbage(context);
+  waitables.toArray()
 }
 
 fun updateContext(context: mutable SKStore.Context): void {

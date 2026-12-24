@@ -21,14 +21,25 @@ private fun graphGlobalKey(step: BuildPlan.BindStep): String {
   }`
 }
 
+private const kBindGraphsDirName: SKStore.DirName = SKStore.DirName::create(
+  "/declbuild/bind/graphs/",
+);
+
 private fun ensureGraph(
   ctx: mutable SKStore.Context,
   step: BuildPlan.BindStep,
 ): BindGraphFile {
-  key = graphGlobalKey(step);
-  ctx.getGlobal(key) match {
-  | Some(bg @ BindGraphFile _) -> bg
-  | _ ->
+  graphsDir = ctx.mkdir(
+    SKStore.SID::keyType,
+    BindGraphFile::type,
+    kBindGraphsDirName,
+    Array[],
+    true,
+  );
+  key = SKStore.SID(graphGlobalKey(step));
+  graphsDir.unsafeMaybeGet(ctx, key) match {
+  | Some(bg) -> bg
+  | None() ->
     modSeg = if (step.moduleName.isEmpty()) "_" else step.moduleName;
     prefix = `/declbuild/bind/${step.lang}/${modSeg}/${step.name}@${
       step.throwSymbol
@@ -45,7 +56,7 @@ private fun ensureGraph(
       }
     };
     bg = BindGraphFile(abiDirs, outDir);
-    ctx.setGlobal(key, bg);
+    graphsDir.writeArray(ctx, key, Array[bg]);
     bg
   }
 }

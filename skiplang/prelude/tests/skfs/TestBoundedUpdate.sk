@@ -7,7 +7,7 @@ fun testBoundedUpdateAcrossSynchronization(): void {
   outputName = SKStore.DirName::create("/bounded/output/");
   for (i in Range(0, 3)) {
     SKStore.runLocked(SKStore.Context::create{}, context ~> {
-      phase = context.getGlobal("BOUNDED_PHASE") match {
+      phase = SKStoreTest.getSlot(context, "BOUNDED_PHASE") match {
       | None() -> 0
       | Some(file) -> SKStore.IntFile::type(file).value
       };
@@ -54,7 +54,11 @@ fun testBoundedUpdateAcrossSynchronization(): void {
         invariant(context.updateUntil(dir ~> dir == middleName, _ ~> false));
         invariant(middle.getArray(context, SKStore.IID(0))[0].value == 1);
         invariant(context.getTick() == tick);
-        context.setGlobal("BOUNDED_TICK", SKStore.IntFile(tick.value));
+        SKStoreTest.setSlot(
+          context,
+          "BOUNDED_TICK",
+          SKStore.IntFile(tick.value),
+        );
       } else if (phase == 1) {
         invariant(
           context.updateUntilBoundary(
@@ -69,8 +73,9 @@ fun testBoundedUpdateAcrossSynchronization(): void {
         invariant(output.getArray(context, SKStore.IID(0))[0].value == 1);
         invariant(
           context.getTick().value ==
-            SKStore.IntFile::type(context.getGlobal("BOUNDED_TICK").fromSome())
-              .value,
+            SKStore.IntFile::type(
+              SKStoreTest.getSlot(context, "BOUNDED_TICK").fromSome(),
+            ).value,
         );
       } else {
         // New work arriving while paused must run before pending downstream work.
@@ -78,13 +83,14 @@ fun testBoundedUpdateAcrossSynchronization(): void {
         context.update();
         invariant(output.getArray(context, SKStore.IID(0))[0].value == 3);
       };
-      context.setGlobal("BOUNDED_PHASE", SKStore.IntFile(phase + 1))
+      SKStoreTest.setSlot(context, "BOUNDED_PHASE", SKStore.IntFile(phase + 1))
     })
   };
   SKStore.withContext(context ->
     invariant(
-      SKStore.IntFile::type(context.getGlobal("BOUNDED_PHASE").fromSome())
-        .value == 3,
+      SKStore.IntFile::type(
+        SKStoreTest.getSlot(context, "BOUNDED_PHASE").fromSome(),
+      ).value == 3,
     )
   )
 }

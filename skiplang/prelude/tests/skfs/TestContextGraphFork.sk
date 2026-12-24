@@ -1725,7 +1725,10 @@ fun testContextGraphForkMetaGlobalChangeRejectedAtomically(): void {
     postUpdate => Some(ctx ~> {
       // Mutate Context.globals when sentinel key 99 is written on `b`.
       if (cgfReadInt(ctx, bInDir, 99) == Some(1)) {
-        ctx.setGlobal("cgf_meta_flag", SKStore.IntFile(42))
+        ctx.setGraphScope(
+          SKStore.DirName::create("/cgf_meta_flag/"),
+          SKStore.GraphScopeRecord(Array[]),
+        )
       }
     }),
   };
@@ -1761,7 +1764,11 @@ fun testContextGraphForkMetaGlobalChangeRejectedAtomically(): void {
   T.expectEq(graph.read("a", ctx -> cgfReadInt(ctx, aInDir, 1)), Some(10));
   T.expectEq(graph.read("b", ctx -> cgfReadInt(ctx, bInDir, 99)), None());
   T.expectEq(graph.read("b", ctx -> cgfReadInt(ctx, bInDir, 2)), Some(5));
-  T.expectTrue(graph.read("b", ctx -> ctx.getGlobal("cgf_meta_flag").isNone()));
+  T.expectTrue(
+    graph.read("b", ctx ->
+      ctx.getGraphScope(SKStore.DirName::create("/cgf_meta_flag/")).isNone()
+    ),
+  );
   fk.discard()
 }
 
@@ -2451,7 +2458,7 @@ fun testContextGraphForkReviewPass1EdgeCases(): void {
         cgfReadInt(ctx, puDir, 2) == Some(20) &&
         cgfReadInt(ctx, puDir, 3) == Some(30)
       ) {
-        ctx.setGlobal("cgf_pu_merged", SKStore.IntFile(1))
+        SKStoreTest.setSlot(ctx, "cgf_pu_merged", SKStore.IntFile(1))
       }
     }),
   };
@@ -2474,7 +2481,9 @@ fun testContextGraphForkReviewPass1EdgeCases(): void {
   T.expectEq(puGraph.read("a", ctx -> cgfReadInt(ctx, puDir, 3)), Some(30));
   T.expectEq(
     puGraph.read("a", ctx ->
-      ctx.getGlobal("cgf_pu_merged").map(f -> SKStore.IntFile::type(f).value)
+      SKStoreTest.getSlot(ctx, "cgf_pu_merged").map(f ->
+        SKStore.IntFile::type(f).value
+      )
     ),
     Some(1),
   );
@@ -2642,7 +2651,7 @@ fun testContextGraphForkReviewPass1EdgeCases(): void {
         cgfReadInt(ctx, pu2AIn, 2) == Some(22) &&
         cgfReadInt(ctx, pu2AIn, 3) == Some(33)
       ) {
-        ctx.setGlobal("cgf_pu2_merged", SKStore.IntFile(1))
+        SKStoreTest.setSlot(ctx, "cgf_pu2_merged", SKStore.IntFile(1))
       }
     }),
   };
@@ -2667,7 +2676,9 @@ fun testContextGraphForkReviewPass1EdgeCases(): void {
   T.expectTrue(fkPu2.merge{}.isSuccess());
   T.expectEq(
     pu2Graph.read("a", ctx ->
-      ctx.getGlobal("cgf_pu2_merged").map(f -> SKStore.IntFile::type(f).value)
+      SKStoreTest.getSlot(ctx, "cgf_pu2_merged").map(f ->
+        SKStore.IntFile::type(f).value
+      )
     ),
     Some(1),
   );
@@ -3163,7 +3174,10 @@ fun testContextGraphForkWrapUpdateInvokedOnMerge(): void {
       f()
     }),
     postUpdate => Some(ctx ~> {
-      ctx.setGlobal("cgf_wu_post", SKStore.IntFile(1))
+      ctx.setGraphScope(
+        SKStore.DirName::create("/cgf_wu_post/"),
+        SKStore.GraphScopeRecord(Array[]),
+      )
     }),
     build => (g, _) ~> {
       inp = g.input(
@@ -3527,7 +3541,10 @@ fun testContextGraphForkOverlayStageWrapUpdate(): void {
     id => "ov",
     baseStage => "base",
     postUpdate => Some(ctx ~> {
-      ctx.setGlobal("cgf_ovw_post", SKStore.IntFile(1))
+      ctx.setGraphScope(
+        SKStore.DirName::create("/cgf_ovw_post/"),
+        SKStore.GraphScopeRecord(Array[]),
+      )
     }),
     wrapUpdate => Some((_ctx, f) ~> {
       prev = FileSystem.readTextFile(wrapLog);
