@@ -72,10 +72,21 @@ private fun runCodegenCase(caseName: String): void {
 }
 
 private fun locateStdSklib(): String {
+  Environ.varOpt("STD_SKLIB") match {
+  | Some(p) if (!p.isEmpty() && FileSystem.exists(p)) -> return p
+  | _ -> void
+  };
   s1 = Path.join(H.compilerDir(), "stage1/lib/libstd.sklib");
-  if (FileSystem.exists(s1)) s1 else {
-    Path.join(H.compilerDir(), "stage0/lib/libstd.sklib")
-  }
+  if (FileSystem.exists(s1)) return s1;
+  s0 = Path.join(H.compilerDir(), "stage0/lib/libstd.sklib");
+  if (FileSystem.exists(s0)) return s0;
+  skcPrefix = Path.dirname(Path.dirname(H.locateSkcBin()));
+  sib = Path.join(skcPrefix, "lib/libstd.sklib");
+  if (FileSystem.exists(sib)) return sib;
+  if (FileSystem.exists("/usr/lib/libstd.sklib")) {
+    return "/usr/lib/libstd.sklib"
+  };
+  s0
 }
 
 private fun runHotReloadScenario(scenario: String): void {
