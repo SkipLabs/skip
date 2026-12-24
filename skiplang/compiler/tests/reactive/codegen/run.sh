@@ -210,6 +210,16 @@ if [ ! -d "$skc_dir" ]; then
   exit 2
 fi
 skc_dir=$(cd "$skc_dir" && pwd) || exit 2
+if [ -x "$skc_dir/skc" ] && [ -d "$skc_dir/deps" ]; then
+  skc_bin="$skc_dir/skc"
+  skc_sysroot="$skc_dir/deps"
+elif [ -x "$skc_dir/bin/skc" ] && [ -d "$skc_dir/lib" ]; then
+  skc_bin="$skc_dir/bin/skc"
+  skc_sysroot="$skc_dir/lib"
+else
+  echo "SKC_DIR must contain skc+deps/ or bin/skc+lib/: $skc_dir" >&2
+  exit 2
+fi
 out=${2:-/tmp/skc-codegen}
 mkdir -p "$out" || exit 2
 out=$(cd "$out" && pwd) || exit 2
@@ -252,7 +262,7 @@ run_fixture() {
   local bad ll re scope want body count
   ensure_fixture "$name"
   if [ "$mode" != "o2" ]; then
-    if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+    if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
         -g --export-function-as main=skip_main -O0 \
         -o "$name.bin" "$name.sk" > "$name.log" 2>&1); then
       echo "FAIL $name: compilation (see $out/$name.log)"; return 1
@@ -292,7 +302,7 @@ run_fixture() {
   [ "$mode" != "o0" ] || return 0
   # Again at -O2, where the inliner runs (src/backend/Inline.sk): same
   # output, every module valid. Not the DWARF (see above).
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --export-function-as main=skip_main -O2 \
       -o "$name-O2.bin" "$name.sk" > "$name-O2.log" 2>&1); then
     echo "FAIL $name -O2: compilation (see $out/$name-O2.log)"; return 1
@@ -347,7 +357,7 @@ run_cli_debug_info() {
   # (independent of --release and -O).
   for dbg_mode in "default:-O0" "release:--release -O2" "O3:-O3"; do
     tag=${dbg_mode%%:*}; read -r -a flags <<< "${dbg_mode#*:}"
-    if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+    if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
         --export-function-as main=skip_main "${flags[@]}" \
         -o "min-$tag.bin" min.sk > "min-$tag.log" 2>&1); then
       echo "FAIL min -$tag: compilation (see $out/min-$tag.log)"; rc=1; continue
@@ -366,7 +376,7 @@ run_cli_debug_info() {
     fi
     echo "ok   min -$tag"
   done
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       -g --release -O2 --export-function-as main=skip_main \
       -o "min-release-g.bin" min.sk > "min-release-g.log" 2>&1); then
     echo "FAIL min -release -g: compilation (see $out/min-release-g.log)"; rc=1
@@ -383,7 +393,7 @@ run_cli_no_link() {
   ensure_fixture min
   # --no-link prints link arguments without running the linker.
   rm -f "$out/min-nolink.bin"
-  if ! (cd "$out" && unset SKC_MCPU && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && unset SKC_MCPU && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --no-link --export-function-as main=skip_main \
       -O0 -o "min-nolink.bin" min.sk > "min-nolink.out" 2>&1); then
     echo "FAIL min --no-link: compilation (see $out/min-nolink.out)"; return 1
@@ -397,19 +407,19 @@ run_cli_no_link() {
     x86_64|amd64|i386|i686) want_cpu_flag="-march=native" ;;
     *) want_cpu_flag="-mcpu=native" ;;
   esac
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --no-link --mcpu native --export-function-as main=skip_main \
       -O0 -o "min-mcpu.bin" min.sk > "min-mcpu.out" 2>&1); then
     echo "FAIL min --mcpu: compilation (see $out/min-mcpu.out)"; return 1
   elif ! grep -Fxq -- "$want_cpu_flag" "$out/min-mcpu.out"; then
     echo "FAIL min --mcpu: expected $want_cpu_flag in link args (see $out/min-mcpu.out)"; return 1
-  elif ! (cd "$out" && SKC_MCPU=native run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  elif ! (cd "$out" && SKC_MCPU=native run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --no-link --export-function-as main=skip_main \
       -O0 -o "min-skc-mcpu.bin" min.sk > "min-skc-mcpu.out" 2>&1); then
     echo "FAIL min SKC_MCPU: compilation (see $out/min-skc-mcpu.out)"; return 1
   elif ! grep -Fxq -- "$want_cpu_flag" "$out/min-skc-mcpu.out"; then
     echo "FAIL min SKC_MCPU: expected $want_cpu_flag in link args (see $out/min-skc-mcpu.out)"; return 1
-  elif ! (cd "$out" && SKC_MCPU=native run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  elif ! (cd "$out" && SKC_MCPU=native run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --no-link --mcpu "" --export-function-as main=skip_main \
       -O0 -o "min-mcpu-clear.bin" min.sk > "min-mcpu-clear.out" 2>&1); then
     echo "FAIL min --mcpu clear: compilation (see $out/min-mcpu-clear.out)"; return 1
@@ -433,11 +443,11 @@ fun main(): void {
   print_raw(Foo.answer().toString() + "\n")
 }
 EOF
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --emit=sklib --sklib-name=foo \
       -o "libfoo.sklib" libfoo.sk > "libfoo.log" 2>&1); then
     echo "FAIL --emit=sklib: compilation (see $out/libfoo.log)"; return 1
-  elif ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  elif ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       -L "$out" -l foo \
       --export-function-as main=skip_main -O0 -o "use_foo.bin" use_foo.sk \
       > "use_foo.log" 2>&1); then
@@ -457,7 +467,7 @@ fun test_add(a: Int, b: Int): Int {
   a + b
 }
 EOF
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --emit=cdylib --no-link -O0 \
       -o "libcdylib.so" cdylib.sk > "cdylib.out" 2>&1); then
     echo "FAIL --emit=cdylib: compilation (see $out/cdylib.out)"; return 1
@@ -474,7 +484,7 @@ EOF
 run_cli_frontend_error() {
   # Frontend errors must report clean diagnostics (never backend invariant crashes).
   write_bad_type_sk
-  if (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --export-function-as main=skip_main -O0 \
       -o "bad_type.bin" bad_type.sk > "bad_type.out" 2>&1); then
     echo "FAIL frontend-error: bad_type unexpectedly succeeded"; return 1
@@ -506,7 +516,7 @@ $out/batch_bad.bin main $out/bad_type.sk
 $out/batch_ok2.bin main $out/batch_ok2.sk
 EOF
   rm -f "$out/batch_ok1.bin" "$out/batch_ok2.bin" "$out/batch_bad.bin" "$out/batch_bad.bin.err"
-  if (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       -O0 --batch "$out/batch_mixed.manifest" \
       > "batch_mixed.log" 2>&1); then
     echo "FAIL --batch mixed: unexpectedly succeeded"; rc=1
@@ -522,7 +532,7 @@ EOF
 $out/batch_ok1b.bin main $out/batch_ok1.sk
 $out/batch_ok2b.bin main $out/batch_ok2.sk
 EOF
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       -O0 --batch "$out/batch_ok.manifest" \
       > "batch_ok.log" 2>&1); then
     echo "FAIL --batch ok: compilation (see $out/batch_ok.log)"; rc=1
@@ -539,7 +549,7 @@ run_cli_emit_llvm_ir() {
   ensure_fixture min
   # --emit=llvm-ir produces a single valid LLVM IR file without compiling .o files.
   rm -rf "$out/min.ll" "$out/min.ll.objs"
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --emit=llvm-ir --export-function-as main=skip_main \
       -O0 -o "min.ll" min.sk > "min-ll.log" 2>&1); then
     echo "FAIL --emit=llvm-ir: compilation (see $out/min-ll.log)"; return 1
@@ -569,7 +579,7 @@ run_cli_disasm_function() {
   ensure_fixture min
   # --disasm-function emits !skip.disasm named LLVM metadata without IR
   # comments (surviving llvm-link -S and llvm-as/llvm-dis round-trip).
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --disasm-function main --emit=llvm-ir \
       --export-function-as main=skip_main -O0 -o "min-disasm.ll" min.sk \
       > "min-disasm.log" 2>&1); then
@@ -605,7 +615,7 @@ fun main(): void {
   print_raw(fileHelper().toString() + "\n")
 }
 EOF
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       -g --disasm-annotated --disasm-file "$(pwd -P)/disasm_file.sk" --emit=llvm-ir \
       --export-function-as main=skip_main -O0 -o "multi-disasm.ll" \
       disasm_ann.sk disasm_file.sk > "multi-disasm.log" 2>&1); then
@@ -628,7 +638,7 @@ EOF
 run_cli_asan_rejected() {
   ensure_fixture min
   # Unsupported --asan flag is rejected cleanly instead of silently ignored.
-  if (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --asan --export-function-as main=skip_main -O0 -o "min-asan.bin" min.sk \
       > "min-asan.log" 2>&1); then
     echo "FAIL --asan: unexpectedly succeeded"; return 1
@@ -653,7 +663,7 @@ fun main(): void {
 }
 EOF
   rm -rf "$out/closure_edit.db" "$out/closure_edit.bin" "$out/closure_edit.bin.objs"
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --init "$out/closure_edit.db" --export-function-as main=skip_main \
       -O0 -o "closure_edit.bin" closure_edit.sk > "closure_edit1.log" 2>&1); then
     echo "FAIL incremental-closure-capture (init): see $out/closure_edit1.log"; return 1
@@ -670,7 +680,7 @@ fun main(): void {
 }
 EOF
   touch -t 200001010000.05 "$out/closure_edit.sk"
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --data "$out/closure_edit.db" --export-function-as main=skip_main \
       -O0 -o "closure_edit.bin" closure_edit.sk > "closure_edit2.log" 2>&1); then
     echo "FAIL incremental-closure-capture (edit): see $out/closure_edit2.log"; return 1
@@ -688,7 +698,7 @@ run_cli_debug_special_path() {
   special_dir="$out/dir-!L0-!S{x}"
   mkdir -p "$special_dir"
   cp "$here/min.sk.in" "$special_dir/min.sk"
-  if ! (cd "$special_dir" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$special_dir" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       -g --export-function-as main=skip_main \
       -O0 -o "min-special.bin" "$special_dir/min.sk" > "min-special.log" 2>&1); then
     echo "FAIL debug-special-path: compilation (see $special_dir/min-special.log)"; return 1
@@ -704,7 +714,7 @@ run_cli_debug_special_path() {
 run_cli_verify() {
   ensure_fixture generators
   # --verify runs ReactiveVerify (dominance, parallel block arrays, GC slot bounds).
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --verify --export-function-as main=skip_main \
       -O2 -o "generators-verify.bin" generators.sk > "generators-verify.log" 2>&1); then
     echo "FAIL --verify: compilation (see $out/generators-verify.log)"; return 1
@@ -729,7 +739,7 @@ fun main(): void {
   print_raw(identityFn("disasm_ok") + "\n")
 }
 EOF
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --disasm-all --export-function-as main=skip_main \
       -O0 -o "disasm_generic.bin" disasm_generic.sk > "disasm_generic.log" 2>&1); then
     echo "FAIL --disasm-all generic: compilation (see $out/disasm_generic.log)"; return 1
@@ -759,7 +769,7 @@ run_cli_stop_after_specialization() {
   ensure_fixture min
   # --stop-after-specialization stops before codegen/linking.
   rm -rf "$out/stopped.bin" "$out/stopped.bin.objs"
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --stop-after-specialization --export-function-as main=skip_main \
       -O0 -o "stopped.bin" min.sk > "stopped.log" 2>&1); then
     echo "FAIL --stop-after-specialization: compilation (see $out/stopped.log)"; return 1
@@ -876,7 +886,7 @@ fun main(): void {
 }
 EOF
   rm -rf "$out/gc_region_scope.bin" "$out/gc_region_scope.bin.objs"
-  if ! (cd "$out" && run_timeout 300 "$skc_dir/skc" --sysroot "$skc_dir/deps" \
+  if ! (cd "$out" && run_timeout 300 "$skc_bin" --sysroot "$skc_sysroot" \
       --export-function-as main=skip_main \
       -O0 -o "gc_region_scope.bin" gc_region_scope.sk > "gc_region_scope.log" 2>&1); then
     echo "FAIL default @gc region scope: compilation (see $out/gc_region_scope.log)"; return 1

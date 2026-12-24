@@ -1,0 +1,1098 @@
+module alias T = SKTest;
+module alias H = SkcIntHelpers;
+
+module SkcToolsIntegrationTests;
+
+private fun runPyUnittest(modName: String, qualTest: String): void {
+  toolsDir = Path.join(H.compilerDir(), "tools");
+  pyPath = Path.join(toolsDir, `${modName}.py`);
+  // Read the script so dynamic file-dep tracking invalidates this test on edit.
+  _ = FileSystem.readTextFile(pyPath);
+  (ok, out, err) = H.runCmd(
+    Array["python3", "-m", "unittest", `${modName}.${qualTest}`],
+    Some(toolsDir),
+  );
+  T.expectTrue(
+    ok,
+    `${modName}.${qualTest} failed:\nstdout:\n${out}\nstderr:\n${err}`,
+  )
+}
+
+@test
+fun test_py_test_archive_index_test_identity_ignores_source_mtimes(): void {
+  runPyUnittest(
+    "test_archive_index",
+    "ArchiveIndexTests.test_identity_ignores_source_mtimes",
+  )
+}
+
+@test
+fun test_py_test_archive_index_test_transitive_legacy_and_forward_compatibility(): void {
+  runPyUnittest(
+    "test_archive_index",
+    "ArchiveIndexTests.test_transitive_legacy_and_forward_compatibility",
+  )
+}
+
+@test
+fun test_py_test_archive_index_test_unselected_metadata_is_lazy_and_selected_identity_is_checked(): void {
+  runPyUnittest(
+    "test_archive_index",
+    "ArchiveIndexTests.test_unselected_metadata_is_lazy_and_selected_identity_is_checked",
+  )
+}
+
+@test
+fun test_py_test_archive_index_test_replaced_dependency_and_multiple_versions(): void {
+  runPyUnittest(
+    "test_archive_index",
+    "ArchiveIndexTests.test_replaced_dependency_and_multiple_versions",
+  )
+}
+
+@test
+fun test_py_test_archive_metadata_cache_test_source_encoding_reuse_is_byte_identical_to_uncached_metadata(): void {
+  runPyUnittest(
+    "test_archive_metadata_cache",
+    "ArchiveMetadataCacheTests.test_source_encoding_reuse_is_byte_identical_to_uncached_metadata",
+  )
+}
+
+@test
+fun test_py_test_archive_metadata_cache_test_unchanged_member_reuses_decoding_and_replacement_is_observed(): void {
+  runPyUnittest(
+    "test_archive_metadata_cache",
+    "ArchiveMetadataCacheTests.test_unchanged_member_reuses_decoding_and_replacement_is_observed",
+  )
+}
+
+@test
+fun test_py_test_archive_metadata_cache_test_changed_metadata_and_index_cannot_hide_behind_cached_value(): void {
+  runPyUnittest(
+    "test_archive_metadata_cache",
+    "ArchiveMetadataCacheTests.test_changed_metadata_and_index_cannot_hide_behind_cached_value",
+  )
+}
+
+@test
+fun test_py_test_archive_metadata_cache_test_unselected_archives_are_pruned_after_an_invocation(): void {
+  runPyUnittest(
+    "test_archive_metadata_cache",
+    "ArchiveMetadataCacheTests.test_unselected_archives_are_pruned_after_an_invocation",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_split_promotion_preserves_each_module(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_split_promotion_preserves_each_module",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_monolithic_promotion_removes_old_table_images(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_monolithic_promotion_removes_old_table_images",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_ambiguous_or_missing_primary_module_is_rejected(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_ambiguous_or_missing_primary_module_is_rejected",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_stage_skargo_builds_are_isolated_under_j(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_stage_skargo_builds_are_isolated_under_j",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_promote_reads_skargo_from_target_skargo(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_promote_reads_skargo_from_target_skargo",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_promote_reads_skfmt_from_target_skfmt(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_promote_reads_skfmt_from_target_skfmt",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_promote_objs_with_vtables_preserves_split_bootstrap(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_promote_objs_with_vtables_preserves_split_bootstrap",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_stage_recipes_gate_codegen_units_on_compiler_help(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_stage_recipes_gate_codegen_units_on_compiler_help",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_stage0_links_optional_table_and_preserves_legacy_build(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_stage0_links_optional_table_and_preserves_legacy_build",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_fixpoint_stages_decouple_skc_from_skfmt_and_respect_stage_deps(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_fixpoint_stages_decouple_skc_from_skfmt_and_respect_stage_deps",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_skargo_no_link_and_no_thinlto_probes(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_skargo_no_link_and_no_thinlto_probes",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_selective_promote_bins(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_selective_promote_bins",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_clean_stages_preserves_prelude_archives(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_clean_stages_preserves_prelude_archives",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_same_ir_with_promoted_supports_cgu_objs(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_same_ir_with_promoted_supports_cgu_objs",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_same_ir_with_promoted_supports_reactive_cgu_shards(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_same_ir_with_promoted_supports_reactive_cgu_shards",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_monolithic_promotion_removes_stale_cgu_shards(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapModuleTests.test_monolithic_promotion_removes_stale_cgu_shards",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_unchanged_at_exact_pinned_commit(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapCheckChangedTests.test_unchanged_at_exact_pinned_commit",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_unchanged_for_non_bootstrap_paths(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapCheckChangedTests.test_unchanged_for_non_bootstrap_paths",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_changed_for_compiler_skargo_prelude_and_deps(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapCheckChangedTests.test_changed_for_compiler_skargo_prelude_and_deps",
+  )
+}
+
+@test
+fun test_py_test_bootstrap_modules_test_unparseable_or_unknown_commit_defaults_to_changed(): void {
+  runPyUnittest(
+    "test_bootstrap_modules",
+    "BootstrapCheckChangedTests.test_unparseable_or_unknown_commit_defaults_to_changed",
+  )
+}
+
+@test
+fun test_py_test_branch_replay_test_added_removed_and_empty_sources_preserve_fixed_runtime(): void {
+  runPyUnittest(
+    "test_branch_replay",
+    "BranchReplayTests.test_added_removed_and_empty_sources_preserve_fixed_runtime",
+  )
+}
+
+@test
+fun test_py_test_branch_replay_test_multiple_revision_manifests_are_independent(): void {
+  runPyUnittest(
+    "test_branch_replay",
+    "BranchReplayTests.test_multiple_revision_manifests_are_independent",
+  )
+}
+
+@test
+fun test_py_test_branch_replay_test_failed_build_restores_files_metadata_and_branch(): void {
+  runPyUnittest(
+    "test_branch_replay",
+    "BranchReplayTests.test_failed_build_restores_files_metadata_and_branch",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_single_state_db_shared_frontend_dev_release_and_sibling_binaries(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_single_state_db_shared_frontend_dev_release_and_sibling_binaries",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_single_state_db_declbuild_overlap_and_incremental_isolation(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_single_state_db_declbuild_overlap_and_incremental_isolation",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_single_state_db_error_rollback_and_check_mode(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_single_state_db_error_rollback_and_check_mode",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_opt_level_toggle_inline_byid_and_cli_flags(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_opt_level_toggle_inline_byid_and_cli_flags",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_stale_sklib_package_pruned_on_shared_state_db(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_stale_sklib_package_pruned_on_shared_state_db",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_state_db_parent_dir_empty_flag_and_output_drift_relink(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_state_db_parent_dir_empty_flag_and_output_drift_relink",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_multi_target_host_and_wasm32_clone_policy_and_rebase(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_multi_target_host_and_wasm32_clone_policy_and_rebase",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_state_db_supports_llvm_and_deferred_inline_skip_helpers(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_state_db_supports_llvm_and_deferred_inline_skip_helpers",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_state_db_pre_lto_and_emit_bitcode(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_state_db_pre_lto_and_emit_bitcode",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_state_db_manifest_emits_c_warnings_once(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_state_db_manifest_emits_c_warnings_once",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_state_db_sklib_error_renders_source_snippet(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_state_db_sklib_error_renders_source_snippet",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_state_db_concurrent_processes_serialized_by_flock(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_state_db_concurrent_processes_serialized_by_flock",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_state_db_single_startup_no_duplicate_aslr_reexec(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_state_db_single_startup_no_duplicate_aslr_reexec",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_multi_target_host_and_wasm32_overlay_zero_rebase(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_multi_target_host_and_wasm32_overlay_zero_rebase",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_declbuild_sync_file_invalidates_same_mtime_same_size_edit(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_declbuild_sync_file_invalidates_same_mtime_same_size_edit",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_init_data_relinks_on_same_mtime_static_archive_edit(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_init_data_relinks_on_same_mtime_static_archive_edit",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_state_db_plan_deduplicates_shared_module_preambles(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_state_db_plan_deduplicates_shared_module_preambles",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_state_db_plan_deduplicates_relative_and_env_preambles(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_state_db_plan_deduplicates_relative_and_env_preambles",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_state_db_relinks_when_archive_in_link_args_changes(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_state_db_relinks_when_archive_in_link_args_changes",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_state_db_plan_link_args_disable_localexec_tls(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_state_db_plan_link_args_disable_localexec_tls",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_state_db_cross_boundary_archive_ordering_and_grouping(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_state_db_cross_boundary_archive_ordering_and_grouping",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_in_process_filin_and_shared_declbuild_sibling_overlay(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_in_process_filin_and_shared_declbuild_sibling_overlay",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_output_drifted_same_size_relinks_and_repeat_no_link_emits_stdout(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_output_drifted_same_size_relinks_and_repeat_no_link_emits_stdout",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_probe_guards_and_static_lib_before_link_args_order(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_probe_guards_and_static_lib_before_link_args_order",
+  )
+}
+
+@test
+fun test_py_test_context_graph_pipeline_test_existing_link_stage_rewires_decl_mounts_and_hashes_c_flags(): void {
+  runPyUnittest(
+    "test_context_graph_pipeline",
+    "ContextGraphPipelineTests.test_existing_link_stage_rewires_decl_mounts_and_hashes_c_flags",
+  )
+}
+
+@test
+fun test_py_test_ffi_value_class_returns_test_ir_invariants_reactive_gc_and_dwarf(): void {
+  runPyUnittest(
+    "test_ffi_value_class_returns",
+    "FfiValueClassReturnTests.test_ir_invariants_reactive_gc_and_dwarf",
+  )
+}
+
+@test
+fun test_py_test_ffi_value_class_returns_test_runtime_gc_o0_stress(): void {
+  runPyUnittest(
+    "test_ffi_value_class_returns",
+    "FfiValueClassReturnTests.test_runtime_gc_o0_stress",
+  )
+}
+
+@test
+fun test_py_test_ffi_value_class_returns_test_runtime_gc_o2_stress_and_region_stats(): void {
+  runPyUnittest(
+    "test_ffi_value_class_returns",
+    "FfiValueClassReturnTests.test_runtime_gc_o2_stress_and_region_stats",
+  )
+}
+
+@test
+fun test_py_test_ffi_value_class_returns_test_rejects_named_value_class_at_ffi_boundaries(): void {
+  runPyUnittest(
+    "test_ffi_value_class_returns",
+    "FfiValueClassReturnTests.test_rejects_named_value_class_at_ffi_boundaries",
+  )
+}
+
+@test
+fun test_py_test_final_base_devirt_test_oneshot_devirtualizes_final_base_and_iterator_methods(): void {
+  runPyUnittest(
+    "test_final_base_devirt",
+    "FinalBaseDevirtTests.test_oneshot_devirtualizes_final_base_and_iterator_methods",
+  )
+}
+
+@test
+fun test_py_test_final_base_devirt_test_reactive_devirtualizes_final_base_and_iterator_methods(): void {
+  runPyUnittest(
+    "test_final_base_devirt",
+    "FinalBaseDevirtTests.test_reactive_devirtualizes_final_base_and_iterator_methods",
+  )
+}
+
+@test
+fun test_py_test_final_base_devirt_test_runtime_behavior_across_backends(): void {
+  runPyUnittest(
+    "test_final_base_devirt",
+    "FinalBaseDevirtTests.test_runtime_behavior_across_backends",
+  )
+}
+
+@test
+fun test_py_test_final_base_devirt_test_reactive_incremental_override_transition(): void {
+  runPyUnittest(
+    "test_final_base_devirt",
+    "FinalBaseDevirtTests.test_reactive_incremental_override_transition",
+  )
+}
+
+@test
+fun test_py_test_final_base_devirt_test_multilevel_and_trait_from_vtables(): void {
+  runPyUnittest(
+    "test_final_base_devirt",
+    "FinalBaseDevirtTests.test_multilevel_and_trait_from_vtables",
+  )
+}
+
+@test
+fun test_py_test_final_base_devirt_test_reactive_incremental_inhabitation_transitions(): void {
+  runPyUnittest(
+    "test_final_base_devirt",
+    "FinalBaseDevirtTests.test_reactive_incremental_inhabitation_transitions",
+  )
+}
+
+@test
+fun test_py_test_final_base_devirt_test_reactive_incremental_multilevel_and_trait_from(): void {
+  runPyUnittest(
+    "test_final_base_devirt",
+    "FinalBaseDevirtTests.test_reactive_incremental_multilevel_and_trait_from",
+  )
+}
+
+@test
+fun test_py_test_hot_reload_test_hot_reload_core(): void {
+  runPyUnittest("test_hot_reload", "HotReloadE2ETests.test_hot_reload_core")
+}
+
+@test
+fun test_py_test_hot_reload_test_hot_reload_advanced_o0_chain(): void {
+  runPyUnittest(
+    "test_hot_reload",
+    "HotReloadE2ETests.test_hot_reload_advanced_o0_chain",
+  )
+}
+
+@test
+fun test_py_test_hot_reload_test_hot_reload_advanced_o0_concurrent(): void {
+  runPyUnittest(
+    "test_hot_reload",
+    "HotReloadE2ETests.test_hot_reload_advanced_o0_concurrent",
+  )
+}
+
+@test
+fun test_py_test_hot_reload_test_hot_reload_advanced_o0_scc(): void {
+  runPyUnittest(
+    "test_hot_reload",
+    "HotReloadE2ETests.test_hot_reload_advanced_o0_scc",
+  )
+}
+
+@test
+fun test_py_test_hot_reload_test_hot_reload_advanced_o2(): void {
+  runPyUnittest(
+    "test_hot_reload",
+    "HotReloadE2ETests.test_hot_reload_advanced_o2",
+  )
+}
+
+@test
+fun test_py_test_llvm_artifact_diff_test_exact_definitions_and_non_function_changes(): void {
+  runPyUnittest(
+    "test_llvm_artifact_diff",
+    "LLVMArtifactDiffTests.test_exact_definitions_and_non_function_changes",
+  )
+}
+
+@test
+fun test_py_test_llvm_artifact_diff_test_quoted_symbols_and_malformed_definitions(): void {
+  runPyUnittest(
+    "test_llvm_artifact_diff",
+    "LLVMArtifactDiffTests.test_quoted_symbols_and_malformed_definitions",
+  )
+}
+
+@test
+fun test_py_test_llvm_artifact_diff_test_compile_inputs_cannot_escape_target(): void {
+  runPyUnittest(
+    "test_llvm_artifact_diff",
+    "LLVMArtifactDiffTests.test_compile_inputs_cannot_escape_target",
+  )
+}
+
+@test
+fun test_py_test_llvm_artifact_diff_test_debug_attachment_classification_preserves_instruction_changes(): void {
+  runPyUnittest(
+    "test_llvm_artifact_diff",
+    "LLVMArtifactDiffTests.test_debug_attachment_classification_preserves_instruction_changes",
+  )
+}
+
+@test
+fun test_py_test_parallel_clang_accounting_test_serial_commands_preserve_existing_totals(): void {
+  runPyUnittest(
+    "test_parallel_clang_accounting",
+    "ParallelClangAccountingTests.test_serial_commands_preserve_existing_totals",
+  )
+}
+
+@test
+fun test_py_test_parallel_clang_accounting_test_crossing_native_commands_are_unioned(): void {
+  runPyUnittest(
+    "test_parallel_clang_accounting",
+    "ParallelClangAccountingTests.test_crossing_native_commands_are_unioned",
+  )
+}
+
+@test
+fun test_py_test_parallel_clang_accounting_test_fully_nested_commands_are_also_parallel(): void {
+  runPyUnittest(
+    "test_parallel_clang_accounting",
+    "ParallelClangAccountingTests.test_fully_nested_commands_are_also_parallel",
+  )
+}
+
+@test
+fun test_py_test_parallel_clang_accounting_test_adjacent_commands_preserve_serial_phase_boundary(): void {
+  runPyUnittest(
+    "test_parallel_clang_accounting",
+    "ParallelClangAccountingTests.test_adjacent_commands_preserve_serial_phase_boundary",
+  )
+}
+
+@test
+fun test_py_test_parallel_clang_accounting_test_explicit_opt_in_is_required_for_crossing(): void {
+  runPyUnittest(
+    "test_parallel_clang_accounting",
+    "ParallelClangAccountingTests.test_explicit_opt_in_is_required_for_crossing",
+  )
+}
+
+@test
+fun test_py_test_parallel_clang_accounting_test_compiler_phase_crossing_is_still_rejected(): void {
+  runPyUnittest(
+    "test_parallel_clang_accounting",
+    "ParallelClangAccountingTests.test_compiler_phase_crossing_is_still_rejected",
+  )
+}
+
+@test
+fun test_py_test_parallel_clang_accounting_test_native_union_cannot_mask_a_crossing_compiler_phase(): void {
+  runPyUnittest(
+    "test_parallel_clang_accounting",
+    "ParallelClangAccountingTests.test_native_union_cannot_mask_a_crossing_compiler_phase",
+  )
+}
+
+@test
+fun test_py_test_parallel_clang_accounting_test_link_driver_and_nested_linker_remain_exclusive(): void {
+  runPyUnittest(
+    "test_parallel_clang_accounting",
+    "ParallelClangAccountingTests.test_link_driver_and_nested_linker_remain_exclusive",
+  )
+}
+
+@test
+fun test_py_test_parallel_clang_accounting_test_empty_zero_and_invalid_intervals(): void {
+  runPyUnittest(
+    "test_parallel_clang_accounting",
+    "ParallelClangAccountingTests.test_empty_zero_and_invalid_intervals",
+  )
+}
+
+@test
+fun test_py_test_parallel_clang_accounting_test_complete_report_keeps_raw_and_named_totals_exclusive(): void {
+  runPyUnittest(
+    "test_parallel_clang_accounting",
+    "ParallelClangAccountingTests.test_complete_report_keeps_raw_and_named_totals_exclusive",
+  )
+}
+
+@test
+fun test_py_test_persistent_census_test_shared_objects_rounding_and_no_database_writes(): void {
+  runPyUnittest(
+    "test_persistent_census",
+    "PersistentCensusTests.test_shared_objects_rounding_and_no_database_writes",
+  )
+}
+
+@test
+fun test_py_test_persistent_census_test_active_database_is_rejected(): void {
+  runPyUnittest(
+    "test_persistent_census",
+    "PersistentCensusTests.test_active_database_is_rejected",
+  )
+}
+
+@test
+fun test_py_test_persistent_census_test_exact_reference_pairs_and_read_only_cycle(): void {
+  runPyUnittest(
+    "test_persistent_census",
+    "PersistentCensusTests.test_exact_reference_pairs_and_read_only_cycle",
+  )
+}
+
+@test
+fun test_py_test_persistent_census_test_pair_census_rejects_array_layout(): void {
+  runPyUnittest(
+    "test_persistent_census",
+    "PersistentCensusTests.test_pair_census_rejects_array_layout",
+  )
+}
+
+@test
+fun test_py_test_persistent_census_test_other_executables_database_is_rejected(): void {
+  runPyUnittest(
+    "test_persistent_census",
+    "PersistentCensusTests.test_other_executables_database_is_rejected",
+  )
+}
+
+@test
+fun test_py_test_promote_cgus_test_plan_buckets_lpt_deterministic(): void {
+  runPyUnittest(
+    "test_promote_cgus",
+    "PromoteCgusTests.test_plan_buckets_lpt_deterministic",
+  )
+}
+
+@test
+fun test_py_test_promote_cgus_test_plan_buckets_clamps_when_fewer_files_than_cgus(): void {
+  runPyUnittest(
+    "test_promote_cgus",
+    "PromoteCgusTests.test_plan_buckets_clamps_when_fewer_files_than_cgus",
+  )
+}
+
+@test
+fun test_py_test_promote_cgus_test_plan_buckets_zero_byte_files_never_leave_empty_buckets(): void {
+  runPyUnittest(
+    "test_promote_cgus",
+    "PromoteCgusTests.test_plan_buckets_zero_byte_files_never_leave_empty_buckets",
+  )
+}
+
+@test
+fun test_py_test_promote_cgus_test_plan_buckets_rejects_empty_or_non_positive(): void {
+  runPyUnittest(
+    "test_promote_cgus",
+    "PromoteCgusTests.test_plan_buckets_rejects_empty_or_non_positive",
+  )
+}
+
+@test
+fun test_py_test_promote_cgus_test_discover_handles_glob_metacharacters_and_empty_dir(): void {
+  runPyUnittest(
+    "test_promote_cgus",
+    "PromoteCgusTests.test_discover_handles_glob_metacharacters_and_empty_dir",
+  )
+}
+
+@test
+fun test_py_test_promote_cgus_test_atomic_promotion_no_gzip_gzip_and_failure_preserves_existing(): void {
+  runPyUnittest(
+    "test_promote_cgus",
+    "PromoteCgusTests.test_atomic_promotion_no_gzip_gzip_and_failure_preserves_existing",
+  )
+}
+
+@test
+fun test_py_test_promote_cgus_test_worker_failure_aborts_blocked_sibling_subprocess(): void {
+  runPyUnittest(
+    "test_promote_cgus",
+    "PromoteCgusTests.test_worker_failure_aborts_blocked_sibling_subprocess",
+  )
+}
+
+@test
+fun test_py_test_promote_cgus_test_failing_opt_terminates_blocking_llvm_link_immediately(): void {
+  runPyUnittest(
+    "test_promote_cgus",
+    "PromoteCgusTests.test_failing_opt_terminates_blocking_llvm_link_immediately",
+  )
+}
+
+@test
+fun test_py_test_promote_cgus_test_sigterm_and_sigint_from_sig_ign_abort_cleanly(): void {
+  runPyUnittest(
+    "test_promote_cgus",
+    "PromoteCgusTests.test_sigterm_and_sigint_from_sig_ign_abort_cleanly",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_devirtualization_and_vtable_transitions(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_devirtualization_and_vtable_transitions",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_multiparent_layout_and_generic_variance(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_multiparent_layout_and_generic_variance",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_closure_body_and_capture_renumbering(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_closure_body_and_capture_renumbering",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_o2_inlining_propagation_and_untouched_unit_reuse(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_o2_inlining_propagation_and_untouched_unit_reuse",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_error_recovery_and_option_transitions(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_error_recovery_and_option_transitions",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_const_generator_and_typearg_hierarchy_edits(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_const_generator_and_typearg_hierarchy_edits",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_cyclic_class_typeswitch_void_array_and_source_positions(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_cyclic_class_typeswitch_void_array_and_source_positions",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_stale_object_recompiled_after_failed_build_and_revert(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_stale_object_recompiled_after_failed_build_and_revert",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_multi_function_edit_only_recompiles_touched_unit(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_multi_function_edit_only_recompiles_touched_unit",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_generic_typeswitch_targets_incremental_update(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_generic_typeswitch_targets_incremental_update",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_foreach_concrete_child_and_open_incremental_update(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_foreach_concrete_child_and_open_incremental_update",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_cross_module_edit_granularity_and_final_method_transitions(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_cross_module_edit_granularity_and_final_method_transitions",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_open_base_removal_and_generic_is_as_match_invalidation(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_open_base_removal_and_generic_is_as_match_invalidation",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_effects_cse_and_inline_scc_invalidation(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_effects_cse_and_inline_scc_invalidation",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_multi_stage_error_recovery_and_sliced_db_integrity(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_multi_stage_error_recovery_and_sliced_db_integrity",
+  )
+}
+
+@test
+fun test_py_test_reactive_incremental_test_statedb_compaction_on_incremental_data_runs(): void {
+  runPyUnittest(
+    "test_reactive_incremental",
+    "ReactiveIncrementalTests.test_statedb_compaction_on_incremental_data_runs",
+  )
+}
+
+@test
+fun test_py_test_reactive_mode_parity_test_parity_across_structural_edit_trajectory(): void {
+  runPyUnittest(
+    "test_reactive_mode_parity",
+    "ReactiveModeParityTests.test_parity_across_structural_edit_trajectory",
+  )
+}
+
+@test
+fun test_py_test_reactive_sklib_incremental_test_sklib_incremental_body_signature_layout_and_error_recovery(): void {
+  runPyUnittest(
+    "test_reactive_sklib_incremental",
+    "ReactiveSklibIncrementalTests.test_sklib_incremental_body_signature_layout_and_error_recovery",
+  )
+}
+
+@test
+fun test_py_test_reactive_sklib_incremental_test_native_archive_sklib_edits_do_not_reemit_all_functions(): void {
+  runPyUnittest(
+    "test_reactive_sklib_incremental",
+    "ReactiveSklibIncrementalTests.test_native_archive_sklib_edits_do_not_reemit_all_functions",
+  )
+}
+
+@test
+fun test_py_test_release_pipeline_test_oneshot_codegen_modes(): void {
+  runPyUnittest(
+    "test_release_pipeline",
+    "ReleasePipelineTests.test_oneshot_codegen_modes",
+  )
+}
+
+@test
+fun test_py_test_release_pipeline_test_errors_then_repair_and_missing_output(): void {
+  runPyUnittest(
+    "test_release_pipeline",
+    "ReleasePipelineTests.test_errors_then_repair_and_missing_output",
+  )
+}
+
+@test
+fun test_py_test_release_pipeline_test_no_link_emits_usable_plan(): void {
+  runPyUnittest(
+    "test_release_pipeline",
+    "ReleasePipelineTests.test_no_link_emits_usable_plan",
+  )
+}
+
+@test
+fun test_py_test_release_pipeline_test_compile_workers_bounds_lld_threads_and_thinlto(): void {
+  runPyUnittest(
+    "test_release_pipeline",
+    "ReleasePipelineTests.test_compile_workers_bounds_lld_threads_and_thinlto",
+  )
+}
+
+@test
+fun test_py_test_release_pipeline_test_no_thinlto_skips_lto_flags_and_links(): void {
+  runPyUnittest(
+    "test_release_pipeline",
+    "ReleasePipelineTests.test_no_thinlto_skips_lto_flags_and_links",
+  )
+}
+
+@test
+fun test_py_test_release_pipeline_test_archive_handoff_preserves_package_environment(): void {
+  runPyUnittest(
+    "test_release_pipeline",
+    "ReleasePipelineTests.test_archive_handoff_preserves_package_environment",
+  )
+}
+
+@test
+fun test_py_test_release_pipeline_test_check_retains_incremental_mode(): void {
+  runPyUnittest(
+    "test_release_pipeline",
+    "ReleasePipelineTests.test_check_retains_incremental_mode",
+  )
+}
+
+@test
+fun test_py_test_release_pipeline_test_region_pipeline_exception_and_nested_regions(): void {
+  runPyUnittest(
+    "test_release_pipeline",
+    "ReleasePipelineTests.test_region_pipeline_exception_and_nested_regions",
+  )
+}
+
+@test
+fun test_py_test_release_pipeline_test_nontrivial_package_oneshot_matches_persistent(): void {
+  runPyUnittest(
+    "test_release_pipeline",
+    "ReleasePipelineTests.test_nontrivial_package_oneshot_matches_persistent",
+  )
+}
+
+@test
+fun test_py_test_release_pipeline_test_emit_llvm_ir_units_matches_full_build_and_skips_objects(): void {
+  runPyUnittest(
+    "test_release_pipeline",
+    "ReleasePipelineTests.test_emit_llvm_ir_units_matches_full_build_and_skips_objects",
+  )
+}
+
+@test
+fun test_py_test_subprocess_capture_pipes_test_capture_flags_preserve_public_pipe_contract(): void {
+  runPyUnittest(
+    "test_subprocess_capture_pipes",
+    "CapturePipeTests.test_capture_flags_preserve_public_pipe_contract",
+  )
+}
+
+@test
+fun test_py_test_subprocess_capture_pipes_test_explicit_descriptor_inheritance_and_capture_still_work(): void {
+  runPyUnittest(
+    "test_subprocess_capture_pipes",
+    "CapturePipeTests.test_explicit_descriptor_inheritance_and_capture_still_work",
+  )
+}
+
+@test
+fun test_py_test_subprocess_capture_pipes_test_concurrent_children_inherit_only_their_stdio(): void {
+  runPyUnittest(
+    "test_subprocess_capture_pipes",
+    "CapturePipeTests.test_concurrent_children_inherit_only_their_stdio",
+  )
+}
+
+@test
+fun test_py_test_subprocess_capture_pipes_test_failed_spawn_releases_portable_lock(): void {
+  runPyUnittest(
+    "test_subprocess_capture_pipes",
+    "CapturePipeTests.test_failed_spawn_releases_portable_lock",
+  )
+}
+
+@test
+fun test_py_test_subprocess_capture_pipes_test_both_pipe_entries_use_the_existing_js_bridge(): void {
+  runPyUnittest(
+    "test_subprocess_capture_pipes",
+    "WasmCapturePipeTests.test_both_pipe_entries_use_the_existing_js_bridge",
+  )
+}
+
+@test
+fun test_py_test_subprocess_capture_pipes_test_parallel_store_workers_capture_success_and_failure_independently(): void {
+  runPyUnittest(
+    "test_subprocess_capture_pipes",
+    "SkipCapturePipeTests.test_parallel_store_workers_capture_success_and_failure_independently",
+  )
+}
+
+module end;

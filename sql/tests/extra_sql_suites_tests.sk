@@ -1,0 +1,64 @@
+module alias T = SKTest;
+module alias H = SKDBTestHelpers;
+
+module SKDBExtraSuitesTests;
+
+@test
+untracked fun test_group_by_connect_concurrent(): void {
+  H.withTempDir("skdb_groupby_connect", dir -> {
+    db = Path.join(dir, "test.db");
+    fooFile = Path.join(dir, "foo1");
+    (bin, extraEnv) = H.locateSkdbCli();
+
+    (okInit, _, errInit) = H.runSkdbCli(Array["--init", db], "");
+    T.expectTrue(okInit, errInit);
+    (okCreate, _, errCreate) = H.runSkdbCli(
+      Array["--data", db],
+      "create table t2 (a INTEGER, b INTEGER); create reactive view v1 as select a%4, sum(b) from t2 group by 1;\n",
+    );
+    T.expectTrue(okCreate, errCreate);
+    (okSub, _, errSub) = H.runSkdbCli(
+      Array["subscribe", "v1", "--connect", "--data", db, "--updates", fooFile],
+      "",
+    );
+    T.expectTrue(okSub, errSub);
+
+    envPrefix = mutable Vector<String>[];
+    for (k => v in extraEnv) {
+      envPrefix.push(`${k}="${v}"`)
+    };
+    cmd = `${envPrefix.join(
+      " ",
+    )} sh -c 'for _ in 1 2 3 4 5 6 7 8 9 10; do (i=1; while [ $i -le 100 ]; do echo "insert into t2 values($i, $i);"; i=$((i+1)); done) | "${bin}" --data "${db}" & done; wait'`;
+    p = System.subprocess(Array["/bin/sh", "-c", cmd]).fromSuccess();
+    T.expectTrue(p.success());
+
+    (ok, out, _) = H.runSkdbCli(
+      Array["--data", db],
+      "select * from v1 order by 1;\n",
+    );
+    T.expectTrue(ok);
+    T.expectEq(out.trim(), "0|13000\n1|12250\n2|12500\n3|12750");
+    T.expectTrue(FileSystem.exists(fooFile));
+    T.expectTrue(!FileSystem.readTextFile(fooFile).trim().isEmpty())
+  })
+}
+
+@test
+untracked fun test_json_args_to_sqlite_params(): void {
+  paramsDir = H.sqlPath("test/params");
+  cmd = `cd "${paramsDir}" && ./json_args_to_sqlite_params.sh test_args.json`;
+  p = System.subprocess(Array["/bin/sh", "-c", cmd]).fromSuccess();
+  T.expectTrue(p.success());
+  expected = FileSystem.readTextFile(
+    Path.join(paramsDir, "expected_params.sql"),
+  );
+  // jq 1.7 formats large/small floats in scientific notation with uppercase E.
+  norm = (s: String) ->
+    s
+      .replace("6.02214076E+23", "602214076000000000000000")
+      .replace("1.602176634E-19", "1.602176634e-19");
+  T.expectEq(norm(p.stdout), norm(expected))
+}
+
+module end;

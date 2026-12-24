@@ -1,0 +1,254 @@
+module alias T = SKTest;
+module alias H = SKDBTestHelpers;
+
+module SKDBDateTests;
+
+private fun isLeapYear(y: Int): Bool {
+  (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+private fun daysInMonth(y: Int, m: Int): Int {
+  m match {
+  | 1
+  | 3
+  | 5
+  | 7
+  | 8
+  | 10
+  | 12 ->
+    31
+  | 4
+  | 6
+  | 9
+  | 11 ->
+    30
+  | 2 -> if (isLeapYear(y)) 29 else 28
+  | _ -> invariant_violation(`invalid month ${m}`)
+  }
+}
+
+private fun pad2(n: Int): String {
+  if (n < 10) `0${n}` else n.toString()
+}
+
+private fun formatYmd(y: Int, m: Int, d: Int): String {
+  `${y}-${pad2(m)}-${pad2(d)}`
+}
+
+private fun nextDay(y: Int, m: Int, d: Int): (Int, Int, Int) {
+  if (d < daysInMonth(y, m)) (y, m, d + 1) else if (m < 12) (y, m + 1, 1) else {
+    (y + 1, 1, 1)
+  }
+}
+
+private fun prevDay(y: Int, m: Int, d: Int): (Int, Int, Int) {
+  if (d > 1) (y, m, d - 1) else if (m > 1) {
+    (y, m - 1, daysInMonth(y, m - 1))
+  } else {
+    (y - 1, 12, 31)
+  }
+}
+
+private fun runCmd(
+  args: Array<String>,
+  stdin: String = "",
+): (Bool, String, String) {
+  H.runExternalCmd(args, stdin, Map["LC_TIME" => "C"], Some(H.kSqlDir))
+}
+
+@test
+fun test_date_strftime_formats_match_gnu_date(): void {
+  utcFormats = Array[
+    "A: %A",
+    "a: %a",
+    "B: %B",
+    "b: %b",
+    "C: %C",
+    "D: %D",
+    "d: %d",
+    "e: %e",
+    "F: %F",
+    "H: %H",
+    "h: %h",
+    "I: %I",
+    "j: %j",
+    "k: %k",
+    "L: %L",
+    "l: %l",
+    "M: %M",
+    "m: %m",
+    "n: line1%nn: line2",
+    "P: %P",
+    "p: %p",
+    "Q: %Q",
+    "R: %R",
+    "S: %S",
+    "T: %T",
+    "t: a%tb",
+    "U: %U",
+    "u: %u",
+    "V: %V",
+    "W: %W",
+    "w: %w",
+    "Y: %Y",
+    "y: %y",
+  ];
+  localFormats = Array["z: %z", "Z: %Z"];
+  timestamps = Array[
+    "2023-09-18 13:26:54",
+    "2021-01-27 08:52:03",
+    "1985-01-01 00:00:00",
+    "1963-12-31 00:00:00",
+  ];
+
+  for (ts in timestamps) {
+    stmts = mutable Vector<String>[];
+    for (fmt in utcFormats) {
+      stmts.push(`select strftime('${fmt}', '${ts}');`)
+    };
+    for (fmt in localFormats) {
+      stmts.push(`select strftime('${fmt}', '${ts}', 'islocal');`)
+    };
+    (skdbOut, skdbErr, ok) = H.evalSqlInProcess(stmts.join("\n"));
+    T.expectTrue(ok, skdbErr);
+
+    expectedLines = mutable Vector<String>[];
+    for (fmt in utcFormats) {
+      (dok, dout, derr) = runCmd(Array["date", "-u", "-d", ts, `+${fmt}`]);
+      T.expectTrue(dok, derr);
+      expectedLines.push(dout)
+    };
+    for (fmt in localFormats) {
+      (dok, dout, derr) = runCmd(Array["date", "-d", ts, `+${fmt}`]);
+      T.expectTrue(dok, derr);
+      expectedLines.push(dout)
+    };
+    T.expectEq(skdbOut, expectedLines.join(""), `formats mismatch for ${ts}`)
+  }
+}
+
+@test
+fun test_date_days_and_plus_minus_one_day(): void {
+  // Covers leap years (1900 non-leap, 2000 leap, 2004 leap, 2100 non-leap) and
+  // month/year boundaries across 1995..2005 + century edge years.
+  years = Array[1900, 1995, 1996, 1999, 2000, 2001, 2004, 2005, 2100];
+  stmtsDays = mutable Vector<String>[];
+  expDays = mutable Vector<String>[];
+  stmtsPlus = mutable Vector<String>[];
+  expPlus = mutable Vector<String>[];
+  stmtsMinus = mutable Vector<String>[];
+  expMinus = mutable Vector<String>[];
+
+  for (y in years) {
+    for (m in Range(1, 13)) {
+      dim = daysInMonth(y, m);
+      for (d in Range(1, dim + 1)) {
+        ymd = formatYmd(y, m, d);
+        stmtsDays.push(`select strftime('%Y-%m-%d %H:%M:%S', '${ymd}');`);
+        expDays.push(`${ymd} 00:00:00`);
+
+        (ny, nm, nd) = nextDay(y, m, d);
+        stmtsPlus.push(
+          `select strftime('%Y-%m-%d %H:%M:%S', '${ymd}', '+1 day');`,
+        );
+        expPlus.push(`${formatYmd(ny, nm, nd)} 00:00:00`);
+
+        (py, pm, pd) = prevDay(y, m, d);
+        stmtsMinus.push(
+          `select strftime('%Y-%m-%d %H:%M:%S', '${ymd}', '-1 day');`,
+        );
+        expMinus.push(`${formatYmd(py, pm, pd)} 00:00:00`)
+      }
+    }
+  };
+
+  (outD, errD, okD) = H.evalSqlInProcess(stmtsDays.join("\n"));
+  T.expectTrue(okD, errD);
+  T.expectEq(outD, expDays.join("\n") + "\n");
+
+  (outP, errP, okP) = H.evalSqlInProcess(stmtsPlus.join("\n"));
+  T.expectTrue(okP, errP);
+  T.expectEq(outP, expPlus.join("\n") + "\n");
+
+  (outM, errM, okM) = H.evalSqlInProcess(stmtsMinus.join("\n"));
+  T.expectTrue(okM, errM);
+  T.expectEq(outM, expMinus.join("\n") + "\n")
+}
+
+@test
+fun test_date_epoch_utc_and_locale(): void {
+  dates = mutable Vector<String>[];
+  for (y in Range(1995, 2006)) {
+    for (m in Range(1, 13)) {
+      dates.push(formatYmd(y, m, 1));
+      dates.push(formatYmd(y, m, daysInMonth(y, m)))
+    }
+  };
+  dateInput = dates.join("\n") + "\n";
+
+  utcSql = dates
+    .map(d -> `select strftime('%Y-%m-%d %H:%M:%S => %s', '${d}');`)
+    .join("\n");
+  (outU, errU, okU) = H.evalSqlInProcess(utcSql);
+  T.expectTrue(okU, errU);
+  (dokU, expU, derrU) = runCmd(
+    Array["date", "-u", "-f", "-", "+%Y-%m-%d %H:%M:%S => %s"],
+    dateInput,
+  );
+  T.expectTrue(dokU, derrU);
+  T.expectEq(outU, expU);
+
+  locSql = dates
+    .map(d -> `select strftime('%Y-%m-%d %H:%M:%S => %s', '${d}', 'islocal');`)
+    .join("\n");
+  (outL, errL, okL) = H.evalSqlInProcess(locSql);
+  T.expectTrue(okL, errL);
+  (dokL, expL, derrL) = runCmd(
+    Array["date", "-f", "-", "+%Y-%m-%d %H:%M:%S => %s"],
+    dateInput,
+  );
+  T.expectTrue(dokL, derrL);
+  T.expectEq(outL, expL)
+}
+
+@test
+fun test_date_modifiers_minutes_hours_months_weekday(): void {
+  // Minute and hour arithmetic across day/month/leap-year boundaries.
+  stmts = Array[
+    "select strftime('%Y-%m-%d %H:%M:%S', '2020-02-28 23:30:00', '+90 minute');",
+    "select strftime('%Y-%m-%d %H:%M:%S', '2020-03-01 00:30:00', '-90 minute');",
+    "select strftime('%Y-%m-%d %H:%M:%S', '2021-02-28 23:00:00', '+2 hour');",
+    "select strftime('%Y-%m-%d %H:%M:%S', '2021-03-01 01:00:00', '-2 hour');",
+    "select strftime('%Y-%m-%d %H:%M:%S', '2020-01-31 00:00:00', '+1 month');",
+    "select strftime('%Y-%m-%d %H:%M:%S', '2020-03-31 00:00:00', '-1 month');",
+    "select strftime('%Y-%m-%d %H:%M:%S', '2020-03-01 00:00:00', '-366 day');",
+    "select strftime('%Y-%m-%d %H:%M:%S', '2021-03-01 00:00:00', '-365 day');",
+    "select strftime('%Y-%m-%d %H:%M:%S', '2023-09-18 12:00:00', 'weekday 0');",
+    "select strftime('%Y-%m-%d %H:%M:%S', '2023-09-18 12:00:00', 'weekday 1');",
+    "select strftime('%Y-%m-%d %H:%M:%S', '2023-09-18 12:00:00', 'weekday 6');",
+    "select strftime('%Y-%m-%d: %W', '2023-01-01');",
+    "select strftime('%Y-%m-%d: %W', '2023-01-02');",
+    "select strftime('%Y-%m-%d: %W', '2020-12-31');",
+  ];
+  expected = Array[
+    "2020-02-29 01:00:00",
+    "2020-02-29 23:00:00",
+    "2021-03-01 01:00:00",
+    "2021-02-28 23:00:00",
+    "2020-03-02 00:00:00",
+    "2020-03-02 00:00:00",
+    "2019-03-01 00:00:00",
+    "2020-03-01 00:00:00",
+    "2023-09-24 12:00:00",
+    "2023-09-18 12:00:00",
+    "2023-09-23 12:00:00",
+    "2023-01-01: 00",
+    "2023-01-02: 01",
+    "2020-12-31: 52",
+  ];
+  (out, err, ok) = H.evalSqlInProcess(stmts.join("\n"));
+  T.expectTrue(ok, err);
+  T.expectEq(out, expected.join("\n") + "\n")
+}
+
+module end;

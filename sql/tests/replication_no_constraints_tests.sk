@@ -1,0 +1,279 @@
+module alias T = SKTest;
+module alias H = SKDBTestHelpers;
+
+module SKDBNoConstraintsReplicationTests;
+
+private fun runReplicationCase(script: String, caseName: String): void {
+  (bin, env) = H.locateSkdbCli();
+  cmdEnv = mutable Map<String, String>[];
+  for (k => v in env) cmdEnv.set(k, v);
+  cmdEnv.set("SKDB_BIN", bin);
+  (ok, out, err) = H.runExternalCmd(
+    Array["bash", H.sqlPath(script), caseName],
+    "",
+    cmdEnv.chill(),
+    Some(H.kSqlDir),
+  );
+  T.expectTrue(
+    ok,
+    `${script} ${caseName} failed:\nstdout:\n${out}\nstderr:\n${err}`,
+  )
+}
+
+@test
+fun test_noconstr_test_basic_replication_unique_rows(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_basic_replication_unique_rows",
+  )
+}
+
+@test
+fun test_noconstr_test_basic_replication_unique_rows_replayed(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_basic_replication_unique_rows_replayed",
+  )
+}
+
+@test
+fun test_noconstr_test_basic_replication_null_string(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_basic_replication_null_string",
+  )
+}
+
+@test
+fun test_noconstr_test_basic_replication_empty_string(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_basic_replication_empty_string",
+  )
+}
+
+@test
+fun test_noconstr_test_basic_replication_dup_rows(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_basic_replication_dup_rows",
+  )
+}
+
+@test
+fun test_noconstr_test_basic_replication_dup_rows_in_txn(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_basic_replication_dup_rows_in_txn",
+  )
+}
+
+@test
+fun test_noconstr_test_basic_replication_dup_rows_replayed(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_basic_replication_dup_rows_replayed",
+  )
+}
+
+@test
+fun test_noconstr_test_basic_replication_dup_rows_diff_full_replay_using_diff(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_basic_replication_dup_rows_diff_full_replay_using_diff",
+  )
+}
+
+@test
+fun test_noconstr_test_basic_replication_dup_rows_server_state_different(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_basic_replication_dup_rows_server_state_different",
+  )
+}
+
+@test
+fun test_noconstr_test_basic_replication_with_deletes(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_basic_replication_with_deletes",
+  )
+}
+
+@test
+fun test_noconstr_test_basic_replication_with_deletes_server_state_different(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_basic_replication_with_deletes_server_state_different",
+  )
+}
+
+@test
+fun test_noconstr_test_replication_with_a_row_that_has_a_higher_than_two_repeat_count(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_replication_with_a_row_that_has_a_higher_than_two_repeat_count",
+  )
+}
+
+@test
+fun test_noconstr_test_replication_with_a_row_that_has_a_higher_than_two_repeat_count_dups(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_replication_with_a_row_that_has_a_higher_than_two_repeat_count_dups",
+  )
+}
+
+@test
+fun test_noconstr_test_tailing_dups_uses_repeat(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_tailing_dups_uses_repeat",
+  )
+}
+
+@test
+fun test_noconstr_test_replication_privacy_rejection_and_feedback(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_replication_privacy_rejection_and_feedback",
+  )
+}
+
+@test
+fun test_noconstr_test_replication_privacy_rejection_continues_stream(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_replication_privacy_rejection_continues_stream",
+  )
+}
+
+@test
+fun test_noconstr_test_rebuild_behaviour_with_rebuilds_disabled(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_rebuild_behaviour_with_rebuilds_disabled",
+  )
+}
+
+@test
+fun test_noconstr_test_rebuild_watermark_behaviour_with_rebuilds_enabled(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_rebuild_watermark_behaviour_with_rebuilds_enabled",
+  )
+}
+
+@test
+fun test_noconstr_test_seen_insert_deleted(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_seen_insert_deleted",
+  )
+}
+
+@test
+fun test_noconstr_test_unseen_insert_not_deleted(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_unseen_insert_not_deleted",
+  )
+}
+
+@test
+fun test_noconstr_test_unseen_insert_added_to(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_unseen_insert_added_to",
+  )
+}
+
+@test
+fun test_noconstr_test_seen_insert_clobbered(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_seen_insert_clobbered",
+  )
+}
+
+@test
+fun test_noconstr_test_unseen_insert_not_updated(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_unseen_insert_not_updated",
+  )
+}
+
+@test
+fun test_noconstr_test_unseen_update_is_not_updated(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_unseen_update_is_not_updated",
+  )
+}
+
+@test
+fun test_noconstr_test_unseen_update_is_not_updated_reversed(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_unseen_update_is_not_updated_reversed",
+  )
+}
+
+@test
+fun test_noconstr_test_unseen_delete_gets_clobbered(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_unseen_delete_gets_clobbered",
+  )
+}
+
+@test
+fun test_noconstr_test_unseen_delete_does_not_affect_delete(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_unseen_delete_does_not_affect_delete",
+  )
+}
+
+@test
+fun test_noconstr_test_reconnect_replayed(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_reconnect_replayed",
+  )
+}
+
+@test
+fun test_noconstr_test_replayed_with_more_local_data(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_replayed_with_more_local_data",
+  )
+}
+
+@test
+fun test_noconstr_test_reconnect_replayed_with_more_local_data(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_reconnect_replayed_with_more_local_data",
+  )
+}
+
+@test
+fun test_noconstr_test_old_diff_replayed(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_old_diff_replayed",
+  )
+}
+
+@test
+fun test_noconstr_test_reconnect_old_diff_replayed(): void {
+  runReplicationCase(
+    "test_replication_no_constraints.sh",
+    "test_reconnect_old_diff_replayed",
+  )
+}
+
+module end;

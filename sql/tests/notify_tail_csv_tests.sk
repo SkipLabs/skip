@@ -1,0 +1,181 @@
+module alias T = SKTest;
+module alias H = SKDBTestHelpers;
+
+module SKDBNotifyTailCsvTests;
+
+@test
+fun test_notify_increments(): void {
+  H.withTempDir("notify", dir -> {
+    db = Path.join(dir, "test.db");
+    notifyFile = Path.join(dir, "nn");
+
+    (ok0, _, err0) = H.runSkdbCli(Array["--init", db]);
+    T.expectTrue(ok0, err0);
+
+    (ok1, _, err1) = H.runSkdbCli(
+      Array["--data", db],
+      "create table t1 (a INTEGER);\ncreate reactive view v1 as select * from t1;\n",
+    );
+    T.expectTrue(ok1, err1);
+
+    (ok2, _, err2) = H.runSkdbCli(
+      Array[
+        "subscribe",
+        "v1",
+        "--connect",
+        "--notify",
+        notifyFile,
+        "--data",
+        db,
+      ],
+    );
+    T.expectTrue(ok2, err2);
+
+    n1 = FileSystem.readTextFile(notifyFile).trim().toInt();
+
+    (ok3, _, err3) = H.runSkdbCli(
+      Array["--data", db],
+      "insert into t1 values(22);\n",
+    );
+    T.expectTrue(ok3, err3);
+    n2 = FileSystem.readTextFile(notifyFile).trim().toInt();
+
+    (ok4, _, err4) = H.runSkdbCli(
+      Array["--data", db],
+      "insert into t1 values(23);\n",
+    );
+    T.expectTrue(ok4, err4);
+    n3 = FileSystem.readTextFile(notifyFile).trim().toInt();
+
+    T.expectTrue(n1 < n2, `expected ${n1} < ${n2}`);
+    T.expectTrue(n2 < n3, `expected ${n2} < ${n3}`)
+  })
+}
+
+@test
+fun test_write_csv(): void {
+  H.withTempDir("write-csv", dir -> {
+    db = Path.join(dir, "write-csv.db");
+    (ok0, _, err0) = H.runSkdbCli(Array["--init", db]);
+    T.expectTrue(ok0, `init: ${err0}`);
+
+    (ok1, _, err1) = H.runSkdbCli(
+      Array["--always-allow-joins", "--data", db],
+      "CREATE TABLE no_pk_inserts (id INTEGER, client INTEGER, value INTEGER, skdb_access TEXT NOT NULL);\n",
+    );
+    T.expectTrue(ok1, `create: ${err1}`);
+
+    (bin, env) = H.locateSkdbCli();
+    csvPath = H.sqlPath("test/write-csv.csv");
+    p = Posix.Popen::create{
+      args => Array[
+        "bash",
+        "-c",
+        `exec "${bin}" write-csv --always-allow-joins --data "${db}" < "${csvPath}"`,
+      ],
+      env,
+      cwd => Some(H.kSqlDir),
+      stdout => true,
+      stderr => true,
+    }.fromSuccess();
+    out2 = p.stdout.fromSome().read_to_string().fromSuccess();
+    err2 = p.stderr.fromSome().read_to_string().fromSuccess();
+    T.expectTrue(p.wait().success(), `write-csv: out=${out2} err=${err2}`)
+  })
+}
+
+@test
+fun test_tail_filter_param(): void {
+  H.withTempDir("tail-filter-param", dir -> {
+    db = Path.join(dir, "db");
+    dbCopy = Path.join(dir, "db_copy");
+    tailFile = Path.join(dir, "tailfile");
+
+    (ok0, _, err0) = H.runSkdbCli(Array["--init", db]);
+    T.expectTrue(ok0, `init db: ${err0}`);
+    (ok1, _, err1) = H.runSkdbCli(Array["--init", dbCopy]);
+    T.expectTrue(ok1, `init dbCopy: ${err1}`);
+
+    (ok2, _, err2) = H.runSkdbCli(
+      Array["--data", db],
+      "create table t1 (a INTEGER);\n",
+    );
+    T.expectTrue(ok2, `create db: ${err2}`);
+    (ok3, _, err3) = H.runSkdbCli(
+      Array["--data", dbCopy],
+      "create table t1 (a INTEGER);\n",
+    );
+    T.expectTrue(ok3, `create dbCopy: ${err3}`);
+
+    (okSub, subOut, errSub) = H.runSkdbCli(
+      Array["--data", db, "subscribe", "t1", "--connect"],
+    );
+    T.expectTrue(okSub, `subscribe: ${errSub}`);
+    sessionId = subOut.trim();
+
+    (bin, env) = H.locateSkdbCli();
+    spec = "{\"t1\": {\"filterExpr\": \"a > @bound\", \"filterParams\": { \"bound\": 500 }, \"expectedSchema\": \"(a INTEGER)\"}}\n";
+    specFile = Path.join(dir, "spec.json");
+    FileSystem.writeTextFile(specFile, spec);
+    tailProc = Posix.Popen::create{
+      args => Array[
+        "bash",
+        "-c",
+        `exec "${bin}" --data "${db}" tail "${sessionId}" --follow --read-spec < "${specFile}" > "${tailFile}"`,
+      ],
+      env,
+      cwd => Some(H.kSqlDir),
+      stderr => true,
+    }.fromSuccess();
+
+    try {
+      inserts = mutable Vector<String>[];
+      for (i in Range(1, 1001)) {
+        inserts.push(`insert into t1 values(${i});`)
+      };
+      (okIns, outIns, errIns) = H.runSkdbCli(
+        Array["--data", db],
+        inserts.join("\n") + "\n",
+      );
+      T.expectTrue(okIns, `inserts: out=${outIns} err=${errIns}`);
+
+      // Wait up to 5s for the tailer to flush row 1000.
+      waited = 0;
+      while (waited < 50) {
+        if (FileSystem.exists(tailFile)) {
+          content = FileSystem.readTextFile(tailFile);
+          if (content.contains("1000")) break void
+        };
+        _ = system("sleep 0.1");
+        !waited = waited + 1
+      }
+    } finally {
+      _ = tailProc.kill(Posix.SIGTERM());
+      _ = tailProc.wait()
+    };
+
+    tailData = FileSystem.readTextFile(tailFile);
+    (okW, outW, errW) = H.runSkdbCli(
+      Array["--data", dbCopy, "write-csv"],
+      tailData,
+    );
+    T.expectTrue(
+      okW,
+      `write-csv: out=${outW} err=${errW} tailLen=${tailData.length()}`,
+    );
+
+    (okQ1, out1, errQ1) = H.runSkdbCli(
+      Array["--data", db],
+      "select * from t1 where a > 500;\n",
+    );
+    T.expectTrue(okQ1, `q1: ${errQ1}`);
+    (okQ2, out2, errQ2) = H.runSkdbCli(
+      Array["--data", dbCopy],
+      "select * from t1;\n",
+    );
+    T.expectTrue(okQ2, `q2: ${errQ2}`);
+    T.expectEq(out1, out2)
+  })
+}
+
+module end;

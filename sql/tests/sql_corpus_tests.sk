@@ -1,0 +1,2261 @@
+module alias T = SKTest;
+module alias H = SKDBTestHelpers;
+
+module SKDBCorpusTests;
+
+private fun hasSqlite3(): Bool {
+  system("command -v sqlite3 >/dev/null 2>&1") == 0
+}
+
+private fun sortLines(s: String): String {
+  lines = s.split("\n");
+  trimmed = if (!lines.isEmpty() && lines[lines.size() - 1].isEmpty()) {
+    lines.slice(0, lines.size() - 1)
+  } else {
+    lines
+  };
+  sorted = Vector::mcreateFromItems(trimmed);
+  sorted.sort();
+  if (sorted.isEmpty()) "" else sorted.toArray().join("\n") + "\n"
+}
+
+private fun runSqlite3(
+  sqlRelPath: String,
+  argsJsonRelPath: ?String,
+): (Bool, String, String) {
+  sqlPath = H.sqlPath(sqlRelPath);
+  cmd = argsJsonRelPath match {
+  | Some(argsRel) ->
+    argsPath = H.sqlPath(argsRel);
+    helper = H.sqlPath("test/params/json_args_to_sqlite_params.sh");
+    `{ "${helper}" "${argsPath}"; cat "${sqlPath}"; } | sqlite3`
+  | None() -> `sqlite3 < "${sqlPath}"`
+  };
+  H.runExternalCmd(Array["bash", "-c", cmd], "", Map[], Some(H.kSqlDir))
+}
+
+private fun runCorpusFile(
+  relPath: String,
+  mustSucceedWithoutSqlite: Bool,
+): void {
+  base = relPath.stripSuffix(".sql");
+  argsRel = `${base}_args.json`;
+  hasArgs = FileSystem.exists(H.sqlPath(argsRel));
+  params = if (hasArgs) {
+    SKDB.decodeParams(JSON.decode(H.readSqlFile(argsRel)))
+  } else {
+    Map[]
+  };
+  opts = H.defaultOptions(true, false, SKDB.OFK_SQL(), hasArgs);
+  (skdbOut, skdbErr, skdbOk) = H.evalSqlInProcess(
+    H.readSqlFile(relPath),
+    opts,
+    params,
+  );
+  if (hasSqlite3()) {
+    (sqOk, sqOut, sqErr) = runSqlite3(
+      relPath,
+      if (hasArgs) Some(argsRel) else None(),
+    );
+    if (skdbOk && sqOk) {
+      T.expectEq(
+        sortLines(skdbOut),
+        sortLines(sqOut),
+        `output mismatch vs sqlite3 for ${relPath}`,
+      )
+    } else if (skdbOk && !sqOk) {
+      T.fail(`${relPath}: skdb succeeded but sqlite3 failed:\n${sqErr}`)
+    } else if (!skdbOk && sqOk) {
+      T.fail(`${relPath}: sqlite3 succeeded but skdb failed:\n${skdbErr}`)
+    }
+  } else if (mustSucceedWithoutSqlite) {
+    T.expectTrue(skdbOk, `${relPath} failed:\n${skdbErr}`)
+  }
+}
+
+@test
+fun test_corpus_top_aggr_union(): void {
+  runCorpusFile("test/aggr_union.sql", false)
+}
+
+@test
+fun test_corpus_top_case_insensitive(): void {
+  runCorpusFile("test/case_insensitive.sql", false)
+}
+
+@test
+fun test_corpus_top_comments(): void {
+  runCorpusFile("test/comments.sql", false)
+}
+
+@test
+fun test_corpus_top_create_index_if_not_exists(): void {
+  runCorpusFile("test/create_index_if_not_exists.sql", false)
+}
+
+@test
+fun test_corpus_top_insert_reorder(): void {
+  runCorpusFile("test/insert-reorder.sql", false)
+}
+
+@test
+fun test_corpus_top_insert_autoid(): void {
+  runCorpusFile("test/insert_autoid.sql", false)
+}
+
+@test
+fun test_corpus_top_insert_values(): void {
+  runCorpusFile("test/insert_values.sql", false)
+}
+
+@test
+fun test_corpus_top_join_outside_of_reactive(): void {
+  runCorpusFile("test/join_outside_of_reactive.sql", false)
+}
+
+@test
+fun test_corpus_top_join_select_order(): void {
+  runCorpusFile("test/join_select_order.sql", false)
+}
+
+@test
+fun test_corpus_top_limit_unit(): void {
+  runCorpusFile("test/limit_unit.sql", false)
+}
+
+@test
+fun test_corpus_top_lower_upper(): void {
+  runCorpusFile("test/lower_upper.sql", false)
+}
+
+@test
+fun test_corpus_top_order_float(): void {
+  runCorpusFile("test/order_float.sql", false)
+}
+
+@test
+fun test_corpus_top_params(): void {
+  runCorpusFile("test/params.sql", false)
+}
+
+@test
+fun test_corpus_top_primary_index(): void {
+  runCorpusFile("test/primary_index.sql", false)
+}
+
+@test
+fun test_corpus_top_select1_limit(): void {
+  runCorpusFile("test/select1-limit.sql", false)
+}
+
+@test
+fun test_corpus_top_select1(): void {
+  runCorpusFile("test/select1.sql", false)
+}
+
+@test
+fun test_corpus_top_select1_float(): void {
+  runCorpusFile("test/select1_float.sql", false)
+}
+
+@test
+fun test_corpus_top_select1_large(): void {
+  runCorpusFile("test/select1_large.sql", false)
+}
+
+@test
+fun test_corpus_top_select2(): void {
+  runCorpusFile("test/select2.sql", false)
+}
+
+@test
+fun test_corpus_top_select2_large(): void {
+  runCorpusFile("test/select2_large.sql", false)
+}
+
+@test
+fun test_corpus_top_select3(): void {
+  runCorpusFile("test/select3.sql", false)
+}
+
+@test
+fun test_corpus_top_select3_large(): void {
+  runCorpusFile("test/select3_large.sql", false)
+}
+
+@test
+fun test_corpus_top_select4_1(): void {
+  runCorpusFile("test/select4.1.sql", false)
+}
+
+@test
+fun test_corpus_top_select5_1(): void {
+  runCorpusFile("test/select5.1.sql", false)
+}
+
+@test
+fun test_corpus_top_test_concat(): void {
+  runCorpusFile("test/test_concat.sql", false)
+}
+
+@test
+fun test_corpus_top_test_count_string(): void {
+  runCorpusFile("test/test_count_string.sql", false)
+}
+
+@test
+fun test_corpus_top_test_delete(): void {
+  runCorpusFile("test/test_delete.sql", false)
+}
+
+@test
+fun test_corpus_top_test_ignore_replace(): void {
+  runCorpusFile("test/test_ignore_replace.sql", false)
+}
+
+@test
+fun test_corpus_top_test_ignore_replace2(): void {
+  runCorpusFile("test/test_ignore_replace2.sql", false)
+}
+
+@test
+fun test_corpus_top_test_index_transaction(): void {
+  runCorpusFile("test/test_index_transaction.sql", false)
+}
+
+@test
+fun test_corpus_top_test_index_transaction2(): void {
+  runCorpusFile("test/test_index_transaction2.sql", false)
+}
+
+@test
+fun test_corpus_top_test_insert_or_update(): void {
+  runCorpusFile("test/test_insert_or_update.sql", false)
+}
+
+@test
+fun test_corpus_top_test_int_conv(): void {
+  runCorpusFile("test/test_int_conv.sql", false)
+}
+
+@test
+fun test_corpus_top_test_like(): void {
+  runCorpusFile("test/test_like.sql", false)
+}
+
+@test
+fun test_corpus_top_test_min_max(): void {
+  runCorpusFile("test/test_min_max.sql", false)
+}
+
+@test
+fun test_corpus_top_test_missing_semi(): void {
+  runCorpusFile("test/test_missing_semi.sql", false)
+}
+
+@test
+fun test_corpus_top_test_not_like(): void {
+  runCorpusFile("test/test_not_like.sql", false)
+}
+
+@test
+fun test_corpus_top_test_notnull(): void {
+  runCorpusFile("test/test_notnull.sql", false)
+}
+
+@test
+fun test_corpus_top_test_null_encoding_json(): void {
+  runCorpusFile("test/test_null_encoding_json.sql", false)
+}
+
+@test
+fun test_corpus_top_test_real(): void {
+  runCorpusFile("test/test_real.sql", false)
+}
+
+@test
+fun test_corpus_top_test_select_star_plus(): void {
+  runCorpusFile("test/test_select_star_plus.sql", false)
+}
+
+@test
+fun test_corpus_top_test_string_escaping_json(): void {
+  runCorpusFile("test/test_string_escaping_json.sql", false)
+}
+
+@test
+fun test_corpus_top_test_table_dot_star(): void {
+  runCorpusFile("test/test_table_dot_star.sql", false)
+}
+
+@test
+fun test_corpus_top_test_underscore_alias(): void {
+  runCorpusFile("test/test_underscore_alias.sql", false)
+}
+
+@test
+fun test_corpus_top_test_update(): void {
+  runCorpusFile("test/test_update.sql", false)
+}
+
+@test
+fun test_corpus_top_unit_parse_float(): void {
+  runCorpusFile("test/unit_parse_float.sql", false)
+}
+
+@test
+fun test_corpus_expr_slt_good_0(): void {
+  runCorpusFile("test/random/expr/slt_good_0.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_1(): void {
+  runCorpusFile("test/random/expr/slt_good_1.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_10(): void {
+  runCorpusFile("test/random/expr/slt_good_10.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_100(): void {
+  runCorpusFile("test/random/expr/slt_good_100.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_101(): void {
+  runCorpusFile("test/random/expr/slt_good_101.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_102(): void {
+  runCorpusFile("test/random/expr/slt_good_102.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_103(): void {
+  runCorpusFile("test/random/expr/slt_good_103.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_104(): void {
+  runCorpusFile("test/random/expr/slt_good_104.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_105(): void {
+  runCorpusFile("test/random/expr/slt_good_105.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_106(): void {
+  runCorpusFile("test/random/expr/slt_good_106.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_107(): void {
+  runCorpusFile("test/random/expr/slt_good_107.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_108(): void {
+  runCorpusFile("test/random/expr/slt_good_108.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_109(): void {
+  runCorpusFile("test/random/expr/slt_good_109.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_11(): void {
+  runCorpusFile("test/random/expr/slt_good_11.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_110(): void {
+  runCorpusFile("test/random/expr/slt_good_110.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_111(): void {
+  runCorpusFile("test/random/expr/slt_good_111.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_112(): void {
+  runCorpusFile("test/random/expr/slt_good_112.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_113(): void {
+  runCorpusFile("test/random/expr/slt_good_113.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_114(): void {
+  runCorpusFile("test/random/expr/slt_good_114.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_115(): void {
+  runCorpusFile("test/random/expr/slt_good_115.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_116(): void {
+  runCorpusFile("test/random/expr/slt_good_116.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_117(): void {
+  runCorpusFile("test/random/expr/slt_good_117.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_118(): void {
+  runCorpusFile("test/random/expr/slt_good_118.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_119(): void {
+  runCorpusFile("test/random/expr/slt_good_119.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_12(): void {
+  runCorpusFile("test/random/expr/slt_good_12.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_13(): void {
+  runCorpusFile("test/random/expr/slt_good_13.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_14(): void {
+  runCorpusFile("test/random/expr/slt_good_14.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_15(): void {
+  runCorpusFile("test/random/expr/slt_good_15.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_16(): void {
+  runCorpusFile("test/random/expr/slt_good_16.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_17(): void {
+  runCorpusFile("test/random/expr/slt_good_17.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_18(): void {
+  runCorpusFile("test/random/expr/slt_good_18.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_19(): void {
+  runCorpusFile("test/random/expr/slt_good_19.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_2(): void {
+  runCorpusFile("test/random/expr/slt_good_2.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_20(): void {
+  runCorpusFile("test/random/expr/slt_good_20.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_21(): void {
+  runCorpusFile("test/random/expr/slt_good_21.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_22(): void {
+  runCorpusFile("test/random/expr/slt_good_22.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_23(): void {
+  runCorpusFile("test/random/expr/slt_good_23.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_24(): void {
+  runCorpusFile("test/random/expr/slt_good_24.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_25(): void {
+  runCorpusFile("test/random/expr/slt_good_25.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_26(): void {
+  runCorpusFile("test/random/expr/slt_good_26.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_27(): void {
+  runCorpusFile("test/random/expr/slt_good_27.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_28(): void {
+  runCorpusFile("test/random/expr/slt_good_28.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_29(): void {
+  runCorpusFile("test/random/expr/slt_good_29.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_3(): void {
+  runCorpusFile("test/random/expr/slt_good_3.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_30(): void {
+  runCorpusFile("test/random/expr/slt_good_30.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_31(): void {
+  runCorpusFile("test/random/expr/slt_good_31.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_32(): void {
+  runCorpusFile("test/random/expr/slt_good_32.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_33(): void {
+  runCorpusFile("test/random/expr/slt_good_33.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_34(): void {
+  runCorpusFile("test/random/expr/slt_good_34.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_35(): void {
+  runCorpusFile("test/random/expr/slt_good_35.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_36(): void {
+  runCorpusFile("test/random/expr/slt_good_36.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_37(): void {
+  runCorpusFile("test/random/expr/slt_good_37.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_38(): void {
+  runCorpusFile("test/random/expr/slt_good_38.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_39(): void {
+  runCorpusFile("test/random/expr/slt_good_39.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_4(): void {
+  runCorpusFile("test/random/expr/slt_good_4.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_40(): void {
+  runCorpusFile("test/random/expr/slt_good_40.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_41(): void {
+  runCorpusFile("test/random/expr/slt_good_41.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_42(): void {
+  runCorpusFile("test/random/expr/slt_good_42.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_43(): void {
+  runCorpusFile("test/random/expr/slt_good_43.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_44(): void {
+  runCorpusFile("test/random/expr/slt_good_44.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_45(): void {
+  runCorpusFile("test/random/expr/slt_good_45.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_46(): void {
+  runCorpusFile("test/random/expr/slt_good_46.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_47(): void {
+  runCorpusFile("test/random/expr/slt_good_47.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_48(): void {
+  runCorpusFile("test/random/expr/slt_good_48.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_49(): void {
+  runCorpusFile("test/random/expr/slt_good_49.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_5(): void {
+  runCorpusFile("test/random/expr/slt_good_5.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_50(): void {
+  runCorpusFile("test/random/expr/slt_good_50.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_51(): void {
+  runCorpusFile("test/random/expr/slt_good_51.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_52(): void {
+  runCorpusFile("test/random/expr/slt_good_52.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_53(): void {
+  runCorpusFile("test/random/expr/slt_good_53.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_54(): void {
+  runCorpusFile("test/random/expr/slt_good_54.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_55(): void {
+  runCorpusFile("test/random/expr/slt_good_55.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_56(): void {
+  runCorpusFile("test/random/expr/slt_good_56.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_57(): void {
+  runCorpusFile("test/random/expr/slt_good_57.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_58(): void {
+  runCorpusFile("test/random/expr/slt_good_58.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_59(): void {
+  runCorpusFile("test/random/expr/slt_good_59.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_6(): void {
+  runCorpusFile("test/random/expr/slt_good_6.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_60(): void {
+  runCorpusFile("test/random/expr/slt_good_60.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_61(): void {
+  runCorpusFile("test/random/expr/slt_good_61.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_62(): void {
+  runCorpusFile("test/random/expr/slt_good_62.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_63(): void {
+  runCorpusFile("test/random/expr/slt_good_63.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_64(): void {
+  runCorpusFile("test/random/expr/slt_good_64.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_65(): void {
+  runCorpusFile("test/random/expr/slt_good_65.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_66(): void {
+  runCorpusFile("test/random/expr/slt_good_66.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_67(): void {
+  runCorpusFile("test/random/expr/slt_good_67.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_68(): void {
+  runCorpusFile("test/random/expr/slt_good_68.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_69(): void {
+  runCorpusFile("test/random/expr/slt_good_69.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_7(): void {
+  runCorpusFile("test/random/expr/slt_good_7.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_70(): void {
+  runCorpusFile("test/random/expr/slt_good_70.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_71(): void {
+  runCorpusFile("test/random/expr/slt_good_71.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_72(): void {
+  runCorpusFile("test/random/expr/slt_good_72.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_73(): void {
+  runCorpusFile("test/random/expr/slt_good_73.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_74(): void {
+  runCorpusFile("test/random/expr/slt_good_74.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_75(): void {
+  runCorpusFile("test/random/expr/slt_good_75.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_76(): void {
+  runCorpusFile("test/random/expr/slt_good_76.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_77(): void {
+  runCorpusFile("test/random/expr/slt_good_77.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_78(): void {
+  runCorpusFile("test/random/expr/slt_good_78.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_79(): void {
+  runCorpusFile("test/random/expr/slt_good_79.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_8(): void {
+  runCorpusFile("test/random/expr/slt_good_8.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_80(): void {
+  runCorpusFile("test/random/expr/slt_good_80.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_81(): void {
+  runCorpusFile("test/random/expr/slt_good_81.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_82(): void {
+  runCorpusFile("test/random/expr/slt_good_82.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_83(): void {
+  runCorpusFile("test/random/expr/slt_good_83.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_84(): void {
+  runCorpusFile("test/random/expr/slt_good_84.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_85(): void {
+  runCorpusFile("test/random/expr/slt_good_85.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_86(): void {
+  runCorpusFile("test/random/expr/slt_good_86.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_87(): void {
+  runCorpusFile("test/random/expr/slt_good_87.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_88(): void {
+  runCorpusFile("test/random/expr/slt_good_88.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_89(): void {
+  runCorpusFile("test/random/expr/slt_good_89.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_9(): void {
+  runCorpusFile("test/random/expr/slt_good_9.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_90(): void {
+  runCorpusFile("test/random/expr/slt_good_90.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_91(): void {
+  runCorpusFile("test/random/expr/slt_good_91.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_92(): void {
+  runCorpusFile("test/random/expr/slt_good_92.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_93(): void {
+  runCorpusFile("test/random/expr/slt_good_93.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_94(): void {
+  runCorpusFile("test/random/expr/slt_good_94.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_95(): void {
+  runCorpusFile("test/random/expr/slt_good_95.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_96(): void {
+  runCorpusFile("test/random/expr/slt_good_96.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_97(): void {
+  runCorpusFile("test/random/expr/slt_good_97.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_98(): void {
+  runCorpusFile("test/random/expr/slt_good_98.sql", true)
+}
+
+@test
+fun test_corpus_expr_slt_good_99(): void {
+  runCorpusFile("test/random/expr/slt_good_99.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_0(): void {
+  runCorpusFile("test/random/select/slt_good_0.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_1(): void {
+  runCorpusFile("test/random/select/slt_good_1.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_10(): void {
+  runCorpusFile("test/random/select/slt_good_10.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_100(): void {
+  runCorpusFile("test/random/select/slt_good_100.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_101(): void {
+  runCorpusFile("test/random/select/slt_good_101.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_102(): void {
+  runCorpusFile("test/random/select/slt_good_102.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_103(): void {
+  runCorpusFile("test/random/select/slt_good_103.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_104(): void {
+  runCorpusFile("test/random/select/slt_good_104.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_105(): void {
+  runCorpusFile("test/random/select/slt_good_105.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_106(): void {
+  runCorpusFile("test/random/select/slt_good_106.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_107(): void {
+  runCorpusFile("test/random/select/slt_good_107.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_108(): void {
+  runCorpusFile("test/random/select/slt_good_108.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_109(): void {
+  runCorpusFile("test/random/select/slt_good_109.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_11(): void {
+  runCorpusFile("test/random/select/slt_good_11.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_110(): void {
+  runCorpusFile("test/random/select/slt_good_110.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_111(): void {
+  runCorpusFile("test/random/select/slt_good_111.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_112(): void {
+  runCorpusFile("test/random/select/slt_good_112.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_113(): void {
+  runCorpusFile("test/random/select/slt_good_113.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_114(): void {
+  runCorpusFile("test/random/select/slt_good_114.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_115(): void {
+  runCorpusFile("test/random/select/slt_good_115.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_116(): void {
+  runCorpusFile("test/random/select/slt_good_116.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_117(): void {
+  runCorpusFile("test/random/select/slt_good_117.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_118(): void {
+  runCorpusFile("test/random/select/slt_good_118.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_119(): void {
+  runCorpusFile("test/random/select/slt_good_119.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_12(): void {
+  runCorpusFile("test/random/select/slt_good_12.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_120(): void {
+  runCorpusFile("test/random/select/slt_good_120.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_121(): void {
+  runCorpusFile("test/random/select/slt_good_121.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_122(): void {
+  runCorpusFile("test/random/select/slt_good_122.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_123(): void {
+  runCorpusFile("test/random/select/slt_good_123.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_124(): void {
+  runCorpusFile("test/random/select/slt_good_124.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_125(): void {
+  runCorpusFile("test/random/select/slt_good_125.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_126(): void {
+  runCorpusFile("test/random/select/slt_good_126.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_13(): void {
+  runCorpusFile("test/random/select/slt_good_13.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_14(): void {
+  runCorpusFile("test/random/select/slt_good_14.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_15(): void {
+  runCorpusFile("test/random/select/slt_good_15.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_16(): void {
+  runCorpusFile("test/random/select/slt_good_16.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_17(): void {
+  runCorpusFile("test/random/select/slt_good_17.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_18(): void {
+  runCorpusFile("test/random/select/slt_good_18.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_19(): void {
+  runCorpusFile("test/random/select/slt_good_19.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_2(): void {
+  runCorpusFile("test/random/select/slt_good_2.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_20(): void {
+  runCorpusFile("test/random/select/slt_good_20.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_21(): void {
+  runCorpusFile("test/random/select/slt_good_21.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_22(): void {
+  runCorpusFile("test/random/select/slt_good_22.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_23(): void {
+  runCorpusFile("test/random/select/slt_good_23.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_24(): void {
+  runCorpusFile("test/random/select/slt_good_24.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_25(): void {
+  runCorpusFile("test/random/select/slt_good_25.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_26(): void {
+  runCorpusFile("test/random/select/slt_good_26.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_27(): void {
+  runCorpusFile("test/random/select/slt_good_27.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_28(): void {
+  runCorpusFile("test/random/select/slt_good_28.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_29(): void {
+  runCorpusFile("test/random/select/slt_good_29.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_3(): void {
+  runCorpusFile("test/random/select/slt_good_3.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_30(): void {
+  runCorpusFile("test/random/select/slt_good_30.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_31(): void {
+  runCorpusFile("test/random/select/slt_good_31.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_32(): void {
+  runCorpusFile("test/random/select/slt_good_32.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_33(): void {
+  runCorpusFile("test/random/select/slt_good_33.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_34(): void {
+  runCorpusFile("test/random/select/slt_good_34.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_35(): void {
+  runCorpusFile("test/random/select/slt_good_35.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_36(): void {
+  runCorpusFile("test/random/select/slt_good_36.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_37(): void {
+  runCorpusFile("test/random/select/slt_good_37.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_38(): void {
+  runCorpusFile("test/random/select/slt_good_38.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_39(): void {
+  runCorpusFile("test/random/select/slt_good_39.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_4(): void {
+  runCorpusFile("test/random/select/slt_good_4.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_40(): void {
+  runCorpusFile("test/random/select/slt_good_40.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_41(): void {
+  runCorpusFile("test/random/select/slt_good_41.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_42(): void {
+  runCorpusFile("test/random/select/slt_good_42.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_43(): void {
+  runCorpusFile("test/random/select/slt_good_43.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_44(): void {
+  runCorpusFile("test/random/select/slt_good_44.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_45(): void {
+  runCorpusFile("test/random/select/slt_good_45.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_46(): void {
+  runCorpusFile("test/random/select/slt_good_46.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_47(): void {
+  runCorpusFile("test/random/select/slt_good_47.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_48(): void {
+  runCorpusFile("test/random/select/slt_good_48.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_49(): void {
+  runCorpusFile("test/random/select/slt_good_49.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_5(): void {
+  runCorpusFile("test/random/select/slt_good_5.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_50(): void {
+  runCorpusFile("test/random/select/slt_good_50.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_51(): void {
+  runCorpusFile("test/random/select/slt_good_51.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_52(): void {
+  runCorpusFile("test/random/select/slt_good_52.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_53(): void {
+  runCorpusFile("test/random/select/slt_good_53.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_54(): void {
+  runCorpusFile("test/random/select/slt_good_54.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_55(): void {
+  runCorpusFile("test/random/select/slt_good_55.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_56(): void {
+  runCorpusFile("test/random/select/slt_good_56.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_57(): void {
+  runCorpusFile("test/random/select/slt_good_57.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_58(): void {
+  runCorpusFile("test/random/select/slt_good_58.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_59(): void {
+  runCorpusFile("test/random/select/slt_good_59.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_6(): void {
+  runCorpusFile("test/random/select/slt_good_6.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_60(): void {
+  runCorpusFile("test/random/select/slt_good_60.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_61(): void {
+  runCorpusFile("test/random/select/slt_good_61.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_62(): void {
+  runCorpusFile("test/random/select/slt_good_62.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_63(): void {
+  runCorpusFile("test/random/select/slt_good_63.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_64(): void {
+  runCorpusFile("test/random/select/slt_good_64.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_65(): void {
+  runCorpusFile("test/random/select/slt_good_65.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_66(): void {
+  runCorpusFile("test/random/select/slt_good_66.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_67(): void {
+  runCorpusFile("test/random/select/slt_good_67.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_68(): void {
+  runCorpusFile("test/random/select/slt_good_68.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_69(): void {
+  runCorpusFile("test/random/select/slt_good_69.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_7(): void {
+  runCorpusFile("test/random/select/slt_good_7.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_70(): void {
+  runCorpusFile("test/random/select/slt_good_70.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_71(): void {
+  runCorpusFile("test/random/select/slt_good_71.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_72(): void {
+  runCorpusFile("test/random/select/slt_good_72.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_73(): void {
+  runCorpusFile("test/random/select/slt_good_73.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_74(): void {
+  runCorpusFile("test/random/select/slt_good_74.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_75(): void {
+  runCorpusFile("test/random/select/slt_good_75.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_76(): void {
+  runCorpusFile("test/random/select/slt_good_76.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_77(): void {
+  runCorpusFile("test/random/select/slt_good_77.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_78(): void {
+  runCorpusFile("test/random/select/slt_good_78.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_79(): void {
+  runCorpusFile("test/random/select/slt_good_79.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_8(): void {
+  runCorpusFile("test/random/select/slt_good_8.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_80(): void {
+  runCorpusFile("test/random/select/slt_good_80.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_81(): void {
+  runCorpusFile("test/random/select/slt_good_81.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_82(): void {
+  runCorpusFile("test/random/select/slt_good_82.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_83(): void {
+  runCorpusFile("test/random/select/slt_good_83.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_84(): void {
+  runCorpusFile("test/random/select/slt_good_84.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_85(): void {
+  runCorpusFile("test/random/select/slt_good_85.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_86(): void {
+  runCorpusFile("test/random/select/slt_good_86.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_87(): void {
+  runCorpusFile("test/random/select/slt_good_87.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_88(): void {
+  runCorpusFile("test/random/select/slt_good_88.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_89(): void {
+  runCorpusFile("test/random/select/slt_good_89.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_9(): void {
+  runCorpusFile("test/random/select/slt_good_9.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_90(): void {
+  runCorpusFile("test/random/select/slt_good_90.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_91(): void {
+  runCorpusFile("test/random/select/slt_good_91.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_92(): void {
+  runCorpusFile("test/random/select/slt_good_92.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_93(): void {
+  runCorpusFile("test/random/select/slt_good_93.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_94(): void {
+  runCorpusFile("test/random/select/slt_good_94.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_95(): void {
+  runCorpusFile("test/random/select/slt_good_95.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_96(): void {
+  runCorpusFile("test/random/select/slt_good_96.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_97(): void {
+  runCorpusFile("test/random/select/slt_good_97.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_98(): void {
+  runCorpusFile("test/random/select/slt_good_98.sql", true)
+}
+
+@test
+fun test_corpus_select_slt_good_99(): void {
+  runCorpusFile("test/random/select/slt_good_99.sql", true)
+}
+
+@test
+fun test_corpus_groupby_slt_good_0(): void {
+  runCorpusFile("test/random/groupby/slt_good_0.sql", true)
+}
+
+@test
+fun test_corpus_groupby_slt_good_1(): void {
+  runCorpusFile("test/random/groupby/slt_good_1.sql", true)
+}
+
+@test
+fun test_corpus_groupby_slt_good_10(): void {
+  runCorpusFile("test/random/groupby/slt_good_10.sql", true)
+}
+
+@test
+fun test_corpus_groupby_slt_good_11(): void {
+  runCorpusFile("test/random/groupby/slt_good_11.sql", true)
+}
+
+@test
+fun test_corpus_groupby_slt_good_12(): void {
+  runCorpusFile("test/random/groupby/slt_good_12.sql", true)
+}
+
+@test
+fun test_corpus_groupby_slt_good_13(): void {
+  runCorpusFile("test/random/groupby/slt_good_13.sql", true)
+}
+
+@test
+fun test_corpus_groupby_slt_good_2(): void {
+  runCorpusFile("test/random/groupby/slt_good_2.sql", true)
+}
+
+@test
+fun test_corpus_groupby_slt_good_3(): void {
+  runCorpusFile("test/random/groupby/slt_good_3.sql", true)
+}
+
+@test
+fun test_corpus_groupby_slt_good_4(): void {
+  runCorpusFile("test/random/groupby/slt_good_4.sql", true)
+}
+
+@test
+fun test_corpus_groupby_slt_good_5(): void {
+  runCorpusFile("test/random/groupby/slt_good_5.sql", true)
+}
+
+@test
+fun test_corpus_groupby_slt_good_6(): void {
+  runCorpusFile("test/random/groupby/slt_good_6.sql", true)
+}
+
+@test
+fun test_corpus_groupby_slt_good_7(): void {
+  runCorpusFile("test/random/groupby/slt_good_7.sql", true)
+}
+
+@test
+fun test_corpus_groupby_slt_good_8(): void {
+  runCorpusFile("test/random/groupby/slt_good_8.sql", true)
+}
+
+@test
+fun test_corpus_groupby_slt_good_9(): void {
+  runCorpusFile("test/random/groupby/slt_good_9.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_0(): void {
+  runCorpusFile("test/random/aggregates/slt_good_0.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_1(): void {
+  runCorpusFile("test/random/aggregates/slt_good_1.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_10(): void {
+  runCorpusFile("test/random/aggregates/slt_good_10.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_100(): void {
+  runCorpusFile("test/random/aggregates/slt_good_100.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_101(): void {
+  runCorpusFile("test/random/aggregates/slt_good_101.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_102(): void {
+  runCorpusFile("test/random/aggregates/slt_good_102.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_103(): void {
+  runCorpusFile("test/random/aggregates/slt_good_103.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_104(): void {
+  runCorpusFile("test/random/aggregates/slt_good_104.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_105(): void {
+  runCorpusFile("test/random/aggregates/slt_good_105.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_106(): void {
+  runCorpusFile("test/random/aggregates/slt_good_106.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_107(): void {
+  runCorpusFile("test/random/aggregates/slt_good_107.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_108(): void {
+  runCorpusFile("test/random/aggregates/slt_good_108.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_109(): void {
+  runCorpusFile("test/random/aggregates/slt_good_109.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_11(): void {
+  runCorpusFile("test/random/aggregates/slt_good_11.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_110(): void {
+  runCorpusFile("test/random/aggregates/slt_good_110.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_111(): void {
+  runCorpusFile("test/random/aggregates/slt_good_111.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_112(): void {
+  runCorpusFile("test/random/aggregates/slt_good_112.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_113(): void {
+  runCorpusFile("test/random/aggregates/slt_good_113.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_114(): void {
+  runCorpusFile("test/random/aggregates/slt_good_114.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_115(): void {
+  runCorpusFile("test/random/aggregates/slt_good_115.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_116(): void {
+  runCorpusFile("test/random/aggregates/slt_good_116.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_117(): void {
+  runCorpusFile("test/random/aggregates/slt_good_117.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_118(): void {
+  runCorpusFile("test/random/aggregates/slt_good_118.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_119(): void {
+  runCorpusFile("test/random/aggregates/slt_good_119.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_12(): void {
+  runCorpusFile("test/random/aggregates/slt_good_12.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_120(): void {
+  runCorpusFile("test/random/aggregates/slt_good_120.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_121(): void {
+  runCorpusFile("test/random/aggregates/slt_good_121.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_122(): void {
+  runCorpusFile("test/random/aggregates/slt_good_122.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_123(): void {
+  runCorpusFile("test/random/aggregates/slt_good_123.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_124(): void {
+  runCorpusFile("test/random/aggregates/slt_good_124.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_125(): void {
+  runCorpusFile("test/random/aggregates/slt_good_125.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_126(): void {
+  runCorpusFile("test/random/aggregates/slt_good_126.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_127(): void {
+  runCorpusFile("test/random/aggregates/slt_good_127.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_128(): void {
+  runCorpusFile("test/random/aggregates/slt_good_128.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_129(): void {
+  runCorpusFile("test/random/aggregates/slt_good_129.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_13(): void {
+  runCorpusFile("test/random/aggregates/slt_good_13.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_14(): void {
+  runCorpusFile("test/random/aggregates/slt_good_14.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_15(): void {
+  runCorpusFile("test/random/aggregates/slt_good_15.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_16(): void {
+  runCorpusFile("test/random/aggregates/slt_good_16.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_17(): void {
+  runCorpusFile("test/random/aggregates/slt_good_17.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_18(): void {
+  runCorpusFile("test/random/aggregates/slt_good_18.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_19(): void {
+  runCorpusFile("test/random/aggregates/slt_good_19.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_2(): void {
+  runCorpusFile("test/random/aggregates/slt_good_2.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_20(): void {
+  runCorpusFile("test/random/aggregates/slt_good_20.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_21(): void {
+  runCorpusFile("test/random/aggregates/slt_good_21.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_22(): void {
+  runCorpusFile("test/random/aggregates/slt_good_22.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_23(): void {
+  runCorpusFile("test/random/aggregates/slt_good_23.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_24(): void {
+  runCorpusFile("test/random/aggregates/slt_good_24.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_25(): void {
+  runCorpusFile("test/random/aggregates/slt_good_25.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_26(): void {
+  runCorpusFile("test/random/aggregates/slt_good_26.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_27(): void {
+  runCorpusFile("test/random/aggregates/slt_good_27.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_28(): void {
+  runCorpusFile("test/random/aggregates/slt_good_28.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_29(): void {
+  runCorpusFile("test/random/aggregates/slt_good_29.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_3(): void {
+  runCorpusFile("test/random/aggregates/slt_good_3.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_30(): void {
+  runCorpusFile("test/random/aggregates/slt_good_30.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_31(): void {
+  runCorpusFile("test/random/aggregates/slt_good_31.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_32(): void {
+  runCorpusFile("test/random/aggregates/slt_good_32.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_33(): void {
+  runCorpusFile("test/random/aggregates/slt_good_33.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_34(): void {
+  runCorpusFile("test/random/aggregates/slt_good_34.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_35(): void {
+  runCorpusFile("test/random/aggregates/slt_good_35.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_36(): void {
+  runCorpusFile("test/random/aggregates/slt_good_36.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_37(): void {
+  runCorpusFile("test/random/aggregates/slt_good_37.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_38(): void {
+  runCorpusFile("test/random/aggregates/slt_good_38.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_39(): void {
+  runCorpusFile("test/random/aggregates/slt_good_39.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_4(): void {
+  runCorpusFile("test/random/aggregates/slt_good_4.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_40(): void {
+  runCorpusFile("test/random/aggregates/slt_good_40.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_41(): void {
+  runCorpusFile("test/random/aggregates/slt_good_41.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_42(): void {
+  runCorpusFile("test/random/aggregates/slt_good_42.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_43(): void {
+  runCorpusFile("test/random/aggregates/slt_good_43.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_44(): void {
+  runCorpusFile("test/random/aggregates/slt_good_44.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_45(): void {
+  runCorpusFile("test/random/aggregates/slt_good_45.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_46(): void {
+  runCorpusFile("test/random/aggregates/slt_good_46.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_47(): void {
+  runCorpusFile("test/random/aggregates/slt_good_47.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_48(): void {
+  runCorpusFile("test/random/aggregates/slt_good_48.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_49(): void {
+  runCorpusFile("test/random/aggregates/slt_good_49.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_5(): void {
+  runCorpusFile("test/random/aggregates/slt_good_5.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_50(): void {
+  runCorpusFile("test/random/aggregates/slt_good_50.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_51(): void {
+  runCorpusFile("test/random/aggregates/slt_good_51.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_52(): void {
+  runCorpusFile("test/random/aggregates/slt_good_52.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_53(): void {
+  runCorpusFile("test/random/aggregates/slt_good_53.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_54(): void {
+  runCorpusFile("test/random/aggregates/slt_good_54.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_55(): void {
+  runCorpusFile("test/random/aggregates/slt_good_55.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_56(): void {
+  runCorpusFile("test/random/aggregates/slt_good_56.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_57(): void {
+  runCorpusFile("test/random/aggregates/slt_good_57.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_58(): void {
+  runCorpusFile("test/random/aggregates/slt_good_58.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_59(): void {
+  runCorpusFile("test/random/aggregates/slt_good_59.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_6(): void {
+  runCorpusFile("test/random/aggregates/slt_good_6.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_60(): void {
+  runCorpusFile("test/random/aggregates/slt_good_60.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_61(): void {
+  runCorpusFile("test/random/aggregates/slt_good_61.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_62(): void {
+  runCorpusFile("test/random/aggregates/slt_good_62.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_63(): void {
+  runCorpusFile("test/random/aggregates/slt_good_63.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_64(): void {
+  runCorpusFile("test/random/aggregates/slt_good_64.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_65(): void {
+  runCorpusFile("test/random/aggregates/slt_good_65.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_66(): void {
+  runCorpusFile("test/random/aggregates/slt_good_66.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_67(): void {
+  runCorpusFile("test/random/aggregates/slt_good_67.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_68(): void {
+  runCorpusFile("test/random/aggregates/slt_good_68.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_69(): void {
+  runCorpusFile("test/random/aggregates/slt_good_69.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_7(): void {
+  runCorpusFile("test/random/aggregates/slt_good_7.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_70(): void {
+  runCorpusFile("test/random/aggregates/slt_good_70.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_71(): void {
+  runCorpusFile("test/random/aggregates/slt_good_71.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_72(): void {
+  runCorpusFile("test/random/aggregates/slt_good_72.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_73(): void {
+  runCorpusFile("test/random/aggregates/slt_good_73.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_74(): void {
+  runCorpusFile("test/random/aggregates/slt_good_74.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_75(): void {
+  runCorpusFile("test/random/aggregates/slt_good_75.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_76(): void {
+  runCorpusFile("test/random/aggregates/slt_good_76.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_77(): void {
+  runCorpusFile("test/random/aggregates/slt_good_77.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_78(): void {
+  runCorpusFile("test/random/aggregates/slt_good_78.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_79(): void {
+  runCorpusFile("test/random/aggregates/slt_good_79.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_8(): void {
+  runCorpusFile("test/random/aggregates/slt_good_8.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_80(): void {
+  runCorpusFile("test/random/aggregates/slt_good_80.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_81(): void {
+  runCorpusFile("test/random/aggregates/slt_good_81.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_82(): void {
+  runCorpusFile("test/random/aggregates/slt_good_82.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_83(): void {
+  runCorpusFile("test/random/aggregates/slt_good_83.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_84(): void {
+  runCorpusFile("test/random/aggregates/slt_good_84.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_85(): void {
+  runCorpusFile("test/random/aggregates/slt_good_85.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_86(): void {
+  runCorpusFile("test/random/aggregates/slt_good_86.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_87(): void {
+  runCorpusFile("test/random/aggregates/slt_good_87.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_88(): void {
+  runCorpusFile("test/random/aggregates/slt_good_88.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_89(): void {
+  runCorpusFile("test/random/aggregates/slt_good_89.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_9(): void {
+  runCorpusFile("test/random/aggregates/slt_good_9.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_90(): void {
+  runCorpusFile("test/random/aggregates/slt_good_90.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_91(): void {
+  runCorpusFile("test/random/aggregates/slt_good_91.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_92(): void {
+  runCorpusFile("test/random/aggregates/slt_good_92.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_93(): void {
+  runCorpusFile("test/random/aggregates/slt_good_93.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_94(): void {
+  runCorpusFile("test/random/aggregates/slt_good_94.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_95(): void {
+  runCorpusFile("test/random/aggregates/slt_good_95.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_96(): void {
+  runCorpusFile("test/random/aggregates/slt_good_96.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_97(): void {
+  runCorpusFile("test/random/aggregates/slt_good_97.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_98(): void {
+  runCorpusFile("test/random/aggregates/slt_good_98.sql", true)
+}
+
+@test
+fun test_corpus_aggregates_slt_good_99(): void {
+  runCorpusFile("test/random/aggregates/slt_good_99.sql", true)
+}
+
+module end;

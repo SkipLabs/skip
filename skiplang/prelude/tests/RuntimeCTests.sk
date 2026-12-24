@@ -1,0 +1,267 @@
+module alias T = SKTest;
+
+module RuntimeCTests;
+
+const kPreludeDir: String = #env ("SKARGO_MANIFEST_DIR");
+
+private fun isLinux(): Bool {
+  p = Posix.Popen::create{
+    args => Array["uname", "-s"],
+    stdout => true,
+  }.fromSuccess();
+  out = p.stdout.fromSome().read_to_string().fromSuccess().trim();
+  _ = p.wait();
+  out == "Linux"
+}
+
+private fun runRuntimeCTask(taskName: String, linuxOnly: Bool): void {
+  if (linuxOnly && !isLinux()) return void;
+  script = Path.join(kPreludeDir, "runtime/tests/run.sh");
+  _ = FileSystem.readTextFile(script);
+  res = System.popen{
+    args => Array[
+      "/bin/sh",
+      "-c",
+      `exec "$@" < /dev/null`,
+      "--",
+      "bash",
+      script,
+      "--task",
+      taskName,
+    ],
+    cwd => Some(kPreludeDir),
+  }.fromSuccess();
+  T.expectTrue(
+    res.success(),
+    `runtime/tests/run.sh --task "${taskName}" failed:\nstdout:\n${
+      res.stdout
+    }\nstderr:\n${res.stderr}`,
+  )
+}
+
+@test
+fun test_runtime_c_gc_heap_stress_O0(): void {
+  runRuntimeCTask("gc_heap_stress (-O0)", false)
+}
+
+@test
+fun test_runtime_c_gc_heap_stress_O2(): void {
+  runRuntimeCTask("gc_heap_stress (-O2)", false)
+}
+
+@test
+fun test_runtime_c_parallel_thread_pool_O2(): void {
+  runRuntimeCTask("parallel_thread_pool (-O2)", false)
+}
+
+@test
+fun test_runtime_c_parallel_thread_pool_O0(): void {
+  runRuntimeCTask("parallel_thread_pool (-O0)", false)
+}
+
+@test
+fun test_runtime_c_libbacktrace_native(): void {
+  runRuntimeCTask("libbacktrace_native", false)
+}
+
+@test
+fun test_runtime_c_string_fastpath(): void {
+  runRuntimeCTask("string_fastpath", false)
+}
+
+@test
+fun test_runtime_c_obstack_inline_fastpath(): void {
+  runRuntimeCTask("obstack_inline_fastpath", false)
+}
+
+@test
+fun test_runtime_c_wasm_sret_check_1_2(): void {
+  runRuntimeCTask("wasm_sret_check (1/2)", false)
+}
+
+@test
+fun test_runtime_c_wasm_sret_check_2_2(): void {
+  runRuntimeCTask("wasm_sret_check (2/2)", false)
+}
+
+@test
+fun test_runtime_c_obstack_copy_O0(): void {
+  runRuntimeCTask("obstack_copy (-O0)", false)
+}
+
+@test
+fun test_runtime_c_obstack_copy_O2(): void {
+  runRuntimeCTask("obstack_copy (-O2)", false)
+}
+
+@test
+fun test_runtime_c_obstack_pool_native_O0(): void {
+  runRuntimeCTask("obstack_pool_native (-O0)", false)
+}
+
+@test
+fun test_runtime_c_obstack_pool_native_O2(): void {
+  runRuntimeCTask("obstack_pool_native (-O2)", false)
+}
+
+@test
+fun test_runtime_c_gc_inline_alloc_header(): void {
+  runRuntimeCTask("gc_inline_alloc_header", false)
+}
+
+@test
+fun test_runtime_c_gc_edge_cases_native(): void {
+  runRuntimeCTask("gc_edge_cases_native", false)
+}
+
+@test
+fun test_runtime_c_to_float_raw_native(): void {
+  runRuntimeCTask("to_float_raw_native", false)
+}
+
+@test
+fun test_runtime_c_hash_O0(): void {
+  runRuntimeCTask("hash (-O0)", false)
+}
+
+@test
+fun test_runtime_c_hash_O2(): void {
+  runRuntimeCTask("hash (-O2)", false)
+}
+
+@test
+fun test_runtime_c_native_eq_O0(): void {
+  runRuntimeCTask("native_eq (-O0)", false)
+}
+
+@test
+fun test_runtime_c_native_eq_O2(): void {
+  runRuntimeCTask("native_eq (-O2)", false)
+}
+
+@test
+fun test_runtime_c_string_hash_O0(): void {
+  runRuntimeCTask("string_hash (-O0)", false)
+}
+
+@test
+fun test_runtime_c_string_hash_O2(): void {
+  runRuntimeCTask("string_hash (-O2)", false)
+}
+
+@test
+fun test_runtime_c_xxhash64_native(): void {
+  runRuntimeCTask("xxhash64_native", false)
+}
+
+@test
+fun test_runtime_c_xxh3_native(): void {
+  runRuntimeCTask("xxh3_native", false)
+}
+
+@test
+fun test_runtime_c_telemetry_native(): void {
+  runRuntimeCTask("telemetry_native", false)
+}
+
+@test
+fun test_runtime_c_blake3_native(): void {
+  runRuntimeCTask("blake3_native", false)
+}
+
+@test
+fun test_runtime_c_gensym_native(): void {
+  runRuntimeCTask("gensym_native", false)
+}
+
+@test
+fun test_runtime_c_tagged_int_native(): void {
+  runRuntimeCTask("tagged_int_native", false)
+}
+
+@test
+fun test_runtime_c_persistent_compact_blake3(): void {
+  runRuntimeCTask("persistent_compact_blake3", true)
+}
+
+@test
+fun test_runtime_c_persistent_so_aslr(): void {
+  runRuntimeCTask("persistent_so_aslr", true)
+}
+
+@test
+fun test_runtime_c_deferred_persistent_heap(): void {
+  runRuntimeCTask("deferred_persistent_heap", true)
+}
+
+@test
+fun test_runtime_c_persistent_type_catalog(): void {
+  runRuntimeCTask("persistent_type_catalog", true)
+}
+
+@test
+fun test_runtime_c_persistent_blobs_and_dedup(): void {
+  runRuntimeCTask("persistent_blobs_and_dedup", true)
+}
+
+@test
+fun test_runtime_c_persistent_segments_reclaim(): void {
+  runRuntimeCTask("persistent_segments_reclaim", true)
+}
+
+@test
+fun test_runtime_c_region_checkpoint_O0(): void {
+  runRuntimeCTask("region_checkpoint (-O0)", true)
+}
+
+@test
+fun test_runtime_c_region_checkpoint_O2(): void {
+  runRuntimeCTask("region_checkpoint (-O2)", true)
+}
+
+@test
+fun test_runtime_c_reference_masks_O0(): void {
+  runRuntimeCTask("reference_masks (-O0)", true)
+}
+
+@test
+fun test_runtime_c_reference_masks_O2(): void {
+  runRuntimeCTask("reference_masks (-O2)", true)
+}
+
+@test
+fun test_runtime_c_persistent_mutex_recovery(): void {
+  runRuntimeCTask("persistent_mutex_recovery", true)
+}
+
+@test
+fun test_runtime_c_persistent_flock_eintr(): void {
+  runRuntimeCTask("persistent_flock_eintr", true)
+}
+
+@test
+fun test_runtime_c_persistent_mapping_exists(): void {
+  runRuntimeCTask("persistent_mapping_exists", true)
+}
+
+@test
+fun test_runtime_c_persistent_mapping_identity(): void {
+  runRuntimeCTask("persistent_mapping_identity", true)
+}
+
+@test
+fun test_runtime_c_mapping_growth_linux(): void {
+  runRuntimeCTask("mapping_growth (linux)", true)
+}
+
+@test
+fun test_runtime_c_no_file_mapping_noreserve(): void {
+  runRuntimeCTask("no_file_mapping_noreserve", true)
+}
+
+@test
+fun test_runtime_c_alloc_size_classes_linux(): void {
+  runRuntimeCTask("alloc_size_classes (linux)", true)
+}
+
+module end;

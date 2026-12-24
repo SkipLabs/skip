@@ -1,0 +1,556 @@
+module alias T = SKTest;
+module alias H = SKDBTestHelpers;
+
+module SKDBUnitTests;
+
+@test
+fun test_unique(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit/test_unique.sql");
+  T.expectFalse(ok, "expected UNIQUE constraint failure");
+  T.expectTrue((out + err).contains("UNIQUE"), out + err)
+}
+
+@test
+fun test_concat(): void {
+  (out, err, ok) = H.evalSqlFile("test/test_concat.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("hellohello"), out)
+}
+
+@test
+fun test_notnull(): void {
+  (out, err, ok) = H.evalSqlFile("test/test_notnull.sql");
+  T.expectFalse(ok, "expected NOT NULL failure");
+  T.expectTrue(
+    (out + err).contains("cannot insert NULL in column declared as NOT NULL"),
+    out + err,
+  )
+}
+
+@test
+fun test_delete(): void {
+  (out, err, ok) = H.evalSqlFile("test/test_delete.sql");
+  T.expectTrue(ok, err);
+  T.expectFalse(out.contains("22"), out)
+}
+
+@test
+fun test_like(): void {
+  (out, err, ok) = H.evalSqlFile("test/test_like.sql");
+  T.expectTrue(ok, err);
+  expected = H.readSqlFile("test/unit/test_like.expected");
+  T.expectEq(out, expected)
+}
+
+@test
+fun test_join_select_order(): void {
+  (out, err, ok) = H.evalSqlFile(
+    "test/join_select_order.sql",
+    H.defaultOptions(true),
+  );
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("4|6|4|4|1|4"), out)
+}
+
+@test
+fun test_update_basic(): void {
+  (out, err, ok) = H.evalSqlFile("test/test_update.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("2|3"), out)
+}
+
+@test
+fun test_primary_index(): void {
+  (ok, out, err) = H.runSkdbCli(
+    Array["--show-used-indexes"],
+    H.readSqlFile("test/primary_index.sql"),
+  );
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("USING INDEX: __skdb__t1_id"), out)
+}
+
+@test
+fun test_insert_values(): void {
+  (out, err, ok) = H.evalSqlFile("test/insert_values.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("3"), out)
+}
+
+@test
+fun test_not_like(): void {
+  (out, err, ok) = H.evalSqlFile("test/test_not_like.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("def"), out)
+}
+
+@test
+fun test_aggr_union(): void {
+  (out, err, ok) = H.evalSqlFile("test/aggr_union.sql");
+  T.expectTrue(ok, err);
+  sum = 0;
+  for (line in out.split("\n")) {
+    trimmed = line.trim();
+    if (!trimmed.isEmpty()) {
+      !sum = sum + trimmed.toInt()
+    }
+  };
+  T.expectEq(sum, 11)
+}
+
+@test
+fun test_joins(): void {
+  (out, err, ok) = H.evalSqlFile(
+    "test/unit/test_joins.sql",
+    H.defaultOptions(true),
+  );
+  T.expectTrue(ok, err);
+  joined = out.replace("\n", "S");
+  T.expectTrue(joined.contains("1|2|1|3S2|4||S1|2|1|3S1|2|1|3S2|4||S"), joined)
+}
+
+@test
+fun test_parse_float(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit_parse_float.sql");
+  T.expectTrue(ok, err);
+  joined = out.replace("\n", "S");
+  T.expectEq(
+    joined,
+    "1000000000.0S10000000000.0S100000000000000.0S1.0e+15S1.0e-05S1.1e-05S9.0e-05S0.0001S0.0009S58.0S400.0S1.23456e-65S1000.0S-100000000000000.0S-1.0e+15S-0.0001S-1.0e-05S-1.0e-09S-1.0e-10S-58.0S-400.0S-1.23456e-65S-1000.0S1.0e+15S100000000000000.0S1000.0S400.0S58.0S0.0009S0.0001S0.0001S9.0e-05S1.1e-05S1.0e-05S1.0e-05S1.23456e-65S-1.23456e-65S-1.0e-09S-1.0e-08S-1.0e-05S-0.0001S-58.0S-400.0S-1000.0S-100000000000000.0S-1.0e+15S",
+  )
+}
+
+@test
+fun test_float_roundtrip(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit/unit_float_roundtrip.sql");
+  T.expectTrue(ok, err);
+  joined = out.replace("\n", "S");
+  T.expectTrue(
+    joined.contains(
+      "0.30000000000000004S0.30000000000000004S123456789.12345679S1.7976931348623157e+308S2.2250738585072014e-308S5.0e-324S1.0e+308S0.0001S1.0e-05S999999999999999.0S1.0e+15S-0.0S-0.0S5.0e-324S2.2250738585072014e-308S0.30000000000000004S1.7976931348623157e+308",
+    ),
+    joined,
+  )
+}
+
+@test
+fun test_utf8_string(): void {
+  utf8Bytes = Array[
+    126,
+    240,
+    157,
+    152,
+    136,
+    225,
+    184,
+    134,
+    240,
+    157,
+    150,
+    162,
+    240,
+    157,
+    149,
+    175,
+    217,
+    164,
+    225,
+    184,
+    158,
+    212,
+    141,
+    208,
+    157,
+    199,
+    143,
+    240,
+    157,
+    153,
+    133,
+    198,
+    152,
+    212,
+    184,
+    226,
+    178,
+    152,
+    240,
+    157,
+    153,
+    137,
+    224,
+    167,
+    166,
+    206,
+    161,
+    240,
+    157,
+    151,
+    164,
+    201,
+    140,
+    240,
+    157,
+    147,
+    162,
+    200,
+    154,
+    208,
+    166,
+    240,
+    157,
+    146,
+    177,
+  ].map(UInt8::truncate);
+  s = String::fromUtf8(utf8Bytes);
+  sql = `CREATE TABLE t1 (a TEXT);
+INSERT INTO t1 values ('${s}aaa''aaa${s}');
+SELECT * from t1 where a like '${s}%';`;
+  (out, err, ok) = H.evalSqlInProcess(sql);
+  T.expectTrue(ok, err);
+  expected = H.readSqlFile("test/unit/utf8_string/expected_string.txt");
+  T.expectEq(out, expected)
+}
+
+@test
+fun test_join_outside_of_reactive(): void {
+  (_out, err, ok) = H.evalSqlFile("test/join_outside_of_reactive.sql");
+  T.expectFalse(ok, "expected reactive join error");
+  expected = H.readSqlFile("test/unit/join_outside_of_reactive.exp");
+  T.expectEq(err, expected)
+}
+
+@test
+fun test_insert_autoid(): void {
+  (out, err, ok) = H.evalSqlFile("test/insert_autoid.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("3"), out)
+}
+
+@test
+fun test_seqnum(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit/test_seqnum.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.replace("\n", "S").contains("123S122S"), out)
+}
+
+@test
+fun test_seqnum2_strictly_increasing(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit/test_seqnum2.sql");
+  T.expectTrue(ok, err);
+  lines = out.split("\n").map(l -> l.trim()).filter(l -> !l.isEmpty());
+  T.expectEq(lines.size(), 4);
+  prev = 0;
+  for (l in lines) {
+    n = l.toInt();
+    T.expectTrue(n > prev, `expected ${n} > ${prev} in:\n${out}`);
+    !prev = n
+  }
+}
+
+@test
+fun test_id(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit/test_id.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.replace("\n", "S").contains("123S122S"), out)
+}
+
+@test
+fun test_lower_upper(): void {
+  (out, err, ok) = H.evalSqlFile("test/lower_upper.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("FOO|bar"), out)
+}
+
+@test
+fun test_insert_seqnum(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit/test_insert_seqnum.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("|22"), out)
+}
+
+@test
+fun test_insert_id(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit/test_insert_id.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("|22"), out)
+}
+
+@test
+fun test_insert_select_id(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit/insert_select_id.sql");
+  T.expectTrue(ok, err);
+  uniq = mutable UnorderedSet<String>[];
+  for (l in out.split("\n")) {
+    if (!l.isEmpty()) uniq.insert(l)
+  };
+  T.expectEq(uniq.size(), 12)
+}
+
+@test
+fun test_insert_select_partial(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit/insert_select_partial.sql");
+  T.expectTrue(ok, err);
+  uniq = mutable UnorderedSet<String>[];
+  for (l in out.split("\n")) {
+    if (!l.isEmpty()) uniq.insert(l)
+  };
+  T.expectEq(uniq.size(), 6)
+}
+
+@test
+fun test_string_escaping_json(): void {
+  (out, err, ok) = H.evalSqlFile(
+    "test/test_string_escaping_json.sql",
+    H.defaultOptions(false, false, SKDB.OFK_JSON()),
+  );
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("{\"a\":\"\\\"Hello world\\\"\"}"), out)
+}
+
+@test
+fun test_null_encoding_json(): void {
+  (out, err, ok) = H.evalSqlFile(
+    "test/test_null_encoding_json.sql",
+    H.defaultOptions(false, false, SKDB.OFK_JSON()),
+  );
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("{\"a\":1,\"b\":null,\"c\":2}"), out)
+}
+
+@test
+fun test_real(): void {
+  (out, err, ok) = H.evalSqlFile("test/test_real.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("1"), out)
+}
+
+@test
+fun test_missing_semi(): void {
+  (out, err, ok) = H.evalSqlFile("test/test_missing_semi.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("22"), out)
+}
+
+@test
+fun test_ignore_replace(): void {
+  (out, err, ok) = H.evalSqlFile("test/test_ignore_replace.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(
+    out.replace("\n", "S").contains("22|23S24|26S25|27S31|32S33|34S51|42|43S"),
+    out,
+  )
+}
+
+@test
+fun test_ignore_replace2(): void {
+  (out, err, ok) = H.evalSqlFile("test/test_ignore_replace2.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.replace("\n", "S").contains("50|1S50|2S"), out)
+}
+
+@test
+fun test_underscore_alias(): void {
+  (out, err, ok) = H.evalSqlFile("test/test_underscore_alias.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("22"), out)
+}
+
+@test
+fun test_create_index_if_not_exists(): void {
+  (out, err, ok) = H.evalSqlFile("test/create_index_if_not_exists.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("22"), out)
+}
+
+@test
+fun test_dump_indexes(): void {
+  H.withTempDir("dump-index", dir -> {
+    db = Path.join(dir, "dump_index.db");
+    (ok1, _out1, err1) = H.runSkdbCli(Array["--init", db]);
+    T.expectTrue(ok1, err1);
+    (ok2, _out2, err2) = H.runSkdbCli(
+      Array["--data", db],
+      H.readSqlFile("test/unit/test_dump_index.sql"),
+    );
+    T.expectTrue(ok2, err2);
+    (ok3, dumpOut, err3) = H.runSkdbCli(Array["dump", "--data", db]);
+    T.expectTrue(ok3, err3);
+    expected = H.readSqlFile("test/unit/test_dump_index.exp");
+    T.expectEq(dumpOut, expected)
+  })
+}
+
+@test
+fun test_select_star_plus(): void {
+  (out, err, ok) = H.evalSqlFile("test/test_select_star_plus.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("22|23|45"), out)
+}
+
+@test
+fun test_default_values(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit/test_default_values.sql");
+  T.expectTrue(ok, err);
+  lines = out.split("\n").map(l -> l.trim()).filter(l -> !l.isEmpty());
+  T.expectTrue(
+    lines.any(l -> l.contains("|test1|test2|")),
+    `missing test1|test2 row in:\n${out}`,
+  );
+  T.expectTrue(
+    lines.any(l -> l.contains("||foo")),
+    `missing ||foo row in:\n${out}`,
+  );
+  T.expectTrue(
+    lines.any(l -> l.contains("|bar|hello")),
+    `missing |bar|hello row in:\n${out}`,
+  )
+}
+
+@test
+fun test_count_string(): void {
+  (out, err, ok) = H.evalSqlFile("test/test_count_string.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("0"), out)
+}
+
+@test
+fun test_insert_or_update(): void {
+  (out, err, ok) = H.evalSqlFile("test/test_insert_or_update.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("1|3"), out)
+}
+
+@test
+fun test_table_dot_star(): void {
+  (out, err, ok) = H.evalSqlFile(
+    "test/test_table_dot_star.sql",
+    H.defaultOptions(true),
+  );
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("2|3|4|5|2|6"), out)
+}
+
+@test
+fun test_index_on_star(): void {
+  (ok, out, err) = H.runSkdbCli(
+    Array["--show-used-indexes"],
+    H.readSqlFile("test/unit/test_index_on_star.sql"),
+  );
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("USING INDEX: v1_a"), out)
+}
+
+@test
+fun test_limit_unit(): void {
+  (out, err, ok) = H.evalSqlFile("test/limit_unit.sql");
+  T.expectTrue(ok, err);
+  lines = out.split("\n").filter(l -> !l.isEmpty());
+  T.expectEq(lines.size(), 1);
+  T.expectEq(out.length(), 2)
+}
+
+@test
+fun test_index_transaction(): void {
+  (ok, out, err) = H.runSkdbCli(
+    Array["--show-used-indexes"],
+    H.readSqlFile("test/test_index_transaction.sql"),
+  );
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("USING INDEX: __skdb__T1_a"), out)
+}
+
+@test
+fun test_index_transaction2(): void {
+  (ok, out, err) = H.runSkdbCli(
+    Array["--show-used-indexes"],
+    H.readSqlFile("test/test_index_transaction2.sql"),
+  );
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("USING INDEX: __skdb__T1_a"), out)
+}
+
+@test
+fun test_duplicate_join(): void {
+  (out, err, ok) = H.evalSqlFile(
+    "test/unit/test_duplicate_join.sql",
+    H.defaultOptions(true),
+  );
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("1|1"), out)
+}
+
+@test
+fun test_datetime(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit/test_datetime.sql");
+  T.expectTrue(ok, err);
+  cols = out.trim().split("|");
+  T.expectEq(cols.size(), 15);
+  // HH:MM:SS | YYYY-MM-DD | YYYY-MM-DD HH:MM:SS | ...
+  T.expectEq(cols[0].length(), 8);
+  T.expectEq(cols[1].length(), 10);
+  T.expectEq(cols[2].length(), 19);
+  T.expectEq(cols[8].length(), 8);
+  T.expectEq(cols[14].length(), 8)
+}
+
+@test
+fun test_create_table_as_select(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit/test_create_table_as_select.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("1|1|2|2|read-only"), out)
+}
+
+@test
+fun test_length(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit/test_length.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(out.contains("|0|||test|4|literal|7"), out)
+}
+
+@test
+fun test_select_multiple_id(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit/test_select_multiple_id.sql");
+  T.expectTrue(ok, err);
+  uniq = mutable UnorderedSet<String>[];
+  for (l in out.split("\n")) {
+    if (!l.isEmpty()) uniq.insert(l)
+  };
+  T.expectEq(uniq.size(), 4)
+}
+
+@test
+fun test_alter_table_add_col(): void {
+  (out, err, ok) = H.evalSqlFile("test/unit/test_alter_table_add_col.sql");
+  T.expectTrue(ok, err);
+  T.expectTrue(
+    out
+      .replace("\n", "S")
+      .contains("1|1S3|3S3S1|1S3|3S3|5S5S1|1S3|3S3|5S3|9S9S"),
+    out,
+  )
+}
+
+@test
+fun test_qualified_select_star(): void {
+  (out, err, ok) = H.evalSqlFile(
+    "test/unit/test_qualified_select_star.sql",
+    H.defaultOptions(true),
+  );
+  T.expectTrue(ok, err);
+  T.expectTrue(out.replace("\n", "S").contains("100|1S100|1S"), out)
+}
+
+@test
+fun test_alter_table_extract_col(): void {
+  (out, err, ok) = H.evalSqlFile(
+    "test/unit/test_alter_table_extract_col.sql",
+    H.defaultOptions(true),
+  );
+  T.expectTrue(ok, err);
+  T.expectTrue(
+    out.replace("\n", "S").contains("5|1|10|15S20|1|30|40S1|11S1|15S3|40S"),
+    out,
+  )
+}
+
+module end;

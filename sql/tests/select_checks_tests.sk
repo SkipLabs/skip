@@ -1,0 +1,164 @@
+module alias T = SKTest;
+module alias H = SKDBTestHelpers;
+
+module SKDBSelectCheckTests;
+
+private fun runSelectCheck(base: String): void {
+  sql = H.readSqlFile(`test/unit/checks/${base}.sql`);
+  expected = H.readSqlFile(`test/unit/checks/${base}.exp`);
+  (out, err, _ok) = H.evalSqlInProcess(sql, H.defaultOptions(true));
+  got = out + err;
+  T.expectEq(got, expected, `SELECT CHECK - ${base}`)
+}
+
+@test
+fun test_select_check_aggr_check_and_agg(): void {
+  runSelectCheck("aggr_check_and_agg")
+}
+
+@test
+fun test_select_check_aggr_check_and_agg_fail(): void {
+  runSelectCheck("aggr_check_and_agg_fail")
+}
+
+@test
+fun test_select_check_aggr_just_check(): void {
+  runSelectCheck("aggr_just_check")
+}
+
+@test
+fun test_select_check_aggr_just_check_fail(): void {
+  runSelectCheck("aggr_just_check_fail")
+}
+
+@test
+fun test_select_check_aggr_no_from_no_group_check_and_agg(): void {
+  runSelectCheck("aggr_no_from_no_group_check_and_agg")
+}
+
+@test
+fun test_select_check_aggr_no_from_no_group_check_and_agg_fail(): void {
+  runSelectCheck("aggr_no_from_no_group_check_and_agg_fail")
+}
+
+@test
+fun test_select_check_aggr_no_from_no_group_just_check(): void {
+  runSelectCheck("aggr_no_from_no_group_just_check")
+}
+
+@test
+fun test_select_check_aggr_no_from_no_group_just_check_fail(): void {
+  runSelectCheck("aggr_no_from_no_group_just_check_fail")
+}
+
+@test
+fun test_select_check_aggr_no_group_check_and_agg(): void {
+  runSelectCheck("aggr_no_group_check_and_agg")
+}
+
+@test
+fun test_select_check_aggr_no_group_check_and_agg_fail(): void {
+  runSelectCheck("aggr_no_group_check_and_agg_fail")
+}
+
+@test
+fun test_select_check_aggr_no_group_just_check(): void {
+  runSelectCheck("aggr_no_group_just_check")
+}
+
+@test
+fun test_select_check_aggr_no_group_just_check_fail(): void {
+  runSelectCheck("aggr_no_group_just_check_fail")
+}
+
+@test
+fun test_select_check_end_processing_after_fail(): void {
+  runSelectCheck("end_processing_after_fail")
+}
+
+@test
+fun test_select_check_fail_no_chek_col(): void {
+  runSelectCheck("fail_no_chek_col")
+}
+
+@test
+fun test_select_check_fail_select_from_table(): void {
+  runSelectCheck("fail_select_from_table")
+}
+
+@test
+fun test_select_check_join_fail(): void {
+  runSelectCheck("join_fail")
+}
+
+@test
+fun test_select_check_join_success(): void {
+  runSelectCheck("join_success")
+}
+
+@test
+fun test_select_check_join_success_only_constraint(): void {
+  runSelectCheck("join_success_only_constraint")
+}
+
+@test
+fun test_select_check_nested_no_check_col(): void {
+  runSelectCheck("nested_no_check_col")
+}
+
+@test
+fun test_select_check_no_check_col(): void {
+  runSelectCheck("no_check_col")
+}
+
+@test
+fun test_select_check_null(): void {
+  runSelectCheck("null")
+}
+
+@test
+fun test_select_check_only_support_bool_exps(): void {
+  runSelectCheck("only_support_bool_exps")
+}
+
+@test
+fun test_select_check_reactive_view_add_existing_fail(): void {
+  runSelectCheck("reactive_view_add_existing_fail")
+}
+
+@test
+fun test_select_check_reactive_view_fail(): void {
+  runSelectCheck("reactive_view_fail")
+}
+
+@test
+fun test_select_check_reactive_view_success(): void {
+  runSelectCheck("reactive_view_success")
+}
+
+@test
+fun test_select_check_simple_fail(): void {
+  runSelectCheck("simple_fail")
+}
+
+@test
+fun test_select_check_simple_named_fail(): void {
+  runSelectCheck("simple_named_fail")
+}
+
+@test
+fun test_select_check_simple_success(): void {
+  runSelectCheck("simple_success")
+}
+
+@test
+fun test_select_check_success_select_from_table(): void {
+  runSelectCheck("success_select_from_table")
+}
+
+@test
+fun test_select_check_success_select_from_table_produce_rows(): void {
+  runSelectCheck("success_select_from_table_produce_rows")
+}
+
+module end;

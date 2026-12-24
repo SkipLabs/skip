@@ -1,0 +1,74 @@
+module alias T = SKTest;
+
+module SkcIntHelpers;
+
+const kManifestDir: String = #env ("SKARGO_MANIFEST_DIR");
+
+fun compilerDir(): String {
+  Path.dirname(kManifestDir)
+}
+
+fun testFixturePath(rel: String): String {
+  Path.join(Path.join(compilerDir(), "tests"), rel)
+}
+
+fun resolveExecutable(bin: String): String {
+  if (bin.contains("/")) return bin;
+  (ok, out, _) = runCmd(
+    Array["/bin/sh", "-c", `command -v "$1" || true`, "--", bin],
+  );
+  resolved = out.trim();
+  if (ok && !resolved.isEmpty()) resolved else bin
+}
+
+fun locateSkcBin(): String {
+  raw = Environ.varOpt("SKC_BIN") match {
+  | Some(p) if (!p.isEmpty()) -> p
+  | _ ->
+    stage1 = Path.join(compilerDir(), "stage1/bin/skc");
+    if (FileSystem.exists(stage1)) stage1 else "skc"
+  };
+  resolveExecutable(raw)
+}
+
+fun locateLlvmBinDir(): String {
+  Environ.varOpt("LLVM_BIN") match {
+  | Some(d) if (!d.isEmpty()) -> d
+  | _ ->
+    if (FileSystem.exists("/usr/lib/llvm-20/bin/llc")) {
+      "/usr/lib/llvm-20/bin"
+    } else {
+      (ok, out, _) = runCmd(Array["bash", "-c", "command -v llc || true"]);
+      if (ok && !out.trim().isEmpty()) {
+        Path.dirname(out.trim())
+      } else {
+        "/usr/lib/llvm-20/bin"
+      }
+    }
+  }
+}
+
+fun withTempDir<R>(prefix: String, f: String -> R): R {
+  dir = Path.join(kManifestDir, `target/it-${prefix}-${Ksuid::create()}`);
+  _ = FileSystem.mkdirAll(dir).fromSuccess();
+  try {
+    f(dir)
+  } finally {
+    _ = System.subprocess(Array["rm", "-rf", "--", dir])
+  }
+}
+
+fun runCmd(
+  args: Array<String>,
+  cwd: ?String = None(),
+  env: Map<String, String> = Map[],
+): (Bool, String, String) {
+  res = System.popen{
+    args => Array["/bin/sh", "-c", `exec "$@" < /dev/null`, "--"].concat(args),
+    env,
+    cwd,
+  }.fromSuccess();
+  (res.success(), res.stdout, res.stderr)
+}
+
+module end;

@@ -1,0 +1,312 @@
+module alias P = SQLParser;
+module alias T = SKTest;
+
+module SKDBTestHelpers;
+
+const kSqlDir: String = #env ("SKARGO_MANIFEST_DIR");
+
+fun sqlPath(rel: String): String {
+  Path.join(kSqlDir, rel)
+}
+
+fun readSqlFile(rel: String): String {
+  FileSystem.readTextFile(sqlPath(rel))
+}
+
+fun defaultOptions(
+  alwaysAllowJoins: Bool = false,
+  showUsedIndexes: Bool = false,
+  format: SKDB.OutputFormatKind = SKDB.OFK_SQL(),
+  expectQueryParams: Bool = false,
+): SKDB.Options {
+  SKDB.Options{
+    alwaysAllowJoins,
+    backtrace => false,
+    sync => false,
+    showUsedIndexes,
+    format,
+    expectQueryParams,
+  }
+}
+
+fun formatSqlError(input: String, error: SKDB.Error): String {
+  buffer = SKDB.Buffer(input);
+  leftSpaces = 0;
+  cursor = 0;
+  pos = error.getPosition();
+  while (cursor < pos) {
+    if (cursor == buffer.size()) {
+      break void
+    };
+    if (buffer[cursor] == '\n') {
+      !leftSpaces = 0;
+    } else {
+      !leftSpaces = leftSpaces + 1;
+    };
+    !cursor = cursor + 1;
+  };
+  right = 0;
+  while (pos + right < buffer.size() && buffer[pos + right] != '\n') {
+    !right = right + 1
+  };
+  txtBegin = max(0, pos - cursor);
+  txtEnd = min(buffer.size(), pos + right);
+  spaceBuffer = mutable Vector[];
+  for (_ in Range(0, leftSpaces)) spaceBuffer.push(' ');
+  margin = String::fromChars(spaceBuffer.toArray());
+  errLine = SKDB.getLine(buffer, pos);
+  charPos = `character ${leftSpaces}`;
+  Array[
+    buffer.slice(txtBegin, txtEnd),
+    margin + "^",
+    margin + "|",
+    margin + " ----- ERROR",
+    `Error: line ${errLine}, ${charPos}:`,
+    error.getMessage(),
+    "",
+  ].join("\n")
+}
+
+fun formatSelectOutputs(outputs: readonly Vector<SKDB.SelectOutput>): String {
+  lines = mutable Vector<String>[];
+  for (output in outputs) {
+    for (rvalues in output.rows) {
+      for (_ in Range(0, rvalues.repeat)) {
+        lines.push(rvalues.toStringSingle(output.format))
+      }
+    }
+  };
+  if (lines.isEmpty()) "" else lines.join("\n") + "\n"
+}
+
+// Evaluates SQL in-process against a fresh isolated SKStore.Context, returning
+// (stdout, stderr, ok). Captures fd 1 via a temp file so both fast-path SELECT
+// prints (`IgnoreAndContinue`) and `SelectOutput` rows are collected without
+// spawning a subprocess, while exposing exact call-graph edges to skc's
+// reactive test stage.
+fun evalSqlInProcess(
+  sql: String,
+  options: SKDB.Options = defaultOptions(),
+  params: Map<String, P.Value> = Map[],
+  requireFinalSemicolon: Bool = false,
+): (String, String, Bool) {
+  tmpFile = `/tmp/skdb-inproc-${Ksuid::create()}.out`;
+  outFd = Posix.open(
+    tmpFile,
+    IO.OpenOptions{write => true, create => true, truncate => true}.flags(),
+    0o600,
+  );
+  savedStdout = Posix.dup(1);
+  flushStdout();
+  Posix.dup2(outFd, 1);
+  Posix.close(outFd);
+
+  errStr = "";
+  ok = true;
+  captured = try {
+    context = SKDB.makeSqlContext().mclone();
+    parser = P.Parser::create(sql);
+    loop {
+      isTransaction = false;
+      statements = mutable Vector[];
+      parseDone = false;
+      loop {
+        parser.next_stmt(requireFinalSemicolon) match {
+        | Failure(err) ->
+          !errStr = formatSqlError(sql, SKDB.ParserError(err));
+          !ok = false;
+          !parseDone = true;
+          break void
+        | Success(None()) ->
+          if (isTransaction) {
+            !errStr = formatSqlError(
+              sql,
+              SKDB.UnfinishedTransactionError(sql.length()),
+            );
+            !ok = false;
+            !parseDone = true;
+            break void
+          };
+          if (statements.isEmpty()) {
+            !parseDone = true;
+            break void
+          };
+          break void
+        | Success(Some(stmt)) ->
+          stmt match {
+          | P.BeginTransaction{pos} ->
+            if (isTransaction) {
+              !errStr = formatSqlError(
+                sql,
+                SKDB.SqlError(pos, "Nested transaction"),
+              );
+              !ok = false;
+              !parseDone = true;
+              break void
+            };
+            !isTransaction = true
+          | P.EndTransaction{pos} ->
+            if (!isTransaction) {
+              !errStr = formatSqlError(
+                sql,
+                SKDB.SqlError(pos, "Unexpected COMMIT/END TRANSACTION"),
+              );
+              !ok = false;
+              !parseDone = true;
+              break void
+            };
+            break void
+          | _ ->
+            statements.push(stmt);
+            if (!isTransaction) {
+              break void
+            }
+          }
+        }
+      };
+      if (parseDone) break void;
+
+      saved = context.clone();
+      batchErr: ?String = try {
+        outputs = SKDB.evalStatementsOnContext(
+          context,
+          statements.toArray(),
+          options,
+          params,
+          isTransaction,
+        );
+        context.update();
+        for (output in outputs) {
+          SKDB.printSelectOutput(output)
+        };
+        None()
+      } catch {
+      | SKDB.Conflict(posError, msg, _, _) ->
+        !context = saved.mclone();
+        Some(formatSqlError(sql, SKDB.SqlError(posError, msg)))
+      | err @ SKDB.Error _ ->
+        !context = saved.mclone();
+        Some(formatSqlError(sql, err))
+      | err @ SKJSON.SuperTypeError _ ->
+        !context = saved.mclone();
+        Some(err.getMessage() + "\n")
+      | err @ SKJSON.FieldError _ ->
+        !context = saved.mclone();
+        Some(err.getMessage() + "\n")
+      | ex ->
+        !context = saved.mclone();
+        throw ex
+      };
+      batchErr match {
+      | Some(msg) ->
+        !errStr = msg;
+        !ok = false;
+        break void
+      | None() -> void
+      }
+    };
+    flushStdout();
+    FileSystem.readTextFile(tmpFile)
+  } finally {
+    flushStdout();
+    Posix.dup2(savedStdout, 1);
+    Posix.close(savedStdout);
+    _ = system(`rm -f ${tmpFile}`)
+  };
+
+  (captured, errStr, ok)
+}
+
+fun evalSqlFile(
+  relPath: String,
+  options: SKDB.Options = defaultOptions(),
+): (String, String, Bool) {
+  evalSqlInProcess(readSqlFile(relPath), options)
+}
+
+// Runs the `skdb` CLI as a subprocess. In merged dev builds (`skargo test`),
+// re-execs the current test binary with `SKARGO_BIN=skdb`. Otherwise honors
+// `SKDB_BIN` or falls back to `target/host/<profile>/skdb`.
+fun locateSkdbCli(): (String, Map<String, String>) {
+  Environ.varOpt("SKDB_BIN") match {
+  | Some(bin) if (!bin.isEmpty()) -> (bin, Map[])
+  | _ ->
+    if (Environ.varOpt("SKARGO_BIN") == Some("test")) {
+      (Environ.current_exe(), Map["SKARGO_BIN" => "skdb"])
+    } else {
+      relBin = Path.join(kSqlDir, "target/host/release/skdb");
+      if (FileSystem.exists(relBin)) {
+        (relBin, Map[])
+      } else {
+        (Path.join(kSqlDir, "target/host/dev/skdb"), Map[])
+      }
+    }
+  }
+}
+
+fun runExternalCmd(
+  args: Array<String>,
+  stdin: String = "",
+  env: Map<String, String> = Map[],
+  cwd: ?String = Some(kSqlDir),
+): (Bool, String, String) {
+  if (stdin.isEmpty()) {
+    res = System.popen{
+      args => Array["/bin/sh", "-c", `exec "$@" < /dev/null`, "--"].concat(
+        args,
+      ),
+      env,
+      cwd,
+    }.fromSuccess();
+    return (res.success(), res.stdout, res.stderr)
+  };
+  inPath = Path.join(kSqlDir, `target/sktest-stdin-${Ksuid::create()}.tmp`);
+  _ = FileSystem.mkdirAll(Path.dirname(inPath)).fromSuccess();
+  FileSystem.writeTextFile(inPath, stdin);
+  try {
+    mEnv = env.clone();
+    mEnv.set("SKDB_TEST_STDIN_FILE", inPath);
+    res = System.popen{
+      args => Array[
+        "/bin/sh",
+        "-c",
+        `exec "$@" < "$SKDB_TEST_STDIN_FILE"`,
+        "--",
+      ].concat(args),
+      env => mEnv.chill(),
+      cwd,
+    }.fromSuccess();
+    (res.success(), res.stdout, res.stderr)
+  } finally {
+    _ = FileSystem.removeFile(inPath)
+  }
+}
+
+fun runSkdbCli(
+  args: Array<String>,
+  stdin: String = "",
+): (Bool, String, String) {
+  (bin, env) = locateSkdbCli();
+  runExternalCmd(Array[bin].concat(args), stdin, env, Some(kSqlDir))
+}
+
+fun makeTempDir(prefix: String): String {
+  dir = Path.join(kSqlDir, `target/sktest-${prefix}-${Ksuid::create()}`);
+  _ = FileSystem.mkdirAll(dir).fromSuccess();
+  dir
+}
+
+fun removeTempDir(dir: String): void {
+  _ = System.subprocess(Array["rm", "-rf", "--", dir])
+}
+
+fun withTempDir<R>(prefix: String, f: String -> R): R {
+  dir = makeTempDir(prefix);
+  try {
+    f(dir)
+  } finally {
+    removeTempDir(dir)
+  }
+}
+
+module end;

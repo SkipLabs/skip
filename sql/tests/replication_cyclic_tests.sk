@@ -1,0 +1,545 @@
+module alias T = SKTest;
+module alias H = SKDBTestHelpers;
+
+module SKDBCyclicReplicationTests;
+
+private class CyclicEnv{
+  serverDb: String,
+  localDb: String,
+  localUpdates: String,
+} {
+  fun sql(db: String, query: String): String {
+    (ok, out, err) = H.runSkdbCli(Array["--data", db], query);
+    T.expectTrue(ok, `sql on ${db} failed: ${err}`);
+    out
+  }
+
+  fun subscribeLocal(ignoreSource: ?String = None()): String {
+    args = mutable Vector<String>[
+      "subscribe",
+      "--format=csv",
+      "--data",
+      this.localDb,
+      "--connect",
+      "--updates",
+      this.localUpdates,
+    ];
+    ignoreSource.each(s -> {
+      args.push("--ignore-source");
+      args.push(s)
+    });
+    args.push("test");
+    (ok, out, err) = H.runSkdbCli(args.toArray());
+    T.expectTrue(ok, `subscribeLocal failed: ${err}`);
+    out.trim()
+  }
+
+  fun subscribeServer(ignoreSource: ?String = None()): String {
+    args = mutable Vector<String>[
+      "subscribe",
+      "--data",
+      this.serverDb,
+      "--connect",
+    ];
+    ignoreSource.each(s -> {
+      args.push("--ignore-source");
+      args.push(s)
+    });
+    args.push("test");
+    (ok, out, err) = H.runSkdbCli(args.toArray());
+    T.expectTrue(ok, `subscribeServer failed: ${err}`);
+    out.trim()
+  }
+
+  fun tailServer(
+    session: String,
+    since: String = "0",
+    user: ?String = Some("test_user"),
+  ): String {
+    args = mutable Vector<String>[
+      "tail",
+      "--data",
+      this.serverDb,
+      "--format=csv",
+      session,
+      "--since",
+      since,
+    ];
+    user.each(u -> {
+      args.push("--user");
+      args.push(u)
+    });
+    (ok, out, err) = H.runSkdbCli(args.toArray());
+    T.expectTrue(ok, `tailServer failed: ${err}`);
+    out
+  }
+
+  fun writeCsvLocal(csv: String, source: ?String = None()): void {
+    args = mutable Vector<String>["write-csv", "--data", this.localDb];
+    source.each(s -> {
+      args.push("--source");
+      args.push(s)
+    });
+    (ok, _, err) = H.runSkdbCli(args.toArray(), csv);
+    T.expectTrue(ok, `writeCsvLocal failed: ${err}`)
+  }
+
+  fun writeCsvServer(csv: String, source: String): void {
+    (ok, _, err) = H.runSkdbCli(
+      Array[
+        "write-csv",
+        "--data",
+        this.serverDb,
+        "--source",
+        source,
+        "--user",
+        "test_user",
+      ],
+      csv,
+    );
+    T.expectTrue(ok, `writeCsvServer failed: ${err}`)
+  }
+
+  fun diffLocal(session: String): String {
+    (ok, out, err) = H.runSkdbCli(
+      Array[
+        "diff",
+        "--data",
+        this.localDb,
+        "--format=csv",
+        "--since",
+        "0",
+        session,
+      ],
+    );
+    T.expectTrue(ok, `diffLocal failed: ${err}`);
+    out
+  }
+
+  fun updatesText(): String {
+    if (FileSystem.exists(this.localUpdates)) {
+      FileSystem.readTextFile(this.localUpdates)
+    } else {
+      ""
+    }
+  }
+}
+
+private fun countLinesContaining(text: String, needle: String): Int {
+  cnt = 0;
+  for (line in text.split("\n")) {
+    if (line.contains(needle)) !cnt = cnt + 1
+  };
+  cnt
+}
+
+private fun withCyclicEnv(name: String, f: CyclicEnv -> void): void {
+  H.withTempDir(`cyclic-${name}`, dir -> {
+    serverDb = Path.join(dir, "server.db");
+    localDb = Path.join(dir, "local.db");
+    localUpdates = Path.join(dir, "updates");
+
+    (ok0, _, err0) = H.runSkdbCli(Array["--init", serverDb]);
+    T.expectTrue(ok0, err0);
+    (ok1, _, err1) = H.runSkdbCli(
+      Array["--data", serverDb],
+      H.readSqlFile("privacy/init.sql"),
+    );
+    T.expectTrue(ok1, err1);
+    (ok2, _, err2) = H.runSkdbCli(
+      Array["--data", serverDb],
+      "INSERT INTO skdb_users VALUES('test_user', 'pass');\n" +
+        "INSERT INTO skdb_users VALUES('test_alt_user', 'pass');\n" +
+        "INSERT INTO skdb_groups VALUES ('G2', NULL, 'root', 'root', 'root');\n" +
+        "INSERT INTO skdb_group_permissions VALUES ('G2', 'test_alt_user', 7, 'root');\n" +
+        "CREATE TABLE test (id INTEGER, note TEXT, skdb_access TEXT);\n",
+    );
+    T.expectTrue(ok2, err2);
+
+    (ok3, _, err3) = H.runSkdbCli(Array["--init", localDb]);
+    T.expectTrue(ok3, err3);
+    (ok4, _, err4) = H.runSkdbCli(
+      Array["--data", localDb],
+      "CREATE TABLE test (id INTEGER, note TEXT, skdb_access TEXT);\n",
+    );
+    T.expectTrue(ok4, err4);
+
+    f(CyclicEnv{serverDb, localDb, localUpdates})
+  })
+}
+
+@test
+fun test_cyclic_write_csv_produces_updates(): void {
+  withCyclicEnv("produces-updates", env -> {
+    _ = env.subscribeLocal();
+    _ = env.sql(
+      env.serverDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    session = env.subscribeServer();
+    tail = env.tailServer(session);
+    env.writeCsvLocal(tail);
+
+    T.expectEq(countLinesContaining(tail, "hello"), 1);
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 1)
+  })
+}
+
+@test
+fun test_cyclic_write_csv_tombstones(): void {
+  withCyclicEnv("tombstones", env -> {
+    _ = env.subscribeLocal();
+    _ = env.sql(
+      env.serverDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    session = env.subscribeServer();
+    tail = env.tailServer(session);
+    env.writeCsvLocal(tail);
+    T.expectEq(countLinesContaining(tail, "hello"), 1);
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 1);
+
+    _ = env.sql(env.localDb, "DELETE FROM test WHERE id = 0;\n");
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 2)
+  })
+}
+
+@test
+fun test_cyclic_updates_filters_write_csv(): void {
+  withCyclicEnv("filters-write-csv", env -> {
+    _ = env.subscribeLocal(Some("1234"));
+    _ = env.sql(
+      env.serverDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    session = env.subscribeServer();
+    tail = env.tailServer(session);
+    env.writeCsvLocal(tail, Some("1234"));
+
+    T.expectEq(countLinesContaining(tail, "hello"), 1);
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0)
+  })
+}
+
+@test
+fun test_cyclic_updates_filters_write_csv_with_local_input(): void {
+  withCyclicEnv("filters-local-input", env -> {
+    _ = env.subscribeLocal(Some("1234"));
+    _ = env.sql(
+      env.serverDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    session = env.subscribeServer();
+    tail = env.tailServer(session);
+    env.writeCsvLocal(tail, Some("1234"));
+    T.expectEq(countLinesContaining(tail, "hello"), 1);
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    _ = env.sql(
+      env.localDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 1)
+  })
+}
+
+@test
+fun test_cyclic_updates_filters_write_csv_local_write_first(): void {
+  withCyclicEnv("local-write-first", env -> {
+    _ = env.subscribeLocal(Some("1234"));
+    _ = env.sql(
+      env.serverDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    _ = env.sql(
+      env.localDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 1);
+
+    session = env.subscribeServer();
+    tail1 = env.tailServer(session);
+    env.writeCsvLocal(tail1, Some("1234"));
+    T.expectEq(countLinesContaining(tail1, "hello"), 1);
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 2);
+
+    tail2 = env.tailServer(session, "0", None());
+    env.writeCsvLocal(tail2, Some("1234"));
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 2)
+  })
+}
+
+@test
+fun test_cyclic_updates_with_tombstones_filters_write_csv(): void {
+  withCyclicEnv("tombstones-filter", env -> {
+    _ = env.subscribeLocal(Some("1234"));
+    _ = env.sql(
+      env.serverDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    session = env.subscribeServer();
+    tail = env.tailServer(session);
+    env.writeCsvLocal(tail, Some("1234"));
+    T.expectEq(countLinesContaining(tail, "hello"), 1);
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    _ = env.sql(env.localDb, "DELETE FROM test WHERE id = 0;\n");
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 1)
+  })
+}
+
+@test
+fun test_cyclic_updates_filters_write_csv_then_zeros(): void {
+  withCyclicEnv("then-zeros", env -> {
+    _ = env.subscribeLocal(Some("1234"));
+    _ = env.sql(
+      env.serverDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    session = env.subscribeServer();
+    tail1 = env.tailServer(session);
+    env.writeCsvLocal(tail1, Some("1234"));
+    T.expectEq(countLinesContaining(tail1, "hello"), 1);
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    _ = env.sql(
+      env.localDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 1);
+
+    _ = env.sql(env.serverDb, "DELETE FROM test WHERE id = 0;\n");
+    tail2 = env.tailServer(session, "0", None());
+    env.writeCsvLocal(tail2, Some("1234"));
+    T.expectEq(countLinesContaining(tail2, "hello"), 1);
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 2);
+
+    tail3 = env.tailServer(session, "0", None());
+    env.writeCsvLocal(tail3, Some("1234"));
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 2)
+  })
+}
+
+@test
+fun test_cyclic_updates_filters_write_csv_local_identity_update(): void {
+  withCyclicEnv("identity-update", env -> {
+    _ = env.subscribeLocal(Some("1234"));
+    _ = env.sql(
+      env.serverDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    session = env.subscribeServer();
+    tail = env.tailServer(session);
+    env.writeCsvLocal(tail, Some("1234"));
+    T.expectEq(countLinesContaining(tail, "hello"), 1);
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    _ = env.sql(env.localDb, "UPDATE test SET note = 'hello' WHERE id = 0;\n");
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 1)
+  })
+}
+
+@test
+fun test_cyclic_diff_filters_write_csv(): void {
+  withCyclicEnv("diff-filter", env -> {
+    localSession = env.subscribeLocal(Some("1234"));
+    _ = env.sql(
+      env.serverDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+
+    session = env.subscribeServer();
+    tail = env.tailServer(session);
+    env.writeCsvLocal(tail, Some("1234"));
+    T.expectEq(countLinesContaining(tail, "hello"), 1);
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    diff = env.diffLocal(localSession);
+    T.expectEq(countLinesContaining(diff, "hello"), 0)
+  })
+}
+
+@test
+fun test_cyclic_diff_filters_write_csv_mixed_local_input(): void {
+  withCyclicEnv("diff-mixed-input", env -> {
+    localSession = env.subscribeLocal(Some("1234"));
+    _ = env.sql(
+      env.serverDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+
+    session = env.subscribeServer();
+    tail = env.tailServer(session);
+    env.writeCsvLocal(tail, Some("1234"));
+    T.expectEq(countLinesContaining(tail, "hello"), 1);
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    T.expectEq(countLinesContaining(env.diffLocal(localSession), "hello"), 0);
+
+    _ = env.sql(
+      env.localDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    cnt = env
+      .sql(env.localDb, "select count(*) from test where note = 'hello';\n")
+      .trim()
+      .toInt();
+    T.expectEq(cnt, 2);
+
+    T.expectEq(countLinesContaining(env.diffLocal(localSession), "hello"), 1)
+  })
+}
+
+@test
+fun test_cyclic_diff_filters_write_csv_mixed_write_first(): void {
+  withCyclicEnv("diff-write-first", env -> {
+    localSession = env.subscribeLocal(Some("1234"));
+    _ = env.sql(
+      env.serverDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    _ = env.sql(
+      env.localDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 1);
+
+    session1 = env.subscribeServer();
+    tail1 = env.tailServer(session1);
+    env.writeCsvLocal(tail1, Some("1234"));
+    T.expectEq(countLinesContaining(tail1, "hello"), 1);
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 2);
+
+    session2 = env.subscribeServer();
+    tail2 = env.tailServer(session2);
+    env.writeCsvLocal(tail2, Some("1234"));
+
+    cnt = env
+      .sql(env.localDb, "select count(*) from test where note = 'hello';\n")
+      .trim()
+      .toInt();
+    T.expectEq(cnt, 2);
+
+    T.expectEq(countLinesContaining(env.diffLocal(localSession), "hello"), 1)
+  })
+}
+
+@test
+fun test_cyclic_diff_filters_write_csv_mixed_local_delete(): void {
+  withCyclicEnv("diff-local-delete", env -> {
+    localSession = env.subscribeLocal(Some("1234"));
+    _ = env.sql(
+      env.serverDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+
+    session = env.subscribeServer();
+    tail = env.tailServer(session);
+    env.writeCsvLocal(tail, Some("1234"));
+    T.expectEq(countLinesContaining(tail, "hello"), 1);
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    _ = env.sql(env.localDb, "DELETE FROM test WHERE id = 0;\n");
+    T.expectEq(countLinesContaining(env.diffLocal(localSession), "hello"), 1)
+  })
+}
+
+@test
+fun test_cyclic_diff_filters_write_csv_mixed_then_zeros(): void {
+  withCyclicEnv("diff-then-zeros", env -> {
+    localSession = env.subscribeLocal(Some("1234"));
+    _ = env.sql(
+      env.serverDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+
+    session = env.subscribeServer();
+    tail1 = env.tailServer(session);
+    env.writeCsvLocal(tail1, Some("1234"));
+    T.expectEq(countLinesContaining(tail1, "hello"), 1);
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    _ = env.sql(
+      env.localDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+
+    _ = env.sql(env.serverDb, "DELETE FROM test WHERE id = 0;\n");
+    tail2 = env.tailServer(session, "0", None());
+    env.writeCsvLocal(tail2, Some("1234"));
+    T.expectEq(countLinesContaining(tail2, "hello"), 1);
+
+    T.expectEq(countLinesContaining(env.diffLocal(localSession), "hello"), 1)
+  })
+}
+
+@test
+fun test_cyclic_diff_filters_write_csv_mixed_local_update(): void {
+  withCyclicEnv("diff-local-update", env -> {
+    localSession = env.subscribeLocal(Some("1234"));
+    _ = env.sql(
+      env.serverDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+
+    session = env.subscribeServer();
+    tail = env.tailServer(session);
+    env.writeCsvLocal(tail, Some("1234"));
+    T.expectEq(countLinesContaining(tail, "hello"), 1);
+    T.expectEq(countLinesContaining(env.updatesText(), "hello"), 0);
+
+    _ = env.sql(env.localDb, "UPDATE test SET note = 'hello' WHERE id = 0;\n");
+    T.expectEq(countLinesContaining(env.diffLocal(localSession), "hello"), 1)
+  })
+}
+
+@test
+fun test_cyclic_server_tail_filters_write_csv(): void {
+  withCyclicEnv("server-tail-filter", env -> {
+    localSession = env.subscribeLocal(Some("1234"));
+    serverSession = env.subscribeServer(Some("1234"));
+
+    _ = env.sql(
+      env.localDb,
+      "INSERT INTO test VALUES(0,'hello','read-write');\n",
+    );
+
+    diff = env.diffLocal(localSession);
+    env.writeCsvServer(diff, "1234");
+
+    (_, tail, tailErr) = H.runSkdbCli(
+      Array[
+        "tail",
+        "--data",
+        env.serverDb,
+        "--format=csv",
+        serverSession,
+        "--since",
+        "1",
+        "--user",
+        "test_user",
+      ],
+    );
+    T.expectEq(tailErr, "");
+    T.expectEq(countLinesContaining(diff, "hello"), 1);
+    T.expectEq(countLinesContaining(tail, "hello"), 0)
+  })
+}
+
+module end;

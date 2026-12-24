@@ -1,0 +1,424 @@
+module alias T = SKTest;
+module alias H = SKDBTestHelpers;
+
+module SKDBPrivacyTests;
+
+private fun initPrivacyDb(db: String): void {
+  (ok0, _, err0) = H.runSkdbCli(Array["--init", db]);
+  T.expectTrue(ok0, `init ${db}: ${err0}`);
+  (ok1, _, err1) = H.runSkdbCli(
+    Array["--data", db],
+    H.readSqlFile("privacy/init.sql"),
+  );
+  T.expectTrue(ok1, `privacy/init.sql: ${err1}`);
+  // Probe that the privacy layer is live.
+  (ok2, _, err2) = H.runSkdbCli(
+    Array["--data", db],
+    "insert into skdb_users values('__privacy_probe__', 'x');\n",
+  );
+  T.expectTrue(ok2, `privacy probe insert: ${err2}`);
+  (ok3, out3, err3) = H.runSkdbCli(
+    Array["--data", db, "write-csv", "--user", "__privacy_probe__"],
+    "^skdb_users\n:0\n",
+  );
+  T.expectTrue(
+    ok3 && out3.isEmpty() && err3.isEmpty(),
+    `privacy probe failed: ${out3}${err3}`,
+  );
+  (ok4, _, err4) = H.runSkdbCli(
+    Array["--data", db],
+    "delete from skdb_users where userID='__privacy_probe__';\n",
+  );
+  T.expectTrue(ok4, `privacy probe cleanup: ${err4}`)
+}
+
+private fun seedUsersAndTables(db: String, subscribeT1: Bool = false): String {
+  initPrivacyDb(db);
+  setup = mutable Vector<String>[
+    "create table t1 (id INTEGER primary key, skdb_access TEXT);",
+    "create table t2 (id INTEGER primary key, skdb_access TEXT);",
+    "create reactive view v1 as select id, id as skdb_access from t1;",
+  ];
+  for (i in Range(1, 11)) {
+    setup.push(`insert into skdb_users values('ID${i}', 'pass');`)
+  };
+  (ok, _, err) = H.runSkdbCli(Array["--data", db], setup.join("\n") + "\n");
+  T.expectTrue(ok, `seed users/tables: ${err}`);
+  if (subscribeT1) {
+    (okSub, subOut, errSub) = H.runSkdbCli(
+      Array["--data", db, "subscribe", "t1"],
+    );
+    T.expectTrue(okSub, `subscribe t1: ${errSub}`);
+    subOut.trim()
+  } else {
+    ""
+  }
+}
+
+@test
+fun test_privacy_user_permissions(): void {
+  H.withTempDir("privacy-user-perms", dir -> {
+    db = Path.join(dir, "test.db");
+    _ = seedUsersAndTables(db);
+
+    (okSetup, _, errSetup) = H.runSkdbCli(
+      Array["--data", db],
+      "insert into skdb_groups values('myGroup', NULL, 'root', 'root', 'root');\n" +
+        "insert into skdb_group_permissions values ('myGroup', NULL, skdb_permission('rid'), 'root');\n" +
+        "insert into skdb_user_permissions values (NULL, skdb_permission('r'), 'root');\n",
+    );
+    T.expectTrue(okSetup, errSetup);
+
+    // Every user is readonly by default -> write must error.
+    (_ok1, out1, err1) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "ID1"],
+      "^t2\n1\t235,\"myGroup\"\n:1\n",
+    );
+    T.expectTrue(
+      (out1 + err1).contains("Error"),
+      `expected Error: ${out1}${err1}`,
+    );
+
+    // Grant 'ri' to ID1 -> write succeeds.
+    (okG1, _, errG1) = H.runSkdbCli(
+      Array["--data", db],
+      "insert into skdb_user_permissions values ('ID1', skdb_permission('ri'), 'root');\n",
+    );
+    T.expectTrue(okG1, errG1);
+    (ok2, out2, err2) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "ID1"],
+      "^t2\n1\t235,\"myGroup\"\n:1\n",
+    );
+    T.expectTrue(ok2 && !(out2 + err2).contains("Error"), `${out2}${err2}`);
+
+    // Grant 'rw' to ID4 via query parameter -> write succeeds.
+    (okG4, _, errG4) = H.runSkdbCli(
+      Array["--data", db, "--expect-query-params"],
+      "{ \"perm\": \"rw\" }\ninsert into skdb_user_permissions values ('ID4', skdb_permission(@perm), 'root');\n",
+    );
+    T.expectTrue(okG4, errG4);
+    (ok3, out3, err3) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "ID4"],
+      "^t2\n1\t236,\"myGroup\"\n:1\n",
+    );
+    T.expectTrue(ok3 && !(out3 + err3).contains("Error"), `${out3}${err3}`)
+  })
+}
+
+@test
+fun test_privacy_group_permissions(): void {
+  H.withTempDir("privacy-group-perms", dir -> {
+    db = Path.join(dir, "test.db");
+    subt1 = seedUsersAndTables(db, true);
+
+    (okSetup, _, errSetup) = H.runSkdbCli(
+      Array["--data", db],
+      "insert into skdb_user_permissions values (NULL, skdb_permission('r'), 'root');\n" +
+        "insert into skdb_user_permissions values ('ID1', skdb_permission('ri'), 'root');\n" +
+        "insert into skdb_groups values('ID22', NULL, 'root', 'root', 'root');\n" +
+        "insert into skdb_group_permissions values ('ID22', 'ID1', skdb_permission('rw'), 'root');\n" +
+        "insert into skdb_group_permissions values ('ID22', 'ID2', skdb_permission('r'), 'root');\n" +
+        "insert into skdb_group_permissions values ('ID22', 'ID3', skdb_permission('r'), 'root');\n",
+    );
+    T.expectTrue(okSetup, errSetup);
+
+    // ID1 can write.
+    (ok1, out1, err1) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "ID1"],
+      "^t1\n1\t238,\"ID22\"\n:1\n",
+    );
+    T.expectTrue(ok1 && !(out1 + err1).contains("Error"), `${out1}${err1}`);
+
+    // ID2 and ID3 cannot write.
+    (_, out2, err2) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "ID2"],
+      "^t1\n1\t239,\"ID22\"\n:1\n",
+    );
+    T.expectTrue((out2 + err2).contains("Error"), `${out2}${err2}`);
+    (_, out3, err3) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "ID3"],
+      "^t1\n1\t239,\"ID22\"\n:1\n",
+    );
+    T.expectTrue((out3 + err3).contains("Error"), `${out3}${err3}`);
+
+    // ID2 can read.
+    (_, tail1, terr1) = H.runSkdbCli(
+      Array["--data", db, "tail", subt1, "--format=table", "--user", "ID2"],
+    );
+    T.expectTrue((tail1 + terr1).contains("238|\"ID22\""), tail1 + terr1);
+
+    // Revoke ID2 user perms -> cannot read.
+    (okRev, _, errRev) = H.runSkdbCli(
+      Array["--data", db],
+      "insert into skdb_user_permissions values ('ID2', skdb_permission(''), 'root');\n",
+    );
+    T.expectTrue(okRev, errRev);
+    (_, tail2, terr2) = H.runSkdbCli(
+      Array["--data", db, "tail", subt1, "--format=table", "--user", "ID2"],
+    );
+    T.expectFalse((tail2 + terr2).contains("238|\"ID22\""), tail2 + terr2);
+
+    // Restore ID2 user perms -> can read again.
+    (okRes, _, errRes) = H.runSkdbCli(
+      Array["--data", db],
+      "delete from skdb_user_permissions where userID='ID2';\n",
+    );
+    T.expectTrue(okRes, errRes);
+    (_, tail3, terr3) = H.runSkdbCli(
+      Array["--data", db, "tail", subt1, "--format=table", "--user", "ID2"],
+    );
+    T.expectTrue((tail3 + terr3).contains("238|\"ID22\""), tail3 + terr3);
+
+    // Kick ID2 out of group ID22 -> cannot read.
+    (okKick, _, errKick) = H.runSkdbCli(
+      Array["--data", db],
+      "delete from skdb_group_permissions where groupID='ID22' and userID='ID2';\n",
+    );
+    T.expectTrue(okKick, errKick);
+    (_, tail4, terr4) = H.runSkdbCli(
+      Array["--data", db, "tail", subt1, "--format=table", "--user", "ID2"],
+    );
+    T.expectFalse((tail4 + terr4).contains("238|\"ID22\""), tail4 + terr4)
+  })
+}
+
+@test
+fun test_privacy_blocklist_permissions(): void {
+  H.withTempDir("privacy-blocklist", dir -> {
+    db = Path.join(dir, "test.db");
+    subt1 = seedUsersAndTables(db, true);
+
+    (okSetup, _, errSetup) = H.runSkdbCli(
+      Array["--data", db],
+      "insert into skdb_user_permissions values (NULL, skdb_permission('r'), 'root');\n" +
+        "insert into skdb_user_permissions values ('ID1', skdb_permission('ri'), 'root');\n" +
+        "insert into skdb_user_permissions values ('ID2', skdb_permission('ri'), 'root');\n" +
+        "insert into skdb_groups values('ID23', NULL, 'root', 'root', 'root');\n" +
+        "insert into skdb_group_permissions values ('ID23', 'ID1', skdb_permission('r'), 'root');\n" +
+        "insert into skdb_group_permissions values ('ID23', NULL, skdb_permission('rw'), 'root');\n",
+    );
+    T.expectTrue(okSetup, errSetup);
+
+    // ID2 can write.
+    (ok1, out1, err1) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "ID2"],
+      "^t1\n1\t240,\"ID23\"\n:1\n",
+    );
+    T.expectTrue(ok1 && !(out1 + err1).contains("Error"), `${out1}${err1}`);
+
+    // ID1 is restricted to read-only in ID23 -> write errors.
+    (_, out2, err2) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "ID1"],
+      "^t1\n1\t241,\"ID23\"\n:1\n",
+    );
+    T.expectTrue((out2 + err2).contains("Error"), `${out2}${err2}`);
+
+    // ID1 can read row 240.
+    (_, tail1, terr1) = H.runSkdbCli(
+      Array["--data", db, "tail", subt1, "--format=table", "--user", "ID1"],
+    );
+    T.expectTrue((tail1 + terr1).contains("240|\"ID23\""), tail1 + terr1)
+  })
+}
+
+@test
+fun test_privacy_author_check(): void {
+  H.withTempDir("privacy-author", dir -> {
+    db = Path.join(dir, "test.db");
+    _ = seedUsersAndTables(db);
+
+    (okSetup, _, errSetup) = H.runSkdbCli(
+      Array["--data", db],
+      "create table t4 (id INTEGER, skdb_author TEXT);\n",
+    );
+    T.expectTrue(okSetup, errSetup);
+
+    // Author mismatch -> Error.
+    (_, out1, err1) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "ID3"],
+      "^t4\n1\t240,\"ID23\"\n:1\n",
+    );
+    T.expectTrue((out1 + err1).contains("Error"), `${out1}${err1}`);
+
+    // Matching author without insert permissions on t4 -> Error.
+    (_, out2, err2) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "ID3"],
+      "^t4\n1\t240,\"ID3\"\n:1\n",
+    );
+    T.expectTrue((out2 + err2).contains("Error"), `${out2}${err2}`)
+  })
+}
+
+@test
+fun test_privacy_group_ownership_transfer(): void {
+  H.withTempDir("privacy-ownership", dir -> {
+    db = Path.join(dir, "test.db");
+    _ = seedUsersAndTables(db);
+
+    (okU, _, errU) = H.runSkdbCli(
+      Array["--data", db],
+      "insert into skdb_users VALUES ('julienv', 'pass');\n" +
+        "insert into skdb_users VALUES ('daniell', 'pass');\n",
+    );
+    T.expectTrue(okU, errU);
+
+    (ok1, _, err1) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "julienv", "--source", "1234"],
+      "^skdb_groups\n1\t\"myAdminGroup\", \"julienv\", \"julienv\", \"julienv\", \"julienv\"\n:1\n",
+    );
+    T.expectTrue(ok1, err1);
+
+    (ok2, _, err2) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "julienv", "--source", "1234"],
+      "^skdb_group_permissions\n1\t\"myAdminGroup\", \"julienv\",7, \"julienv\"\n:2\n",
+    );
+    T.expectTrue(ok2, err2);
+
+    (ok3, _, err3) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "julienv", "--source", "1234"],
+      "^skdb_group_permissions\n" +
+        "0\t\"myAdminGroup\", \"julienv\",7, \"julienv\"\n" +
+        "1\t\"myAdminGroup\", \"julienv\",7, \"myAdminGroup\"\n:3\n",
+    );
+    T.expectTrue(ok3, err3);
+
+    (ok4, _, err4) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "julienv", "--source", "1234"],
+      "^skdb_groups\n" +
+        "0\t\"myAdminGroup\", \"julienv\", \"julienv\", \"julienv\", \"julienv\"\n" +
+        "1\t\"myAdminGroup\", \"julienv\",\"myAdminGroup\", \"myAdminGroup\", \"myAdminGroup\"\n:4\n",
+    );
+    T.expectTrue(ok4, err4);
+
+    // Add daniell, then remove julienv.
+    (ok5, _, err5) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "julienv", "--source", "1234"],
+      "^skdb_group_permissions\n1\t\"myAdminGroup\", \"daniell\",7, \"myAdminGroup\"\n:6\n",
+    );
+    T.expectTrue(ok5, err5);
+
+    (ok6, _, err6) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "julienv", "--source", "1234"],
+      "^skdb_group_permissions\n0\t\"myAdminGroup\", \"julienv\",7, \"myAdminGroup\"\n:7\n",
+    );
+    T.expectTrue(ok6, err6);
+
+    // julienv can no longer modify permissions.
+    (_, out7, err7) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "julienv", "--source", "1234"],
+      "^skdb_group_permissions\n0\t\"myAdminGroup\", \"daniell\",7, \"myAdminGroup\"\n:8\n",
+    );
+    T.expectTrue((out7 + err7).contains("Error"), `${out7}${err7}`);
+
+    // daniell is now in control and can re-add julienv.
+    (ok8, out8, err8) = H.runSkdbCli(
+      Array["--data", db, "write-csv", "--user", "daniell", "--source", "1235"],
+      "^skdb_group_permissions\n1\t\"myAdminGroup\", \"julienv\",7, \"myAdminGroup\"\n:1\n",
+    );
+    T.expectTrue(ok8 && !(out8 + err8).contains("Error"), `${out8}${err8}`)
+  })
+}
+
+@test
+fun test_privacy_permission_changes_while_tailing(): void {
+  H.withTempDir("privacy-tail-perms", dir -> {
+    db = Path.join(dir, "test.db");
+    dbCopy = Path.join(dir, "test_copy.db");
+    subt1 = seedUsersAndTables(db, true);
+    initPrivacyDb(dbCopy);
+    (okC, _, errC) = H.runSkdbCli(
+      Array["--data", dbCopy],
+      "create table t1 (id INTEGER primary key, skdb_access TEXT);\n",
+    );
+    T.expectTrue(okC, errC);
+
+    (okS, _, errS) = H.runSkdbCli(
+      Array["--data", db],
+      "insert into skdb_groups values('ID22', NULL, 'root', 'root', 'root');\n" +
+        "insert into skdb_group_permissions values ('ID22', 'ID1', skdb_permission('rw'), 'root');\n" +
+        "insert into skdb_group_permissions values ('ID22', 'ID3', skdb_permission('r'), 'root');\n" +
+        "insert into skdb_groups values('ID23', NULL, 'root', 'root', 'root');\n" +
+        "insert into skdb_group_permissions values ('ID23', NULL, skdb_permission('rw'), 'root');\n" +
+        "insert into t1 values(238, 'ID22');\n" +
+        "insert into t1 values(240, 'ID23');\n",
+    );
+    T.expectTrue(okS, errS);
+
+    (bin, env) = H.locateSkdbCli();
+    waitForRow = (pattern: String, wantPresent: Bool) -> {
+      waited = 0;
+      loop {
+        (okQ, outQ, _) = H.runSkdbCli(
+          Array["--data", dbCopy],
+          "select * from t1;\n",
+        );
+        if (okQ) {
+          present = outQ.contains(pattern);
+          if (present == wantPresent) return true
+        };
+        if (waited >= 100) return false;
+        _ = system("sleep 0.1");
+        !waited = waited + 1
+      }
+    };
+
+    tailProc1 = Posix.Popen::create{
+      args => Array[
+        "bash",
+        "-c",
+        `trap 'kill $(jobs -p) 2>/dev/null || true' EXIT TERM; "${bin}" --data "${db}" tail "${subt1}" --format=csv --user ID3 --follow < /dev/null | "${bin}" --data "${dbCopy}" write-csv --enable-rebuilds >/dev/null & wait`,
+      ],
+      env,
+      cwd => Some(H.kSqlDir),
+    }.fromSuccess();
+    try {
+      T.expectTrue(waitForRow("238", true), "initial row 238 did not arrive");
+      T.expectTrue(waitForRow("240", true), "initial row 240 did not arrive");
+
+      (okK, _, errK) = H.runSkdbCli(
+        Array["--data", db],
+        "delete from skdb_group_permissions where groupID='ID22' and userID='ID3';\n",
+      );
+      T.expectTrue(okK, errK);
+      T.expectTrue(waitForRow("238", false), "row 238 not removed after kick");
+
+      (okB, _, errB) = H.runSkdbCli(
+        Array["--data", db],
+        "insert into skdb_user_permissions values('ID3', skdb_permission(''), 'root');\n",
+      );
+      T.expectTrue(okB, errB);
+      T.expectTrue(waitForRow("240", false), "row 240 not removed after block")
+    } finally {
+      _ = tailProc1.kill(Posix.SIGTERM());
+      _ = tailProc1.wait()
+    };
+
+    (okReset, _, errReset) = H.runSkdbCli(
+      Array["--data", db],
+      "begin transaction;\n" +
+        "insert into skdb_group_permissions values('ID22', 'ID3', skdb_permission('rw'), 'root');\n" +
+        "delete from skdb_user_permissions where userID='ID3';\n" +
+        "commit;\n",
+    );
+    T.expectTrue(okReset, errReset);
+
+    tailProc2 = Posix.Popen::create{
+      args => Array[
+        "bash",
+        "-c",
+        `trap 'kill $(jobs -p) 2>/dev/null || true' EXIT TERM; "${bin}" --data "${db}" tail "${subt1}" --format=csv --user ID3 --follow < /dev/null | "${bin}" --data "${dbCopy}" write-csv --enable-rebuilds >/dev/null & wait`,
+      ],
+      env,
+      cwd => Some(H.kSqlDir),
+    }.fromSuccess();
+    try {
+      T.expectTrue(waitForRow("240", true), "row 240 did not return");
+      T.expectTrue(waitForRow("238", true), "row 238 did not return")
+    } finally {
+      _ = tailProc2.kill(Posix.SIGTERM());
+      _ = tailProc2.wait()
+    }
+  })
+}
+
+module end;
