@@ -1,5 +1,5 @@
-FROM skiplabs/skdb AS skdb
-FROM skiplabs/skiplang AS skgw
+FROM skiplabs/skdb:0.10.0 AS skdb
+FROM skiplabs/skiplang:0.41.1 AS skgw
 
 WORKDIR /work
 COPY skiplang/prelude /work/skiplang/prelude
@@ -20,5 +20,9 @@ WORKDIR /skdb
 COPY --link --from=skdb /skdb/build ./build
 COPY --link --from=skgw /work/sql/server-sk/target/host/release/skdb-server /skdb/build/skdb-server
 COPY --link sql/server/dev/start_dev.sh /skdb/build/start.sh
+
+RUN mkdir -p /var/db && chown -R ubuntu:ubuntu /skdb /var/db
+
+USER ubuntu
 
 ENTRYPOINT ["/skdb/build/start.sh"]

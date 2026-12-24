@@ -10,7 +10,7 @@ const javaWebServer = (() => {
       return [
         {
           command:
-            "rm -f ./build/dbs/*.db ./build/dbs/*.db.* ./build/dbs/*.schema && exec ./build/skdb-server --config ./build/skdb.conf --mux-port 8090",
+            "rm -f ./build/dbs/*.db ./build/dbs/*.db.* ./build/dbs/*.schema && exec ./build/skdb-server --config ./build/skdb.conf --enable-dev-endpoints --mux-port 8090",
           url: "http://127.0.0.1:8110/health",
           reuseExistingServer: false,
         },
@@ -19,7 +19,7 @@ const javaWebServer = (() => {
       return [
         {
           command:
-            "rm -f ./build/dbs/*.db ./build/dbs/*.db.* ./build/dbs/*.schema && exec ./build/skdb-server --config ./build/skdb.conf",
+            "rm -f ./build/dbs/*.db ./build/dbs/*.db.* ./build/dbs/*.schema && exec ./build/skdb-server --config ./build/skdb.conf --enable-dev-endpoints",
           url: "http://127.0.0.1:8110/health",
           reuseExistingServer: false,
         },
