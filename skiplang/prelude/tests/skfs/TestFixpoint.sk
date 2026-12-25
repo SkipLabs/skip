@@ -2644,109 +2644,110 @@ fun testFixpointMultiNodeDirtyWavePerformance(): void {
     graphInit.toArray(),
   );
 
-  evalKey = "FP_PERF_EVALS";
-  resetEvals = () -> ctx.setGlobal(evalKey, SKStore.IntFile(0));
-  getEvals = () ->
-    ctx.getGlobal(evalKey).map(f -> SKStore.IntFile::type(f).value).default(0);
-  resetEvals();
-  out = SKStore.FixpointDir::create(
-    SKStore.IID::keyType,
-    SKStore.IntFile::type,
-    ctx,
-    rootsDir,
-    SKStore.DirName::create("/fp-perf-out/"),
-    (_, vals) ~> Array[SKStore.IID(vals.first.value)],
-    (c, k) ~> {
-      n = c
-        .getGlobal(evalKey)
-        .map(f -> SKStore.IntFile::type(f).value)
-        .default(0);
-      c.setGlobal(evalKey, SKStore.IntFile(n + 1));
-      // Throws if a deleted victim is ever evaluated!
-      node = graphDir.get(c, k);
-      SKStore.FixpointStep(
-        Array[SKStore.IntFile(node.val)],
-        node.edges.map(e -> SKStore.IID(e)),
-        node.joins.map(j -> ((SKStore.SID(j.i0) : SKStore.Key), j.i1)),
-      )
-    },
-    None(),
-    64 * 1024 * 1024,
-    false,
-    Some((_c, pairs) ~> {
-      matches = mutable Vector<(Int, Array<SKStore.IID>)>[];
-      for ((idx, p) in pairs.items()) {
-        if (p.i1.value + nJoin == p.i2.value) {
-          matches.push((idx, Array[SKStore.IID(2 * nJoin + p.i1.value)]))
-        }
-      };
-      matches.toArray()
-    }),
-  );
-  ctx.update();
-  T.expectEq(out.get(ctx, SKStore.IID(2 * nJoin + 1)).value, 2 * nJoin + 1);
-  T.expectEq(out.get(ctx, SKStore.IID(chainVictim)).value, chainVictim);
-
-  // Tick 1: multi-node edit detaching `chainMid` -> `chainVictim` while
-  // simultaneously editing 2 unrelated non-root join targets. `chainVictim` is
-  // deleted and MUST NOT be evaluated.
-  resetEvals();
-  startNs = Time.time_ns();
-  graphDir.writeArray(
-    ctx,
-    SKStore.IID(chainCaller),
-    Array[FPEdgesFile(chainCaller + 10000, Array[])],
-  );
-  graphDir.writeArray(ctx, SKStore.IID(chainVictim), Array[]);
-  graphDir.writeArray(
-    ctx,
-    SKStore.IID(2 * nJoin + 1),
-    Array[FPEdgesFile(90001, Array[])],
-  );
-  graphDir.writeArray(
-    ctx,
-    SKStore.IID(2 * nJoin + 2),
-    Array[FPEdgesFile(90002, Array[])],
-  );
-  ctx.update();
-  // Only the 3 live dirty nodes (chainCaller, 2*nJoin+1, 2*nJoin+2) may run.
-  T.expectEq(getEvals(), 3);
-  T.expectTrue(out.maybeGet(ctx, SKStore.IID(chainMid)).isNone());
-  T.expectTrue(out.maybeGet(ctx, SKStore.IID(chainVictim)).isNone());
-  T.expectEq(out.get(ctx, SKStore.IID(2 * nJoin + 1)).value, 90001);
-  T.expectEq(out.get(ctx, SKStore.IID(2 * nJoin + 2)).value, 90002);
-
-  // 20 consecutive multi-node non-root edits across direct & join-target nodes.
-  for (round in Range(0, 20)) {
+  SKStoreTest.withProbeLog(probe -> {
+    evalKey = "FP_PERF_EVALS";
+    resetEvals = () -> probe.reset(evalKey);
+    getEvals = () -> probe.count(evalKey);
     resetEvals();
-    a = 2 * nJoin + 3 + (round * 2) % (nJoin - 5);
-    b = 3 * nJoin + 1 + (round * 3) % (nTotal - 3 * nJoin - 10);
-    cNode = 3 * nJoin + 2 + (round * 5) % (nTotal - 3 * nJoin - 10);
-    graphDir.writeArray(
+    out = SKStore.FixpointDir::create(
+      SKStore.IID::keyType,
+      SKStore.IntFile::type,
       ctx,
-      SKStore.IID(a),
-      Array[FPEdgesFile(50000 + round, Array[])],
-    );
-    graphDir.writeArray(
-      ctx,
-      SKStore.IID(b),
-      Array[FPEdgesFile(60000 + round, Array[])],
-    );
-    graphDir.writeArray(
-      ctx,
-      SKStore.IID(cNode),
-      Array[FPEdgesFile(70000 + round, Array[])],
+      rootsDir,
+      SKStore.DirName::create("/fp-perf-out/"),
+      (_, vals) ~> Array[SKStore.IID(vals.first.value)],
+      (c, k) ~> {
+        SKStoreTest.recordProbe(evalKey);
+        // Throws if a deleted victim is ever evaluated!
+        node = graphDir.get(c, k);
+        SKStore.FixpointStep(
+          Array[SKStore.IntFile(node.val)],
+          node.edges.map(e -> SKStore.IID(e)),
+          node.joins.map(j -> ((SKStore.SID(j.i0) : SKStore.Key), j.i1)),
+        )
+      },
+      None(),
+      64 * 1024 * 1024,
+      false,
+      Some((_c, pairs) ~> {
+        matches = mutable Vector<(Int, Array<SKStore.IID>)>[];
+        for ((idx, p) in pairs.items()) {
+          if (p.i1.value + nJoin == p.i2.value) {
+            matches.push((idx, Array[SKStore.IID(2 * nJoin + p.i1.value)]))
+          }
+        };
+        matches.toArray()
+      }),
     );
     ctx.update();
-    T.expectEq(getEvals(), 3, `round ${round} must evaluate only 3 dirty nodes`)
-  };
-  elapsedMs = (Time.time_ns() - startNs) / 1000000;
-  // With Tier 1 O(dirty-ancestors), 21 multi-node edits take ~10-50 ms;
-  // a full-graph BFS scanning 400x400 join pairs per wave takes many seconds.
-  T.expectTrue(
-    elapsedMs < 3000,
-    `21 multi-node dirty waves took ${elapsedMs}ms (expected < 3000ms)`,
-  )
+    T.expectEq(out.get(ctx, SKStore.IID(2 * nJoin + 1)).value, 2 * nJoin + 1);
+    T.expectEq(out.get(ctx, SKStore.IID(chainVictim)).value, chainVictim);
+
+    // Tick 1: multi-node edit detaching `chainMid` -> `chainVictim` while
+    // simultaneously editing 2 unrelated non-root join targets. `chainVictim` is
+    // deleted and MUST NOT be evaluated.
+    resetEvals();
+    startNs = Time.time_ns();
+    graphDir.writeArray(
+      ctx,
+      SKStore.IID(chainCaller),
+      Array[FPEdgesFile(chainCaller + 10000, Array[])],
+    );
+    graphDir.writeArray(ctx, SKStore.IID(chainVictim), Array[]);
+    graphDir.writeArray(
+      ctx,
+      SKStore.IID(2 * nJoin + 1),
+      Array[FPEdgesFile(90001, Array[])],
+    );
+    graphDir.writeArray(
+      ctx,
+      SKStore.IID(2 * nJoin + 2),
+      Array[FPEdgesFile(90002, Array[])],
+    );
+    ctx.update();
+    // Only the 3 live dirty nodes (chainCaller, 2*nJoin+1, 2*nJoin+2) may run.
+    T.expectEq(getEvals(), 3);
+    T.expectTrue(out.maybeGet(ctx, SKStore.IID(chainMid)).isNone());
+    T.expectTrue(out.maybeGet(ctx, SKStore.IID(chainVictim)).isNone());
+    T.expectEq(out.get(ctx, SKStore.IID(2 * nJoin + 1)).value, 90001);
+    T.expectEq(out.get(ctx, SKStore.IID(2 * nJoin + 2)).value, 90002);
+
+    // 20 consecutive multi-node non-root edits across direct & join-target nodes.
+    for (round in Range(0, 20)) {
+      resetEvals();
+      a = 2 * nJoin + 3 + (round * 2) % (nJoin - 5);
+      b = 3 * nJoin + 1 + (round * 3) % (nTotal - 3 * nJoin - 10);
+      cNode = 3 * nJoin + 2 + (round * 5) % (nTotal - 3 * nJoin - 10);
+      graphDir.writeArray(
+        ctx,
+        SKStore.IID(a),
+        Array[FPEdgesFile(50000 + round, Array[])],
+      );
+      graphDir.writeArray(
+        ctx,
+        SKStore.IID(b),
+        Array[FPEdgesFile(60000 + round, Array[])],
+      );
+      graphDir.writeArray(
+        ctx,
+        SKStore.IID(cNode),
+        Array[FPEdgesFile(70000 + round, Array[])],
+      );
+      ctx.update();
+      T.expectEq(
+        getEvals(),
+        3,
+        `round ${round} must evaluate only 3 dirty nodes`,
+      )
+    };
+    elapsedMs = (Time.time_ns() - startNs) / 1000000;
+    // With Tier 1 O(dirty-ancestors), 21 multi-node edits take ~10-50 ms;
+    // a full-graph BFS scanning 400x400 join pairs per wave takes many seconds.
+    T.expectTrue(
+      elapsedMs < 3000,
+      `21 multi-node dirty waves took ${elapsedMs}ms (expected < 3000ms)`,
+    )
+  })
 }
 
 @test

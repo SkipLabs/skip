@@ -1586,11 +1586,14 @@ untracked fun testMountDirSafetyGuardsLineageRewindAndNamedContextCas(): void {
   };
   T.expectTrue(transientRejected);
 
-  // 5. `filterPersistents` and `replaceFromSaved` advance `mutationSeq`.
+  // 5. `setGraphScope`/`removeGraphScope` and `replaceFromSaved` advance `mutationSeq`.
   mCtx = SKStore.Context::mcreate{};
-  mCtx.setPersistent("p", SKStore.IntFile(1));
+  mCtx.setGraphScope(
+    SKStore.DirName::create("/mut_seq_scope/"),
+    SKStore.GraphScopeRecord(Array[]),
+  );
   seqAfterSet = mCtx.getMutationSeq();
-  mCtx.filterPersistents(mCtx.clone(), (_k, _v) ~> None());
+  mCtx.removeGraphScope(SKStore.DirName::create("/mut_seq_scope/"));
   T.expectTrue(mCtx.getMutationSeq() > seqAfterSet);
   snapForReplace = mCtx.clone();
   seqBeforeReplace = mCtx.getMutationSeq();
@@ -1968,7 +1971,10 @@ fun testMountDirDivergentForksAndRollbackAdvanceVsColdOracle(): void {
   cfgCons.update();
   dvBefore = cfgProd.getDataVersion();
   seqBefore = cfgProd.getMutationSeq();
-  cfgProd.setGlobal("cfg_only", SKStore.IntFile(42));
+  cfgProd.setGraphScope(
+    SKStore.DirName::create("/cfg_only/"),
+    SKStore.GraphScopeRecord(Array[]),
+  );
   T.expectTrue(cfgProd.getMutationSeq() != seqBefore);
   T.expectEq(dvBefore, cfgProd.getDataVersion());
   T.expectFalse(cfgMount.sync(cfgCons, cfgProd));

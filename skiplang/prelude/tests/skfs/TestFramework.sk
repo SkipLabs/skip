@@ -24,4 +24,122 @@ fun toInt(f: SKStore.File): Int {
   SKStore.IntFile::type(f).value
 }
 
+const kTestSlotsDirName: SKStore.DirName = SKStore.DirName::create(
+  "/__test_slots__/",
+);
+
+fun getSlot(context: readonly SKStore.Context, name: String): ?SKStore.File {
+  context.unsafeMaybeGetEagerDir(kTestSlotsDirName).flatMap(dir -> {
+    arr = dir.getArrayRaw(SKStore.SID(name));
+    if (arr.isEmpty()) None() else Some(arr[0])
+  })
+}
+
+fun setSlot(
+  context: mutable SKStore.Context,
+  name: String,
+  file: SKStore.File,
+): void {
+  dir = context.mkdir(
+    SKStore.SID::keyType,
+    (f: SKStore.File) ~> f,
+    kTestSlotsDirName,
+    Array[],
+    true,
+  );
+  dir.writeArray(context, SKStore.SID(name), Array[file])
+}
+
+fun removeSlot(context: mutable SKStore.Context, name: String): void {
+  if (context.maybeGetDir(kTestSlotsDirName).isSome()) {
+    SKStore.EHandle(
+      SKStore.SID::keyType,
+      (f: SKStore.File) ~> f,
+      kTestSlotsDirName,
+    ).writeArray(context, SKStore.SID(name), Array[])
+  }
+}
+
+fun withProbe<T>(body: () -> T): T {
+  Telemetry.configure{
+    enabled => false,
+    minLevel => Some(Logger.Info()),
+    sink => Telemetry.BufferSink(),
+  };
+  _ = Telemetry.drain();
+  try {
+    body()
+  } finally {
+    Telemetry.disable();
+    _ = Telemetry.drain()
+  }
+}
+
+@debug
+fun recordProbe(tag: String, value: String = ""): void {
+  Telemetry.info(() -> `__probe__:${tag}:${value}`)
+}
+
+fun drainProbeEvents(): Array<(String, String)> {
+  Telemetry.flush();
+  prefix = `"msg":"__probe__:`;
+  out = mutable Vector<(String, String)>[];
+  for (line in Telemetry.drain().split("\n")) {
+    if (line.contains(prefix)) {
+      (_, rest) = line.splitFirst(prefix);
+      (payload, _) = rest.splitFirst("\"");
+      (tag, value) = payload.splitFirst(":");
+      out.push((tag, value))
+    }
+  };
+  out.toArray()
+}
+
+fun drainProbeValues(tag: String): Array<String> {
+  out = mutable Vector<String>[];
+  for ((t, v) in drainProbeEvents()) {
+    if (t == tag) out.push(v)
+  };
+  out.toArray()
+}
+
+fun drainProbeCount(tag: String): Int {
+  drainProbeValues(tag).size()
+}
+
+mutable class ProbeLog(
+  private events: mutable Map<String, mutable Vector<String>> = mutable Map[],
+) {
+  mutable fun sync(): void {
+    for ((tag, value) in drainProbeEvents()) {
+      vec = this.events.getOrAdd(tag, () -> mutable Vector[]);
+      vec.push(value)
+    }
+  }
+
+  mutable fun count(tag: String): Int {
+    this.sync();
+    this.events.maybeGet(tag).map(v -> v.size()).default(0)
+  }
+
+  mutable fun values(tag: String): Array<String> {
+    this.sync();
+    this.events.maybeGet(tag).map(v -> v.toArray()).default(Array[])
+  }
+
+  mutable fun last(tag: String): ?String {
+    vals = this.values(tag);
+    if (vals.isEmpty()) None() else Some(vals[vals.size() - 1])
+  }
+
+  mutable fun reset(tag: String): void {
+    this.sync();
+    _ = this.events.maybeRemove(tag)
+  }
+}
+
+fun withProbeLog<T>(body: mutable ProbeLog -> T): T {
+  withProbe(() -> body(mutable ProbeLog()))
+}
+
 module end;

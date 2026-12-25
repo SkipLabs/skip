@@ -348,17 +348,11 @@ fun runWithGc(
 ): void {
   try {
     gContextInitIfMissing(initCtx, fork);
-    firstStep = true;
     done = false;
     while (!done) {
-      applyInitGlobals = firstStep && !initCtx.globals.isEmpty();
-      !firstStep = false;
       stepRes = withObstack(() ~>
         runWithResult(
           context ~> {
-            if (applyInitGlobals) {
-              for (k => v in initCtx.globals) context.setGlobal(k, v)
-            };
             op = f(context);
             threshold = op match {
             | CContinue() -> 0.0
@@ -409,12 +403,8 @@ fun runWithGcState<T: frozen>(
       ((Some(initState) : ?T), true, (None() : ?Result<Float, .Exception>)),
       triple ~> {
         currentState = triple.i0.fromSome();
-        applyInitGlobals = triple.i1 && !initCtx.globals.isEmpty();
         stepRes = runWithResult(
           context ~> {
-            if (applyInitGlobals) {
-              for (k => v in initCtx.globals) context.setGlobal(k, v)
-            };
             (nextState, op) = f(context, currentState);
             threshold = op match {
             | CContinue() -> 0.0

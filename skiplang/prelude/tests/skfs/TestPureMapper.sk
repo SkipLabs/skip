@@ -281,7 +281,11 @@ fun testPureMapperIncrementalDeltaWork(): void {
     impureCtx,
     SKStore.DirName::create("/pm_impure_lazy/"),
     (c, _self, _k) ~> {
-      c.setGlobal("pm_forbidden", SKStore.IntFile(1));
+      _ = c.mkdir(
+        SKStore.IID::keyType,
+        SKStore.IntFile::type,
+        SKStore.DirName::create("/pm_forbidden_sub/"),
+      );
       Array[SKStore.IntFile(1)]
     },
     false,
@@ -865,6 +869,45 @@ fun testPureMapperExceptionLeavesArrowAndPureDepthClean(): void {
   };
   T.expectTrue(threw);
   T.expectTrue(ctx.currentArrow().isNone());
+  T.expectFalse(ctx.isInPureMapper())
+}
+
+@test
+fun testPureMapperRejectsGraphScopeMutations(): void {
+  ctx = SKStore.Context::mcreate{};
+  inDir = ctx.mkdir(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    SKStore.DirName::create("/pm_scope_in/"),
+  );
+  scopeName = SKStore.DirName::create("/pm_test_scope/");
+  lazyH = SKStore.LHandle::create(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_scope_lazy/"),
+    (lazyCtx, _, _) ~> {
+      lazyCtx.removeGraphScope(scopeName);
+      Array[SKStore.IntFile(1)]
+    },
+  );
+  _ = inDir.mapPure(
+    SKStore.IID::keyType,
+    SKStore.IntFile::type,
+    ctx,
+    SKStore.DirName::create("/pm_scope_out/"),
+    (r, w, k, _vs) ~> {
+      w.set(k, r.get(lazyH, k))
+    },
+  );
+  inDir.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(1)]);
+  threw = false;
+  try {
+    ctx.update()
+  } catch {
+  | _ -> !threw = true
+  };
+  T.expectTrue(threw);
   T.expectFalse(ctx.isInPureMapper())
 }
 

@@ -226,12 +226,14 @@ fun testGcEdgeInternAndCopyUnderGcPressure(): void {
       joined = parts.join(",");
       _scratch = Array::fillBy(128, i -> Array::fill(1024, i));
       localGC();
-      ctx.setGlobal(`KEY_${round}`, SKStore.StringFile(joined));
+      SKStoreTest.setSlot(ctx, `KEY_${round}`, SKStore.StringFile(joined));
       void
     })
   };
   for (round in Range(0, 30)) {
-    f = SKStore.StringFile::type(context.getGlobal(`KEY_${round}`).fromSome());
+    f = SKStore.StringFile::type(
+      SKStoreTest.getSlot(context, `KEY_${round}`).fromSome(),
+    );
     expectedPrefix = `payload-${round}-`;
     T.expectTrue(f.value.startsWith(expectedPrefix))
   }

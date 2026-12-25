@@ -164,546 +164,515 @@ fun testReuseWithIntermediateChange(): void {
 
 @test
 fun testReplaceMapperInPlacePropagatesOnlyDelta(): void {
-  SK.withRegionVoid(() ~> {
-    inName = SK.DirName::create("/hot/in/");
-    midName = SK.DirName::create("/hot/mid/");
-    outName = SK.DirName::create("/hot/out/");
-    key = v ~> SK.IID(v);
-    val = v ~> SK.IntFile(v);
+  SKStoreTest.withProbe(() ->
+    SK.withRegionVoid(() ~> {
+      inName = SK.DirName::create("/hot/in/");
+      midName = SK.DirName::create("/hot/mid/");
+      outName = SK.DirName::create("/hot/out/");
+      key = v ~> SK.IID(v);
+      val = v ~> SK.IntFile(v);
 
-    n = 100;
-    ctx = SK.Context::create{}.mclone();
-    inHdl = ctx.mkdir(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      inName,
-      Array::fillBy(n, i -> (key(i), val(i))),
-    );
-    countKey = "TEST_HOT_OUT_RECOMPUTES";
-    getOutRecomputes = (context: mutable SK.Context) ->
-      context.getGlobal(countKey) match {
-      | Some(f) -> SK.IntFile::type(f).value
-      | None() -> 0
-      };
-    resetOutRecomputes = (context: mutable SK.Context) ->
-      context.setGlobal(countKey, SK.IntFile(0));
-    registerGraph = (
-      context: mutable SK.Context,
-      midMapper: (
-        mutable SK.Context,
-        mutable SK.TWriter<SK.IID, SK.IntFile>,
-        SK.IID,
-        mutable SK.NonEmptyIterator<SK.IntFile>,
-      ) ~> void,
-    ) -> {
-      midHdl = inHdl.map(
+      n = 100;
+      ctx = SK.Context::create{}.mclone();
+      inHdl = ctx.mkdir(
         SK.IID::keyType,
         SK.IntFile::type,
-        context,
-        midName,
-        midMapper,
+        inName,
+        Array::fillBy(n, i -> (key(i), val(i))),
       );
-      midHdl.map(
-        SK.IID::keyType,
-        SK.IntFile::type,
-        context,
-        outName,
-        (c, writer, k, it) ~> {
-          prev = c.getGlobal(countKey) match {
-          | Some(f) -> SK.IntFile::type(f).value
-          | None() -> 0
-          };
-          c.setGlobal(countKey, SK.IntFile(prev + 1));
-          writer.set(k, SK.IntFile(it.first.value * 10))
-        },
-      )
-    };
+      countKey = "TEST_HOT_OUT_RECOMPUTES";
+      getOutRecomputes = (_context: mutable SK.Context) ->
+        SKStoreTest.drainProbeCount(countKey);
+      resetOutRecomputes = (_context: mutable SK.Context) -> {
+        _ = SKStoreTest.drainProbeEvents()
+      };
+      registerGraph = (
+        context: mutable SK.Context,
+        midMapper: (
+          mutable SK.Context,
+          mutable SK.TWriter<SK.IID, SK.IntFile>,
+          SK.IID,
+          mutable SK.NonEmptyIterator<SK.IntFile>,
+        ) ~> void,
+      ) -> {
+        midHdl = inHdl.map(
+          SK.IID::keyType,
+          SK.IntFile::type,
+          context,
+          midName,
+          midMapper,
+        );
+        midHdl.map(
+          SK.IID::keyType,
+          SK.IntFile::type,
+          context,
+          outName,
+          (_c, writer, k, it) ~> {
+            SKStoreTest.recordProbe(countKey);
+            writer.set(k, SK.IntFile(it.first.value * 10))
+          },
+        )
+      };
 
-    outHdl = registerGraph(ctx, (_c, writer, k, it) ~> {
-      writer.set(k, SK.IntFile(it.first.value + 1))
-    });
-    _ = SK.FeedDir::bindForTarget(ctx, outName);
-    ctx.update();
-    T.expectEq(getOutRecomputes(ctx), n, "initial cold build");
-    T.expectEq(outHdl.get(ctx, key(42)).value, 430);
+      outHdl = registerGraph(ctx, (_c, writer, k, it) ~> {
+        writer.set(k, SK.IntFile(it.first.value + 1))
+      });
+      _ = SK.FeedDir::bindForTarget(ctx, outName);
+      ctx.update();
+      T.expectEq(getOutRecomputes(ctx), n, "initial cold build");
+      T.expectEq(outHdl.get(ctx, key(42)).value, 430);
 
-    // 1. Replace mid's mapper with a semantically equivalent mapper (different
-    //    closure -> Mapper.== is false), producing 0 changed rows.
-    //    `out` must be reused intact (0 recomputed rows, no FeedDir reset).
-    resetOutRecomputes(ctx);
-    t1 = ctx.getTick();
-    ctx.!newDirs = SortedSet[];
-    _ = registerGraph(ctx, (_c, writer, k, it) ~> {
-      x = it.first.value;
-      writer.set(k, SK.IntFile(x + 2 - 1))
-    });
-    ctx.update();
-    T.expectEq(
-      getOutRecomputes(ctx),
-      0,
-      "equivalent mapper replacement must trigger 0 downstream recomputes",
-    );
-    (reset1, changes1) = ctx.feedChangesAfter(outName, t1);
-    T.expectEq(reset1, false, "feed must not reset on in-place mapper swap");
-    T.expectEq(changes1, SortedSet[], "no keys changed");
+      // 1. Replace mid's mapper with a semantically equivalent mapper (different
+      //    closure -> Mapper.== is false), producing 0 changed rows.
+      //    `out` must be reused intact (0 recomputed rows, no FeedDir reset).
+      resetOutRecomputes(ctx);
+      t1 = ctx.getTick();
+      ctx.!newDirs = SortedSet[];
+      _ = registerGraph(ctx, (_c, writer, k, it) ~> {
+        x = it.first.value;
+        writer.set(k, SK.IntFile(x + 2 - 1))
+      });
+      ctx.update();
+      T.expectEq(
+        getOutRecomputes(ctx),
+        0,
+        "equivalent mapper replacement must trigger 0 downstream recomputes",
+      );
+      (reset1, changes1) = ctx.feedChangesAfter(outName, t1);
+      T.expectEq(reset1, false, "feed must not reset on in-place mapper swap");
+      T.expectEq(changes1, SortedSet[], "no keys changed");
 
-    // 2. Replace mid's mapper so that only key 42 changes (out of 100 keys).
-    //    `out` must remain reusable and recompute ONLY key 42.
-    resetOutRecomputes(ctx);
-    t2 = ctx.getTick();
-    ctx.!newDirs = SortedSet[];
-    _ = registerGraph(ctx, (_c, writer, k, it) ~> {
-      v = if (k.value == 42) it.first.value + 100 else it.first.value + 1;
-      writer.set(k, SK.IntFile(v))
-    });
-    ctx.update();
-    T.expectEq(
-      getOutRecomputes(ctx),
-      1,
-      "1-key mapper change must recompute only 1 downstream key",
-    );
-    T.expectEq(outHdl.get(ctx, key(42)).value, 1420);
-    T.expectEq(outHdl.get(ctx, key(41)).value, 420);
-    (reset2, changes2) = ctx.feedChangesAfter(outName, t2);
-    T.expectEq(reset2, false, "feed must not reset on 1-key mapper delta");
-    T.expectEq(changes2, SortedSet[(key(42) : SK.Key)]);
-  })
+      // 2. Replace mid's mapper so that only key 42 changes (out of 100 keys).
+      //    `out` must remain reusable and recompute ONLY key 42.
+      resetOutRecomputes(ctx);
+      t2 = ctx.getTick();
+      ctx.!newDirs = SortedSet[];
+      _ = registerGraph(ctx, (_c, writer, k, it) ~> {
+        v = if (k.value == 42) it.first.value + 100 else it.first.value + 1;
+        writer.set(k, SK.IntFile(v))
+      });
+      ctx.update();
+      T.expectEq(
+        getOutRecomputes(ctx),
+        1,
+        "1-key mapper change must recompute only 1 downstream key",
+      );
+      T.expectEq(outHdl.get(ctx, key(42)).value, 1420);
+      T.expectEq(outHdl.get(ctx, key(41)).value, 420);
+      (reset2, changes2) = ctx.feedChangesAfter(outName, t2);
+      T.expectEq(reset2, false, "feed must not reset on 1-key mapper delta");
+      T.expectEq(changes2, SortedSet[(key(42) : SK.Key)]);
+    })
+  )
 }
 
 @test
 fun testReplaceMapperInPlacePreservesTimeStackOrder(): void {
-  SK.withRegionVoid(() ~> {
-    inName = SK.DirName::create("/hot_diamond/in/");
-    midName = SK.DirName::create("/hot_diamond/mid/");
-    leftName = SK.DirName::create("/hot_diamond/left/");
-    joinName = SK.DirName::create("/hot_diamond/join/");
-    key = v ~> SK.IID(v);
-    val = v ~> SK.IntFile(v);
+  SKStoreTest.withProbe(() ->
+    SK.withRegionVoid(() ~> {
+      inName = SK.DirName::create("/hot_diamond/in/");
+      midName = SK.DirName::create("/hot_diamond/mid/");
+      leftName = SK.DirName::create("/hot_diamond/left/");
+      joinName = SK.DirName::create("/hot_diamond/join/");
+      key = v ~> SK.IID(v);
+      val = v ~> SK.IntFile(v);
 
-    ctx = SK.Context::create{}.mclone();
-    inHdl = ctx.mkdir(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      inName,
-      Array::fillBy(10, i -> (key(i), val(i))),
-    );
-    joinCountKey = "TEST_HOT_DIAMOND_JOIN_COUNT";
-    getJoinCount = (context: mutable SK.Context) ->
-      context.getGlobal(joinCountKey) match {
-      | Some(f) -> SK.IntFile::type(f).value
-      | None() -> 0
+      ctx = SK.Context::create{}.mclone();
+      inHdl = ctx.mkdir(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        inName,
+        Array::fillBy(10, i -> (key(i), val(i))),
+      );
+      joinCountKey = "TEST_HOT_DIAMOND_JOIN_COUNT";
+      getJoinCount = (_context: mutable SK.Context) ->
+        SKStoreTest.drainProbeCount(joinCountKey);
+      resetJoinCount = (_context: mutable SK.Context) -> {
+        _ = SKStoreTest.drainProbeEvents()
       };
-    resetJoinCount = (context: mutable SK.Context) ->
-      context.setGlobal(joinCountKey, SK.IntFile(0));
 
-    registerDiamond = (
-      context: mutable SK.Context,
-      midMapper: (
-        mutable SK.Context,
-        mutable SK.TWriter<SK.IID, SK.IntFile>,
-        SK.IID,
-        mutable SK.NonEmptyIterator<SK.IntFile>,
-      ) ~> void,
-    ) -> {
-      midHdl = inHdl.map(
-        SK.IID::keyType,
-        SK.IntFile::type,
-        context,
-        midName,
-        midMapper,
+      registerDiamond = (
+        context: mutable SK.Context,
+        midMapper: (
+          mutable SK.Context,
+          mutable SK.TWriter<SK.IID, SK.IntFile>,
+          SK.IID,
+          mutable SK.NonEmptyIterator<SK.IntFile>,
+        ) ~> void,
+      ) -> {
+        midHdl = inHdl.map(
+          SK.IID::keyType,
+          SK.IntFile::type,
+          context,
+          midName,
+          midMapper,
+        );
+        leftHdl = midHdl.map(
+          SK.IID::keyType,
+          SK.IntFile::type,
+          context,
+          leftName,
+          (_c, writer, k, it) ~> writer.set(k, SK.IntFile(it.first.value * 2)),
+        );
+        midHdl.map(
+          SK.IID::keyType,
+          SK.IntFile::type,
+          context,
+          joinName,
+          (c, writer, k, it) ~> {
+            SKStoreTest.recordProbe(joinCountKey);
+            leftVal = leftHdl.get(c, k).value;
+            writer.set(k, SK.IntFile(it.first.value + leftVal))
+          },
+        )
+      };
+
+      joinHdl = registerDiamond(ctx, (_c, writer, k, it) ~>
+        writer.set(k, SK.IntFile(it.first.value + 1))
       );
-      leftHdl = midHdl.map(
-        SK.IID::keyType,
-        SK.IntFile::type,
-        context,
-        leftName,
-        (_c, writer, k, it) ~> writer.set(k, SK.IntFile(it.first.value * 2)),
-      );
-      midHdl.map(
-        SK.IID::keyType,
-        SK.IntFile::type,
-        context,
-        joinName,
-        (c, writer, k, it) ~> {
-          prev = c.getGlobal(joinCountKey) match {
-          | Some(f) -> SK.IntFile::type(f).value
-          | None() -> 0
-          };
-          c.setGlobal(joinCountKey, SK.IntFile(prev + 1));
-          leftVal = leftHdl.get(c, k).value;
-          writer.set(k, SK.IntFile(it.first.value + leftVal))
-        },
-      )
-    };
+      ctx.update();
+      T.expectEq(joinHdl.get(ctx, key(3)).value, 12);
+      midTsBefore = ctx.unsafeGetEagerDir(midName).timeStack;
+      leftTsBefore = ctx.unsafeGetEagerDir(leftName).timeStack;
+      T.expectTrue(midTsBefore < leftTsBefore, "initial topological order");
 
-    joinHdl = registerDiamond(ctx, (_c, writer, k, it) ~>
-      writer.set(k, SK.IntFile(it.first.value + 1))
-    );
-    ctx.update();
-    T.expectEq(joinHdl.get(ctx, key(3)).value, 12);
-    midTsBefore = ctx.unsafeGetEagerDir(midName).timeStack;
-    leftTsBefore = ctx.unsafeGetEagerDir(leftName).timeStack;
-    T.expectTrue(midTsBefore < leftTsBefore, "initial topological order");
-
-    // Swap mid's mapper changing only key 3: replaceMapperInPlace must assign a
-    // fresh timeStack in registration order so ts(mid) < ts(left) < ts(join)
-    // and join runs once for key 3 with no glitch.
-    resetJoinCount(ctx);
-    ctx.!newDirs = SortedSet[];
-    _ = registerDiamond(ctx, (_c, writer, k, it) ~> {
-      v = if (k.value == 3) it.first.value + 100 else it.first.value + 1;
-      writer.set(k, SK.IntFile(v))
-    });
-    midTsAfter = ctx.unsafeGetEagerDir(midName).timeStack;
-    leftTsAfter = ctx.unsafeGetEagerDir(leftName).timeStack;
-    joinTsAfter = ctx.unsafeGetEagerDir(joinName).timeStack;
-    T.expectTrue(
-      midTsAfter < leftTsAfter && leftTsAfter < joinTsAfter,
-      "topological order ts(mid) < ts(left) < ts(join) preserved after mid swap",
-    );
-    ctx.update();
-    T.expectEq(joinHdl.get(ctx, key(3)).value, 309);
-    T.expectEq(
-      getJoinCount(ctx),
-      1,
-      "diamond join must run once for the single changed key (no glitch)",
-    );
-
-    // Symmetric diamond case (P10): reuse mid and left (advancing their
-    // timeStacks) while replacing join's mapper in place. join must receive a
-    // timeStack strictly greater than left's so subsequent input updates execute
-    // left before join (single execution, no stale read / glitch).
-    resetJoinCount(ctx);
-    ctx.!newDirs = SortedSet[];
-    midHdl2 = inHdl.map(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      ctx,
-      midName,
-      (_c, writer, k, it) ~> {
+      // Swap mid's mapper changing only key 3: replaceMapperInPlace must assign a
+      // fresh timeStack in registration order so ts(mid) < ts(left) < ts(join)
+      // and join runs once for key 3 with no glitch.
+      resetJoinCount(ctx);
+      ctx.!newDirs = SortedSet[];
+      _ = registerDiamond(ctx, (_c, writer, k, it) ~> {
         v = if (k.value == 3) it.first.value + 100 else it.first.value + 1;
         writer.set(k, SK.IntFile(v))
-      },
-    );
-    leftHdl2 = midHdl2.map(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      ctx,
-      leftName,
-      (_c, writer, k, it) ~> writer.set(k, SK.IntFile(it.first.value * 2)),
-    );
-    joinHdl2 = midHdl2.map(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      ctx,
-      joinName,
-      (c, writer, k, it) ~> {
-        prev = c.getGlobal(joinCountKey) match {
-        | Some(f) -> SK.IntFile::type(f).value
-        | None() -> 0
-        };
-        c.setGlobal(joinCountKey, SK.IntFile(prev + 1));
-        leftVal = leftHdl2.get(c, k).value;
-        writer.set(k, SK.IntFile(it.first.value + leftVal + 10))
-      },
-    );
-    T.expectTrue(
-      ctx.unsafeGetEagerDir(leftName).timeStack <
-        ctx.unsafeGetEagerDir(joinName).timeStack,
-      "ts(left) < ts(join) preserved when join mapper is replaced in place",
-    );
-    ctx.update();
-    T.expectEq(joinHdl2.get(ctx, key(2)).value, 19);
+      });
+      midTsAfter = ctx.unsafeGetEagerDir(midName).timeStack;
+      leftTsAfter = ctx.unsafeGetEagerDir(leftName).timeStack;
+      joinTsAfter = ctx.unsafeGetEagerDir(joinName).timeStack;
+      T.expectTrue(
+        midTsAfter < leftTsAfter && leftTsAfter < joinTsAfter,
+        "topological order ts(mid) < ts(left) < ts(join) preserved after mid swap",
+      );
+      ctx.update();
+      T.expectEq(joinHdl.get(ctx, key(3)).value, 309);
+      T.expectEq(
+        getJoinCount(ctx),
+        1,
+        "diamond join must run once for the single changed key (no glitch)",
+      );
 
-    resetJoinCount(ctx);
-    inHdl.writeArray(ctx, key(2), Array[SK.IntFile(5)]);
-    ctx.update();
-    T.expectEq(joinHdl2.get(ctx, key(2)).value, 28);
-    T.expectEq(
-      getJoinCount(ctx),
-      1,
-      "join must execute exactly once after input edit (no topological inversion)",
-    );
-
-    // Exception safety (P18): if a replacement mapper throws mid-update,
-    // replaceMapperInPlace must roll back oldDir (including old parents and
-    // rows) so the directory is never left half-migrated and marked reusable.
-    ctx.!newDirs = SortedSet[];
-    midBeforeThrow = ctx.unsafeGetEagerDir(midName);
-    threw = false;
-    try {
-      _ = inHdl.map(
+      // Symmetric diamond case (P10): reuse mid and left (advancing their
+      // timeStacks) while replacing join's mapper in place. join must receive a
+      // timeStack strictly greater than left's so subsequent input updates execute
+      // left before join (single execution, no stale read / glitch).
+      resetJoinCount(ctx);
+      ctx.!newDirs = SortedSet[];
+      midHdl2 = inHdl.map(
         SK.IID::keyType,
         SK.IntFile::type,
         ctx,
         midName,
         (_c, writer, k, it) ~> {
-          if (k.value == 2) throw RuntimeError("boom");
-          writer.set(k, SK.IntFile(it.first.value + 999))
+          v = if (k.value == 3) it.first.value + 100 else it.first.value + 1;
+          writer.set(k, SK.IntFile(v))
         },
       );
-    } catch {
-    | RuntimeError _ -> !threw = true
-    | exn -> throw exn
-    };
-    T.expectTrue(threw, "throwing replacement mapper must propagate exception");
-    midAfterThrow = ctx.unsafeGetEagerDir(midName);
-    T.expectTrue(
-      midAfterThrow.parents.items().collect(Array) ==
-        midBeforeThrow.parents.items().collect(Array),
-      "parents must be restored after throwing replaceMapperInPlace",
-    );
-    T.expectTrue(
-      !ctx.newDirs.contains(midName),
-      "midName must be removed from newDirs after rollback",
-    );
-    T.expectEq(
-      midHdl2.get(ctx, key(0)).value,
-      1,
-      "prior row values must remain intact after rollback",
-    );
-
-    // P2-10: replacing only the upstream mapper `mid` WITHOUT re-registering
-    // downstream `left` and `join` must still keep ts(mid) < ts(left) < ts(join)
-    // via topological descendant re-stamping.
-    // P3-3: a dynamic reader `dynReader` attached to an independent parent that
-    // reads `mid` only via Handle.get (context.deps, not mid.childDirs) must
-    // ALSO be re-stamped so ts(mid) < ts(dynReader) and it runs once without
-    // glitching.
-    otherInName = SK.DirName::create("/reuse/other_in/");
-    dynName = SK.DirName::create("/reuse/dyn_reader/");
-    dynCountKey = "reuse_dyn_count";
-    otherInHdl = ctx.mkdir(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      otherInName,
-      Array[(key(2), SK.IntFile(100))],
-    );
-    dynHdl = otherInHdl.map(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      ctx,
-      dynName,
-      (c, writer, k, it) ~> {
-        prev = c.getGlobal(dynCountKey) match {
-        | Some(f) -> SK.IntFile::type(f).value
-        | None() -> 0
-        };
-        c.setGlobal(dynCountKey, SK.IntFile(prev + 1));
-        midVal = midHdl2.get(c, k).value;
-        writer.set(k, SK.IntFile(it.first.value + midVal))
-      },
-    );
-    ctx.update();
-    T.expectEq(dynHdl.get(ctx, key(2)).value, 106);
-
-    ctx.!newDirs = SortedSet[];
-    _ = inHdl.map(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      ctx,
-      midName,
-      (_c, writer, k, it) ~> writer.set(k, SK.IntFile(it.first.value + 2)),
-    );
-    T.expectTrue(
-      ctx.unsafeGetEagerDir(midName).timeStack <
-        ctx.unsafeGetEagerDir(leftName).timeStack &&
+      leftHdl2 = midHdl2.map(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        ctx,
+        leftName,
+        (_c, writer, k, it) ~> writer.set(k, SK.IntFile(it.first.value * 2)),
+      );
+      joinHdl2 = midHdl2.map(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        ctx,
+        joinName,
+        (c, writer, k, it) ~> {
+          SKStoreTest.recordProbe(joinCountKey);
+          leftVal = leftHdl2.get(c, k).value;
+          writer.set(k, SK.IntFile(it.first.value + leftVal + 10))
+        },
+      );
+      T.expectTrue(
         ctx.unsafeGetEagerDir(leftName).timeStack <
           ctx.unsafeGetEagerDir(joinName).timeStack,
-      "unre-registered descendants must be topologically re-stamped after upstream swap",
-    );
-    T.expectTrue(
-      ctx.unsafeGetEagerDir(midName).timeStack <
-        ctx.unsafeGetEagerDir(dynName).timeStack,
-      "dynamic context.deps reader on independent parent must be re-stamped after upstream swap",
-    );
-    resetJoinCount(ctx);
-    ctx.setGlobal(dynCountKey, SK.IntFile(0));
-    ctx.update();
-    T.expectEq(joinHdl2.get(ctx, key(2)).value, 31);
-    T.expectEq(dynHdl.get(ctx, key(2)).value, 107);
+        "ts(left) < ts(join) preserved when join mapper is replaced in place",
+      );
+      ctx.update();
+      T.expectEq(joinHdl2.get(ctx, key(2)).value, 19);
 
-    // Edit both inputs simultaneously: dynReader must run exactly once (no glitch)!
-    ctx.setGlobal(dynCountKey, SK.IntFile(0));
-    inHdl.writeArray(ctx, key(2), Array[SK.IntFile(10)]);
-    otherInHdl.writeArray(ctx, key(2), Array[SK.IntFile(200)]);
-    ctx.update();
-    T.expectEq(dynHdl.get(ctx, key(2)).value, 212);
-    dynRuns = ctx.getGlobal(dynCountKey) match {
-    | Some(f) -> SK.IntFile::type(f).value
-    | None() -> -1
-    };
-    T.expectEq(
-      dynRuns,
-      1,
-      "dynamic reader must execute once without glitch after upstream swap",
-    );
+      resetJoinCount(ctx);
+      inHdl.writeArray(ctx, key(2), Array[SK.IntFile(5)]);
+      ctx.update();
+      T.expectEq(joinHdl2.get(ctx, key(2)).value, 28);
+      T.expectEq(
+        getJoinCount(ctx),
+        1,
+        "join must execute exactly once after input edit (no topological inversion)",
+      );
 
-    // P4-1: hot-reload sequence `in -> p4Parent (reused via reuseDir, advancing
-    // ts(p4Parent)) -> p4Child (replaced in place)` must NEVER re-stamp the
-    // reused parent after its child (`ts(p4Parent) < ts(p4Child)` preserved!).
-    p4InName = SK.DirName::create("/reuse/p4_in/");
-    p4ParentName = SK.DirName::create("/reuse/p4_parent/");
-    p4ChildName = SK.DirName::create("/reuse/p4_child/");
-    p4ChildCountKey = "reuse_p4_child_count";
-    p4InHdl = ctx.mkdir(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      p4InName,
-      Array[(key(1), SK.IntFile(5))],
-    );
-    p4ParentMapper: SK.TMapFun<SK.IID, SK.IntFile, SK.IID, SK.IntFile> = (
-      _c,
-      writer,
-      k,
-      it,
-    ) ~>
-      writer.set(k, SK.IntFile(it.first.value * 3));
-    p4ParentHdl = p4InHdl.map(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      ctx,
-      p4ParentName,
-      p4ParentMapper,
-    );
-    _ = p4ParentHdl.map(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      ctx,
-      p4ChildName,
-      (_c, writer, k, it) ~> writer.set(k, SK.IntFile(it.first.value + 1)),
-    );
-    ctx.update();
+      // Exception safety (P18): if a replacement mapper throws mid-update,
+      // replaceMapperInPlace must roll back oldDir (including old parents and
+      // rows) so the directory is never left half-migrated and marked reusable.
+      ctx.!newDirs = SortedSet[];
+      midBeforeThrow = ctx.unsafeGetEagerDir(midName);
+      threw = false;
+      try {
+        _ = inHdl.map(
+          SK.IID::keyType,
+          SK.IntFile::type,
+          ctx,
+          midName,
+          (_c, writer, k, it) ~> {
+            if (k.value == 2) throw RuntimeError("boom");
+            writer.set(k, SK.IntFile(it.first.value + 999))
+          },
+        );
+      } catch {
+      | RuntimeError _ -> !threw = true
+      | exn -> throw exn
+      };
+      T.expectTrue(
+        threw,
+        "throwing replacement mapper must propagate exception",
+      );
+      midAfterThrow = ctx.unsafeGetEagerDir(midName);
+      T.expectTrue(
+        midAfterThrow.parents.items().collect(Array) ==
+          midBeforeThrow.parents.items().collect(Array),
+        "parents must be restored after throwing replaceMapperInPlace",
+      );
+      T.expectTrue(
+        !ctx.newDirs.contains(midName),
+        "midName must be removed from newDirs after rollback",
+      );
+      T.expectEq(
+        midHdl2.get(ctx, key(0)).value,
+        1,
+        "prior row values must remain intact after rollback",
+      );
 
-    // Simulate hot reload: reuse unchanged parent (advances ts(p4Parent)),
-    // then replace p4Child's mapper in place!
-    oldP4ChildTs = ctx.unsafeGetEagerDir(p4ChildName).timeStack;
-    ctx.!newDirs = SortedSet[];
-    p4ParentReused = p4InHdl.map(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      ctx,
-      p4ParentName,
-      p4ParentMapper,
-    );
-    T.expectTrue(
-      ctx.unsafeGetEagerDir(p4ParentName).timeStack > oldP4ChildTs,
-      "reused parent must advance past old child timeStack before child swap (P5-3)",
-    );
-    p4ChildReplaced = p4ParentReused.map(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      ctx,
-      p4ChildName,
-      (c, writer, k, it) ~> {
-        prev = c.getGlobal(p4ChildCountKey) match {
-        | Some(f) -> SK.IntFile::type(f).value
-        | None() -> 0
-        };
-        c.setGlobal(p4ChildCountKey, SK.IntFile(prev + 1));
-        writer.set(k, SK.IntFile(it.first.value + 2))
-      },
-    );
-    T.expectTrue(
-      ctx.unsafeGetEagerDir(p4ParentName).timeStack <
-        ctx.unsafeGetEagerDir(p4ChildName).timeStack,
-      "reused parent must remain topologically before replaced child (P4-1)",
-    );
-    ctx.update();
-    T.expectEq(p4ChildReplaced.get(ctx, key(1)).value, 17);
+      // P2-10: replacing only the upstream mapper `mid` WITHOUT re-registering
+      // downstream `left` and `join` must still keep ts(mid) < ts(left) < ts(join)
+      // via topological descendant re-stamping.
+      // P3-3: a dynamic reader `dynReader` attached to an independent parent that
+      // reads `mid` only via Handle.get (context.deps, not mid.childDirs) must
+      // ALSO be re-stamped so ts(mid) < ts(dynReader) and it runs once without
+      // glitching.
+      otherInName = SK.DirName::create("/reuse/other_in/");
+      dynName = SK.DirName::create("/reuse/dyn_reader/");
+      dynCountKey = "reuse_dyn_count";
+      otherInHdl = ctx.mkdir(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        otherInName,
+        Array[(key(2), SK.IntFile(100))],
+      );
+      dynHdl = otherInHdl.map(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        ctx,
+        dynName,
+        (c, writer, k, it) ~> {
+          SKStoreTest.recordProbe(dynCountKey);
+          midVal = midHdl2.get(c, k).value;
+          writer.set(k, SK.IntFile(it.first.value + midVal))
+        },
+      );
+      ctx.update();
+      T.expectEq(dynHdl.get(ctx, key(2)).value, 106);
 
-    ctx.setGlobal(p4ChildCountKey, SK.IntFile(0));
-    p4InHdl.writeArray(ctx, key(1), Array[SK.IntFile(8)]);
-    ctx.update();
-    T.expectEq(p4ChildReplaced.get(ctx, key(1)).value, 26);
-    p4Runs = ctx.getGlobal(p4ChildCountKey) match {
-    | Some(f) -> SK.IntFile::type(f).value
-    | None() -> -1
-    };
-    T.expectEq(
-      p4Runs,
-      1,
-      "replaced child must run once after reused parent updates (no inversion)",
-    );
+      ctx.!newDirs = SortedSet[];
+      _ = inHdl.map(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        ctx,
+        midName,
+        (_c, writer, k, it) ~> writer.set(k, SK.IntFile(it.first.value + 2)),
+      );
+      T.expectTrue(
+        ctx.unsafeGetEagerDir(midName).timeStack <
+          ctx.unsafeGetEagerDir(leftName).timeStack &&
+          ctx.unsafeGetEagerDir(leftName).timeStack <
+            ctx.unsafeGetEagerDir(joinName).timeStack,
+        "unre-registered descendants must be topologically re-stamped after upstream swap",
+      );
+      T.expectTrue(
+        ctx.unsafeGetEagerDir(midName).timeStack <
+          ctx.unsafeGetEagerDir(dynName).timeStack,
+        "dynamic context.deps reader on independent parent must be re-stamped after upstream swap",
+      );
+      resetJoinCount(ctx);
+      ctx.update();
+      T.expectEq(joinHdl2.get(ctx, key(2)).value, 31);
+      T.expectEq(dynHdl.get(ctx, key(2)).value, 107);
 
-    // P5-1: diamond passing through an intermediate `LazyDir`:
-    // `in -> p5Root (replaced in place) -> p5Lazy (LazyDir) -> p5Reader (EagerDir)`.
-    // `collectDescendants` must traverse through `p5Lazy` so `ts(p5Root) < ts(p5Reader)`
-    // and `p5Reader` executes exactly once without glitching on input edit.
-    p5InName = SK.DirName::create("/reuse/p5_in/");
-    p5RootName = SK.DirName::create("/reuse/p5_root/");
-    p5LazyName = SK.DirName::create("/reuse/p5_lazy/");
-    p5ReaderName = SK.DirName::create("/reuse/p5_reader/");
-    p5CountKey = "reuse_p5_reader_count";
-    p5InHdl = ctx.mkdir(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      p5InName,
-      Array[(key(1), SK.IntFile(4))],
-    );
-    p5RootHdl = p5InHdl.map(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      ctx,
-      p5RootName,
-      (_c, writer, k, it) ~> writer.set(k, SK.IntFile(it.first.value * 2)),
-    );
-    p5LazyHdl = SK.LHandle::create(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      ctx,
-      p5LazyName,
-      (c, _self, k) ~> Array[SK.IntFile(p5RootHdl.get(c, k).value + 10)],
-    );
-    p5ReaderHdl = p5InHdl.map(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      ctx,
-      p5ReaderName,
-      (c, writer, k, it) ~> {
-        prev = c.getGlobal(p5CountKey) match {
-        | Some(f) -> SK.IntFile::type(f).value
-        | None() -> 0
-        };
-        c.setGlobal(p5CountKey, SK.IntFile(prev + 1));
-        lazyVal = p5LazyHdl.get(c, k).value;
-        writer.set(k, SK.IntFile(it.first.value + lazyVal))
-      },
-    );
-    ctx.update();
-    T.expectEq(p5ReaderHdl.get(ctx, key(1)).value, 22);
+      // Edit both inputs simultaneously: dynReader must run exactly once (no glitch)!
+      _ = SKStoreTest.drainProbeEvents();
+      inHdl.writeArray(ctx, key(2), Array[SK.IntFile(10)]);
+      otherInHdl.writeArray(ctx, key(2), Array[SK.IntFile(200)]);
+      ctx.update();
+      T.expectEq(dynHdl.get(ctx, key(2)).value, 212);
+      dynRuns = SKStoreTest.drainProbeCount(dynCountKey);
+      T.expectEq(
+        dynRuns,
+        1,
+        "dynamic reader must execute once without glitch after upstream swap",
+      );
 
-    // Replace only `p5Root` in place without re-registering `p5Lazy` or `p5Reader`.
-    ctx.!newDirs = SortedSet[];
-    _ = p5InHdl.map(
-      SK.IID::keyType,
-      SK.IntFile::type,
-      ctx,
-      p5RootName,
-      (_c, writer, k, it) ~> writer.set(k, SK.IntFile(it.first.value * 3)),
-    );
-    T.expectTrue(
-      ctx.unsafeGetEagerDir(p5RootName).timeStack <
-        ctx.unsafeGetEagerDir(p5ReaderName).timeStack,
-      "EagerDir reader downstream of intermediate LazyDir must be re-stamped (P5-1)",
-    );
-    ctx.update();
-    T.expectEq(p5ReaderHdl.get(ctx, key(1)).value, 26);
+      // P4-1: hot-reload sequence `in -> p4Parent (reused via reuseDir, advancing
+      // ts(p4Parent)) -> p4Child (replaced in place)` must NEVER re-stamp the
+      // reused parent after its child (`ts(p4Parent) < ts(p4Child)` preserved!).
+      p4InName = SK.DirName::create("/reuse/p4_in/");
+      p4ParentName = SK.DirName::create("/reuse/p4_parent/");
+      p4ChildName = SK.DirName::create("/reuse/p4_child/");
+      p4ChildCountKey = "reuse_p4_child_count";
+      p4InHdl = ctx.mkdir(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        p4InName,
+        Array[(key(1), SK.IntFile(5))],
+      );
+      p4ParentMapper: SK.TMapFun<SK.IID, SK.IntFile, SK.IID, SK.IntFile> = (
+        _c,
+        writer,
+        k,
+        it,
+      ) ~>
+        writer.set(k, SK.IntFile(it.first.value * 3));
+      p4ParentHdl = p4InHdl.map(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        ctx,
+        p4ParentName,
+        p4ParentMapper,
+      );
+      _ = p4ParentHdl.map(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        ctx,
+        p4ChildName,
+        (_c, writer, k, it) ~> writer.set(k, SK.IntFile(it.first.value + 1)),
+      );
+      ctx.update();
 
-    ctx.setGlobal(p5CountKey, SK.IntFile(0));
-    p5InHdl.writeArray(ctx, key(1), Array[SK.IntFile(10)]);
-    ctx.update();
-    T.expectEq(p5ReaderHdl.get(ctx, key(1)).value, 50);
-    p5Runs = ctx.getGlobal(p5CountKey) match {
-    | Some(f) -> SK.IntFile::type(f).value
-    | None() -> -1
-    };
-    T.expectEq(
-      p5Runs,
-      1,
-      "EagerDir reader via LazyDir must execute once without glitch (P5-1)",
-    );
-  })
+      // Simulate hot reload: reuse unchanged parent (advances ts(p4Parent)),
+      // then replace p4Child's mapper in place!
+      oldP4ChildTs = ctx.unsafeGetEagerDir(p4ChildName).timeStack;
+      ctx.!newDirs = SortedSet[];
+      p4ParentReused = p4InHdl.map(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        ctx,
+        p4ParentName,
+        p4ParentMapper,
+      );
+      T.expectTrue(
+        ctx.unsafeGetEagerDir(p4ParentName).timeStack > oldP4ChildTs,
+        "reused parent must advance past old child timeStack before child swap (P5-3)",
+      );
+      p4ChildReplaced = p4ParentReused.map(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        ctx,
+        p4ChildName,
+        (_c, writer, k, it) ~> {
+          SKStoreTest.recordProbe(p4ChildCountKey);
+          writer.set(k, SK.IntFile(it.first.value + 2))
+        },
+      );
+      T.expectTrue(
+        ctx.unsafeGetEagerDir(p4ParentName).timeStack <
+          ctx.unsafeGetEagerDir(p4ChildName).timeStack,
+        "reused parent must remain topologically before replaced child (P4-1)",
+      );
+      ctx.update();
+      T.expectEq(p4ChildReplaced.get(ctx, key(1)).value, 17);
+
+      _ = SKStoreTest.drainProbeEvents();
+      p4InHdl.writeArray(ctx, key(1), Array[SK.IntFile(8)]);
+      ctx.update();
+      T.expectEq(p4ChildReplaced.get(ctx, key(1)).value, 26);
+      p4Runs = SKStoreTest.drainProbeCount(p4ChildCountKey);
+      T.expectEq(
+        p4Runs,
+        1,
+        "replaced child must run once after reused parent updates (no inversion)",
+      );
+
+      // P5-1: diamond passing through an intermediate `LazyDir`:
+      // `in -> p5Root (replaced in place) -> p5Lazy (LazyDir) -> p5Reader (EagerDir)`.
+      // `collectDescendants` must traverse through `p5Lazy` so `ts(p5Root) < ts(p5Reader)`
+      // and `p5Reader` executes exactly once without glitching on input edit.
+      p5InName = SK.DirName::create("/reuse/p5_in/");
+      p5RootName = SK.DirName::create("/reuse/p5_root/");
+      p5LazyName = SK.DirName::create("/reuse/p5_lazy/");
+      p5ReaderName = SK.DirName::create("/reuse/p5_reader/");
+      p5CountKey = "reuse_p5_reader_count";
+      p5InHdl = ctx.mkdir(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        p5InName,
+        Array[(key(1), SK.IntFile(4))],
+      );
+      p5RootHdl = p5InHdl.map(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        ctx,
+        p5RootName,
+        (_c, writer, k, it) ~> writer.set(k, SK.IntFile(it.first.value * 2)),
+      );
+      p5LazyHdl = SK.LHandle::create(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        ctx,
+        p5LazyName,
+        (c, _self, k) ~> Array[SK.IntFile(p5RootHdl.get(c, k).value + 10)],
+      );
+      p5ReaderHdl = p5InHdl.map(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        ctx,
+        p5ReaderName,
+        (c, writer, k, it) ~> {
+          SKStoreTest.recordProbe(p5CountKey);
+          lazyVal = p5LazyHdl.get(c, k).value;
+          writer.set(k, SK.IntFile(it.first.value + lazyVal))
+        },
+      );
+      ctx.update();
+      T.expectEq(p5ReaderHdl.get(ctx, key(1)).value, 22);
+
+      // Replace only `p5Root` in place without re-registering `p5Lazy` or `p5Reader`.
+      ctx.!newDirs = SortedSet[];
+      _ = p5InHdl.map(
+        SK.IID::keyType,
+        SK.IntFile::type,
+        ctx,
+        p5RootName,
+        (_c, writer, k, it) ~> writer.set(k, SK.IntFile(it.first.value * 3)),
+      );
+      T.expectTrue(
+        ctx.unsafeGetEagerDir(p5RootName).timeStack <
+          ctx.unsafeGetEagerDir(p5ReaderName).timeStack,
+        "EagerDir reader downstream of intermediate LazyDir must be re-stamped (P5-1)",
+      );
+      ctx.update();
+      T.expectEq(p5ReaderHdl.get(ctx, key(1)).value, 26);
+
+      _ = SKStoreTest.drainProbeEvents();
+      p5InHdl.writeArray(ctx, key(1), Array[SK.IntFile(10)]);
+      ctx.update();
+      T.expectEq(p5ReaderHdl.get(ctx, key(1)).value, 50);
+      p5Runs = SKStoreTest.drainProbeCount(p5CountKey);
+      T.expectEq(
+        p5Runs,
+        1,
+        "EagerDir reader via LazyDir must execute once without glitch (P5-1)",
+      );
+    })
+  )
 }
 
 module end;

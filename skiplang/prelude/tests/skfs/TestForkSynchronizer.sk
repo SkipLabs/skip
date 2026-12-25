@@ -999,17 +999,23 @@ fun testDefaultForkSynchronizerMetaChangesReturnConcurrentFork(): void {
   forkGlobal = "meta-global-fork";
   SKStore.fork(forkGlobal, None());
   try {
-    // Advance origin with a disjoint write + global change
+    // Advance origin with a disjoint write + graphScope change
     SKStore.runLocked(baseCtx.clone(), c ~> {
       inDir.writeArray(c, SKStore.IID(10), Array[SKStore.IntFile(10)]);
-      c.setGlobal("origin_g", SKStore.IntFile(1));
+      c.setGraphScope(
+        SKStore.DirName::create("/origin_scope/"),
+        SKStore.GraphScopeRecord(Array[]),
+      );
       c.update();
     });
-    // Fork mutates a global -> must fail with ConcurrentFork
+    // Fork mutates a graphScope -> must fail with ConcurrentFork
     SKStore.runLocked(
       baseCtx.clone(),
       c ~> {
-        c.setGlobal("fork_g", SKStore.IntFile(2));
+        c.setGraphScope(
+          SKStore.DirName::create("/fork_scope/"),
+          SKStore.GraphScopeRecord(Array[]),
+        );
         c.update();
       },
       false,
@@ -1031,7 +1037,7 @@ fun testDefaultForkSynchronizerMetaChangesReturnConcurrentFork(): void {
     if (SKStore.forkExists(forkGlobal)) SKStore.removeFork(forkGlobal)
   };
 
-  // Fork mutates a persistent -> must fail with ConcurrentFork
+  // Fork mutates another graphScope -> must fail with ConcurrentFork
   forkPers = "meta-persistent-fork";
   SKStore.fork(forkPers, None());
   try {
@@ -1042,7 +1048,10 @@ fun testDefaultForkSynchronizerMetaChangesReturnConcurrentFork(): void {
     SKStore.runLocked(
       baseCtx.clone(),
       c ~> {
-        c.setPersistent("fork_p", SKStore.IntFile(7));
+        c.setGraphScope(
+          SKStore.DirName::create("/fork_scope_2/"),
+          SKStore.GraphScopeRecord(Array[]),
+        );
         c.update();
       },
       false,
@@ -1065,7 +1074,7 @@ fun testDefaultForkSynchronizerMetaChangesReturnConcurrentFork(): void {
   SKStore.fork(forkClean, None());
   try {
     SKStore.runLocked(baseCtx.clone(), c ~> {
-      c.setGlobal("origin_only_g", SKStore.IntFile(99));
+      SKStoreTest.setSlot(c, "origin_only_g", SKStore.IntFile(99));
       inDir.writeArray(c, SKStore.IID(20), Array[SKStore.IntFile(20)]);
       c.update();
     });
@@ -3635,13 +3644,13 @@ fun testDefaultForkSynchronizerPostSyncFilterThrowCleansUpMergedDirs(): void {
         }
       },
     );
-    ctx.setPersistent("P", SKStore.IntFile(1));
+    ctx.subscribe("P", ForkSyncNoopCmd(), None());
     ctx.update();
     (ctx, inHdl)
   };
 
   throwingSettings = SKStore.ForkSettings::keepall() with {
-    persistentsFilter => (_, _) ~> throw RuntimeError("filter boom"),
+    subscriptionsFilter => (_, _, _) ~> throw RuntimeError("filter boom"),
   };
 
   try {
@@ -3715,6 +3724,24 @@ fun testDefaultForkSynchronizerPostSyncFilterThrowCleansUpMergedDirs(): void {
   } finally {
     if (FileSystem.exists(logPath)) _ = FileSystem.removeFile(logPath);
     if (FileSystem.exists(tmpDir)) _ = FileSystem.removeDir(tmpDir)
+  }
+}
+
+private class ForkSyncNoopCmd() extends SKStore.CmdKind {
+  fun isAffected(
+    _context: readonly SKStore.Context,
+    _start: SKStore.Tick,
+    _changedDirNames: SortedSet<SKStore.DirName>,
+  ): Bool {
+    false
+  }
+
+  fun notify(
+    _context: readonly SKStore.Context,
+    _sub: SKStore.Sub,
+    _start: SKStore.Tick,
+  ): void {
+    void
   }
 }
 

@@ -5633,8 +5633,11 @@ fun testContextGraphNoOpInputDoesNotIncrementEditCount(): void {
       inputs => Map[
         "primary" => tx ~> {
           ctx = tx.unsafeContext();
-          ctx.setGlobal("TRANSIENT", SKStore.IntFile(1));
-          ctx.removeGlobal("TRANSIENT");
+          ctx.setGraphScope(
+            SKStore.DirName::create("/transient/"),
+            SKStore.GraphScopeRecord(Array[]),
+          );
+          ctx.removeGraphScope(SKStore.DirName::create("/transient/"));
           inHdl.writeArray(ctx, SKStore.IID(1), Array[SKStore.IntFile(42)])
         },
       ],

@@ -2481,7 +2481,6 @@ base class EagerDir protected {
     };
 
     savedNewDirs = context.newDirs;
-    savedGlobals = context.globals;
     isPureMapper = mapper.isPure();
     ownsLifecycle = !isPureMapper && mapper.ownsSubDirLifecycle();
     newDirsCopy: ?SortedSet<DirName> = if (isPureMapper) {
@@ -2536,10 +2535,6 @@ base class EagerDir protected {
       invariant(
         native_eq(context.newDirs, savedNewDirs) == 0,
         "Pure mapper must not create subdirectories",
-      );
-      invariant(
-        native_eq(context.globals, savedGlobals) == 0,
-        "Pure mapper must not mutate globals",
       );
       Array<DirName>[]
     | Some(saved) ->
@@ -3381,7 +3376,6 @@ base class EagerDir protected {
         path = Path::create(parentName, key);
         oldInfo = child.getOld(path);
         savedNewDirs = ctx.newDirs;
-        savedGlobals = ctx.globals;
         readsCopy = ctx.reads;
         ctx.!reads = SortedSet<Path>[];
 
@@ -3411,10 +3405,6 @@ base class EagerDir protected {
               invariant(
                 native_eq(ctx.newDirs, savedNewDirs) == 0,
                 "Pure mapper must not create subdirectories",
-              );
-              invariant(
-                native_eq(ctx.globals, savedGlobals) == 0,
-                "Pure mapper must not mutate globals",
               )
             };
             writer.writes
@@ -3460,7 +3450,6 @@ base class EagerDir protected {
               try {
                 if (pPure) {
                   pSavedNewDirs = ctx.newDirs;
-                  pSavedGlobals = ctx.globals;
                   ctx.enterPureMapper();
                   try {
                     p.mapper.map(
@@ -3478,10 +3467,6 @@ base class EagerDir protected {
                   invariant(
                     native_eq(ctx.newDirs, pSavedNewDirs) == 0,
                     "Pure mapper must not create subdirectories",
-                  );
-                  invariant(
-                    native_eq(ctx.globals, pSavedGlobals) == 0,
-                    "Pure mapper must not mutate globals",
                   )
                 } else {
                   ctx.!newDirs = SortedSet<DirName>[];
@@ -5326,8 +5311,7 @@ class TEagerDir extends EagerDir, TDir {
           reducerOpt,
           storage,
           pure,
-        ) &&
-        context.getGlobal("PRE_COMPUTED_" + childName).isNone()
+        )
       ) {
         static::replaceMapperInPlace(context, childName, parents);
         return void
@@ -5358,14 +5342,7 @@ class TEagerDir extends EagerDir, TDir {
       context.removeDir(childName)
     };
 
-    globalName = "PRE_COMPUTED_" + childName;
-
-    dir = context.getGlobal(globalName) match {
-    | Some(EagerDirFile(x)) ->
-      invariant(x.creator == context.currentArrow());
-      context.removeGlobal(globalName);
-      x
-    | _ ->
+    dir = {
       context.!newDirs = context.newDirs.add(childName);
 
       acc = mutable Vector[];

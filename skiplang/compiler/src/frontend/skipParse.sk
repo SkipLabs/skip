@@ -400,6 +400,7 @@ fun writeFiles(
   dependencies: Map<String, (String, Sklib.Metadata)>,
   lib_name_opt: ?String,
   make_input_source_path: (String, String) ~> String,
+  keep_package_names: readonly UnorderedSet<String> = UnorderedSet[],
 ): void {
   sklibDeps = SortedSet::createFromIterator(
     dependencies.keys().filter(d -> lib_name_opt != Some(d)),
@@ -501,34 +502,80 @@ fun writeFiles(
     retirePackageFiles(context, None(), make_input_source_path)
   };
 
-  // Retire any named package written by a previous `writeFiles` invocation
-  // (e.g. a dropped `.sklib` dependency or previous `--sklib-name` build)
-  // that is no longer active on this shared `--state-db` / `--data` context.
+  // Retire only named packages previously written by `writeFiles` that are no
+  // longer active on this shared `--state-db` / `--data` context (never touching
+  // packages owned by `writeDeclarativeModules` or other writers).
   activePackages = mutable UnorderedSet<String>[];
   lib_name_opt.each(name -> _ = activePackages.maybeInsert(name));
   for (dep_name => _ in dependencies) {
     _ = activePackages.maybeInsert(dep_name)
   };
-  context.getPersistent(kWriteFilesPackagesKey).each(prevFile -> {
-    for (oldName in DeclarativeModuleListFile::type(prevFile).names) {
-      if (!activePackages.contains(oldName)) {
-        retirePackageFiles(context, Some(oldName), make_input_source_path);
-        updatePackageEnv(context, Some(oldName), Array[])
+  syncOwnedPackages(
+    context,
+    writeFilesPackagesDirName,
+    activePackages,
+    keep_package_names,
+    make_input_source_path,
+  );
+  syncReactiveFsFromDiskPaths(context)
+}
+
+private const writeFilesPackagesDirName: SKStore.DirName = SKStore.DirName::create(
+  "/filecache/writefiles_pkgs/",
+);
+
+private const declModulesDirName: SKStore.DirName = SKStore.DirName::create(
+  "/filecache/decl_pkgs/",
+);
+
+private fun syncOwnedPackages(
+  context: mutable SKStore.Context,
+  ownerDirName: SKStore.DirName,
+  activeNames: readonly UnorderedSet<String>,
+  protectedNames: readonly UnorderedSet<String>,
+  make_input_source_path: (String, String) ~> String,
+): void {
+  ownerHandle = SKStore.EHandle(
+    SKStore.SID::keyType,
+    SKStore.StringFile::type,
+    ownerDirName,
+  );
+  stale = mutable Vector<String>[];
+  prevNames = mutable UnorderedSet<String>[];
+  context.unsafeMaybeGetEagerDir(ownerDirName).each(dir -> {
+    for (k in dir.keys()) {
+      oldName = SKStore.SID::keyType(k).value;
+      _ = prevNames.maybeInsert(oldName);
+      if (!activeNames.contains(oldName) && !protectedNames.contains(oldName)) {
+        stale.push(oldName)
       }
     }
   });
-  prevPackages = context
-    .getPersistent(kWriteFilesPackagesKey)
-    .map(f -> DeclarativeModuleListFile::type(f).names)
-    .default(Array[]);
-  curPackages = activePackages.collect(Array).sorted();
-  if (curPackages != prevPackages) {
-    context.setPersistent(
-      kWriteFilesPackagesKey,
-      DeclarativeModuleListFile(curPackages),
-    )
+  for (oldName in stale) {
+    retirePackageFiles(context, Some(oldName), make_input_source_path);
+    updatePackageEnv(context, Some(oldName), Array[]);
+    ownerHandle.writeArray(context, SKStore.SID(oldName), Array[])
   };
-  syncReactiveFsFromDiskPaths(context)
+  if (!activeNames.isEmpty()) {
+    if (context.maybeGetDir(ownerDirName).isNone()) {
+      _ = context.mkdir(
+        SKStore.SID::keyType,
+        SKStore.StringFile::type,
+        ownerDirName,
+        Array[],
+        true,
+      )
+    };
+    for (name in activeNames) {
+      if (!prevNames.contains(name)) {
+        ownerHandle.writeArray(
+          context,
+          SKStore.SID(name),
+          Array[SKStore.StringFile(name)],
+        )
+      }
+    }
+  }
 }
 
 fun syncReactiveFsFromDiskPaths(context: mutable SKStore.Context): void {
@@ -557,13 +604,6 @@ fun syncReactiveFsFromDiskPaths(context: mutable SKStore.Context): void {
   );
   _ = fs.syncPaths(SKStore.TxContext::create(context), paths.toArray())
 }
-
-const kWriteFilesPackagesKey: String = "FILECACHE_WRITE_FILES_PACKAGES";
-const kDeclarativeModulesKey: String = "FILECACHE_DECLARATIVE_MODULES";
-
-private class DeclarativeModuleListFile(
-  names: Array<String>,
-) extends SKStore.File
 
 // Writes declarative Skip sources and per-module env vars directly into
 // SKStore without any intermediate `.sklib` files, cleaning up any modules
@@ -625,43 +665,15 @@ fun writeDeclarativeModules(
       modEnv.items().collect(Array),
     )
   };
-  // Retire any previously active declarative module that disappeared, unless
-  // that package name is now owned by a `.sklib` dependency or `lib_name`.
-  context.getPersistent(kDeclarativeModulesKey).each(prevFile -> {
-    for (oldName in DeclarativeModuleListFile::type(prevFile).names) {
-      if (!activeNames.contains(oldName) && !protectedNames.contains(oldName)) {
-        if (context.maybeGetDir(diskPathDirName).isSome()) {
-          updatePackageDiskPaths(
-            context,
-            Some(oldName),
-            "",
-            Array[],
-            make_input_source_path,
-          )
-        } else {
-          updatePackageFiles(
-            context,
-            Some(oldName),
-            InputPackageFiles("", Array[]),
-            _ ~> "",
-            make_input_source_path,
-          )
-        };
-        updatePackageEnv(context, Some(oldName), Array[])
-      }
-    }
-  });
-  prevNames = context
-    .getPersistent(kDeclarativeModulesKey)
-    .map(f -> DeclarativeModuleListFile::type(f).names)
-    .default(Array[]);
-  curNames = modules.map(m -> m.moduleName);
-  if (curNames != prevNames) {
-    context.setPersistent(
-      kDeclarativeModulesKey,
-      DeclarativeModuleListFile(curNames),
-    )
-  };
+  // Retire only declarative modules previously owned by `writeDeclarativeModules`
+  // that disappeared, unless protected by `.sklib` dependencies or `lib_name`.
+  syncOwnedPackages(
+    context,
+    declModulesDirName,
+    activeNames,
+    protectedNames,
+    make_input_source_path,
+  );
   syncReactiveFsFromDiskPaths(context)
 }
 
